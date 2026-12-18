@@ -1,0 +1,108 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "**" ]
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Select Xcode 26.6
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer || true
+          xcodebuild -version
+
+      - name: Install Rust iOS target & XcodeGen
+        run: |
+          rustup toolchain install stable --component clippy --target aarch64-apple-ios --no-self-update
+          rustc --version
+          command -v xcodegen >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          xcodegen --version
+
+      - name: Cache Rust toolchain build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust-core/target
+          key: ${{ runner.os }}-rust-ios-${{ hashFiles('rust-core/Cargo.lock', 'rust-core/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-ios-
+
+      - name: Build Rust luma-net (aarch64-apple-ios) & Swift UniFFI bindings
+        working-directory: rust-core
+        env:
+          LUMA_DEFAULT_IROH_RELAY_URL: ${{ secrets.LUMA_DEFAULT_IROH_RELAY_URL }}
+          LUMA_DEFAULT_MOQ_RELAY_URL: ${{ secrets.LUMA_DEFAULT_MOQ_RELAY_URL }}
+          LUMA_DEFAULT_RELAY_TOKEN: ${{ secrets.LUMA_DEFAULT_RELAY_TOKEN }}
+          LUMA_DEFAULT_RELAY_CA_PEM: ${{ secrets.LUMA_DEFAULT_RELAY_CA_PEM }}
+        run: |
+          cargo clippy --no-default-features --features mobile -- -D warnings
+          cargo build --release --target aarch64-apple-ios --no-default-features --features mobile
+          cargo build --lib --no-default-features --features mobile
+          cargo run --no-default-features --features uniffi-cli --bin uniffi-bindgen -- \
+            generate --library target/debug/libluma.dylib \
+            --language swift --out-dir ../generated-swift
+
+      - name: Package LumaFFI.xcframework & Swift bindings
+        run: |
+          mkdir -p LumaKit/Sources/LumaCore
+          mkdir -p build-ffi/headers
+          cp generated-swift/luma.swift LumaKit/Sources/LumaCore/luma.swift
+          cp generated-swift/lumaFFI.h build-ffi/headers/lumaFFI.h
+          cp generated-swift/lumaFFI.modulemap build-ffi/headers/module.modulemap
+          rm -rf LumaKit/LumaFFI.xcframework
+          xcodebuild -create-xcframework \
+            -library rust-core/target/aarch64-apple-ios/release/libluma.a \
+            -headers build-ffi/headers \
+            -output LumaKit/LumaFFI.xcframework
+
+      - name: Generate Xcode project & run Swift unit tests
+        run: |
+          xcodegen generate
+          xcodebuild \
+            -project Luma.xcodeproj \
+            -scheme LumaTests \
+            -destination "platform=macOS" \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+      - name: Build unsigned archive
+        run: |
+          xcodebuild \
+            -project Luma.xcodeproj \
+            -scheme Luma \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/Luma.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package unsigned .ipa
+        run: |
+          mkdir -p build/Payload build/ipa
+          cp -R build/Luma.xcarchive/Products/Applications/Luma.app build/Payload/
+          (cd build && zip -qr ipa/Luma-unsigned.ipa Payload)
+          ls -lh build/ipa/Luma-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Luma-unsigned-ipa
+          path: build/ipa/Luma-unsigned.ipa
+          if-no-files-found: error

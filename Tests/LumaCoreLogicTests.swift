@@ -1,0 +1,484 @@
+import CoreGraphics
+import CoreMedia
+import Foundation
+import Network
+import XCTest
+
+final class LumaCoreLogicTests: XCTestCase {
+    func testSolveMatchedExposureParams() {
+        let bright = solveMatchedExposureParams(
+            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
+            aeExposureNs: 1_000_000, aeIso: 100, targetExposureTimeNs: 4_000_000, antibanding: .hz50
+        )
+        XCTAssertEqual(bright.0, 2_000_000)
+        XCTAssertEqual(bright.1, 50, accuracy: 0.01)
+
+        let short = solveMatchedExposureParams(
+            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
+            aeExposureNs: 2_000_000, aeIso: 1000, targetExposureTimeNs: 1_000_000, antibanding: .hz50
+        )
+        XCTAssertEqual(short.0, 1_000_000)
+        XCTAssertEqual(short.1, 2000, accuracy: 0.01)
+
+        let dc = solveMatchedExposureParams(
+            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
+            aeExposureNs: 10_000_000, aeIso: 3000, targetExposureTimeNs: 3_333_333, antibanding: .off
+        )
+        XCTAssertEqual(dc.0, 9_375_000)
+        XCTAssertEqual(dc.1, 3200, accuracy: 0.5)
+
+        let hz50 = solveMatchedExposureParams(
+            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
+            aeExposureNs: 5_000_000, aeIso: 3000, targetExposureTimeNs: 3_333_333, antibanding: .hz50
+        )
+        XCTAssertEqual(hz50.0, 10_000_000)
+        XCTAssertEqual(hz50.1, 1500, accuracy: 0.5)
+
+        let hz60 = solveMatchedExposureParams(
+            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
+            aeExposureNs: 5_000_000, aeIso: 3000, targetExposureTimeNs: 3_333_333, antibanding: .hz60
+        )
+        XCTAssertEqual(hz60.0, 8_333_333)
+        XCTAssertEqual(hz60.1, 1800, accuracy: 1.0)
+
+        let dark = solveMatchedExposureParams(
+            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
+            aeExposureNs: 20_000_000, aeIso: 10_000, targetExposureTimeNs: 3_333_333, antibanding: .hz50
+        )
+        XCTAssertEqual(dark.0, 33_333_333)
+        XCTAssertEqual(dark.1, 3200, accuracy: 0.01)
+
+        let nonFinite = solveMatchedExposureParams(
+            minExpNs: 0, maxExpNs: 33_333_333, minIso: .nan, maxIso: .infinity,
+            aeExposureNs: .nan, aeIso: .infinity, targetExposureTimeNs: 3_333_333, antibanding: .hz50
+        )
+        XCTAssertGreaterThanOrEqual(nonFinite.0, 1)
+        XCTAssertLessThanOrEqual(nonFinite.0, 33_333_333)
+        XCTAssertTrue(nonFinite.1.isFinite && nonFinite.1 >= 1.0)
+    }
+
+    func testExtractHevcCsdPrependsAnnexBStartCodes() {
+        let vps: [UInt8] = [
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+            0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09,
+        ]
+        let sps: [UInt8] = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+            0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5,
+            0x96, 0x56, 0x69, 0x24, 0xca, 0xe0,
+        ]
+        let pps: [UInt8] = [0x44, 0x01, 0xc1, 0x73, 0xc0, 0x20]
+
+        var formatDesc: CMFormatDescription?
+        let status = vps.withUnsafeBufferPointer { vpsBuf in
+            sps.withUnsafeBufferPointer { spsBuf in
+                pps.withUnsafeBufferPointer { ppsBuf -> OSStatus in
+                    guard let vPtr = vpsBuf.baseAddress,
+                          let sPtr = spsBuf.baseAddress,
+                          let pPtr = ppsBuf.baseAddress
+                    else {
+                        return kCMFormatDescriptionError_InvalidParameter
+                    }
+                    let pointers = [vPtr, sPtr, pPtr]
+                    let sizes = [vps.count, sps.count, pps.count]
+                    return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: pointers.count,
+                        parameterSetPointers: pointers,
+                        parameterSetSizes: sizes,
+                        nalUnitHeaderLength: 4,
+                        extensions: nil,
+                        formatDescriptionOut: &formatDesc
+                    )
+                }
+            }
+        }
+        XCTAssertEqual(status, noErr)
+        guard let desc = formatDesc else {
+            XCTFail("expected CMFormatDescription")
+            return
+        }
+
+        let (csd, nalLenSize) = extractHevcCsd(from: desc)
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        var expected = Data()
+        expected.append(contentsOf: startCode)
+        expected.append(contentsOf: vps)
+        expected.append(contentsOf: startCode)
+        expected.append(contentsOf: sps)
+        expected.append(contentsOf: startCode)
+        expected.append(contentsOf: pps)
+
+        XCTAssertEqual(nalLenSize, 4)
+        XCTAssertEqual(csd, expected)
+    }
+
+    func testProfilePriorityKeyOrdering() {
+        let full4k60 = ProfilePriorityKey(
+            isFullFrame: true, width: 3840, height: 2160, framesPerSecond: 60,
+            constrainedHighSpeed: false, bitrateBps: 20_000_000
+        )
+        let full1080p240 = ProfilePriorityKey(
+            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 240,
+            constrainedHighSpeed: false, bitrateBps: 30_000_000
+        )
+        let full1080p120Unconstrained = ProfilePriorityKey(
+            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 120,
+            constrainedHighSpeed: false, bitrateBps: 18_000_000
+        )
+        let full1080p120Constrained = ProfilePriorityKey(
+            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 120,
+            constrainedHighSpeed: true, bitrateBps: 22_000_000
+        )
+        let full1080p120LowBitrate = ProfilePriorityKey(
+            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 120,
+            constrainedHighSpeed: false, bitrateBps: 12_000_000
+        )
+        let cropped4k240 = ProfilePriorityKey(
+            isFullFrame: false, width: 3840, height: 2160, framesPerSecond: 240,
+            constrainedHighSpeed: false, bitrateBps: 40_000_000
+        )
+
+        let sorted = [
+            cropped4k240,
+            full1080p120Constrained,
+            full1080p120LowBitrate,
+            full1080p240,
+            full4k60,
+            full1080p120Unconstrained,
+        ].sorted(by: ProfilePriorityKey.isHigherPriority)
+
+        XCTAssertEqual(sorted, [
+            full4k60,
+            full1080p240,
+            full1080p120Unconstrained,
+            full1080p120LowBitrate,
+            full1080p120Constrained,
+            cropped4k240,
+        ])
+    }
+
+    func testResolveEffectivePipelineTarget() {
+        let connectedRecord = resolveEffectivePipelineTarget(
+            isConnected: true, isPaired: true, isUnpaired: false,
+            hostRequestedMode: .record, isAlignmentPreviewActive: false
+        )
+        XCTAssertEqual(connectedRecord, EffectivePipelineTarget(effectiveMode: .record, emitTrack: true))
+        XCTAssertEqual(connectedRecord.activeCaptureMode, .record)
+
+        // Paired outage while recording keeps .record and track emission active.
+        let outageRecord = resolveEffectivePipelineTarget(
+            isConnected: false, isPaired: true, isUnpaired: false,
+            hostRequestedMode: .record, isAlignmentPreviewActive: true
+        )
+        XCTAssertEqual(outageRecord, EffectivePipelineTarget(effectiveMode: .record, emitTrack: true))
+        XCTAssertEqual(outageRecord.activeCaptureMode, .record)
+
+        // Unpaired devices must never remain in outage recording.
+        let unpairedRecord = resolveEffectivePipelineTarget(
+            isConnected: false, isPaired: true, isUnpaired: true,
+            hostRequestedMode: .record, isAlignmentPreviewActive: false
+        )
+        XCTAssertEqual(unpairedRecord, EffectivePipelineTarget(effectiveMode: .standby, emitTrack: false))
+        XCTAssertEqual(unpairedRecord.activeCaptureMode, .standby)
+
+        // Disconnected standby with local alignment preview runs .live without emitting track.
+        let alignPreview = resolveEffectivePipelineTarget(
+            isConnected: false, isPaired: false, isUnpaired: true,
+            hostRequestedMode: .standby, isAlignmentPreviewActive: true
+        )
+        XCTAssertEqual(alignPreview, EffectivePipelineTarget(effectiveMode: .live, emitTrack: false))
+        XCTAssertEqual(alignPreview.activeCaptureMode, .standby)
+    }
+
+    func testNormalizedRotation90() {
+        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 0), 1)
+        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 90), 2)
+        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 180), 3)
+        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 270), 0)
+        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: -90), 0)
+        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: -180), 3)
+        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 360), 1)
+    }
+
+    func testFormatLanSocketAddressFiltersNonRoutableEndpoints() throws {
+        let lanV4 = NWEndpoint.hostPort(
+            host: .ipv4(try XCTUnwrap(IPv4Address("192.168.1.42"))),
+            port: 39410
+        )
+        XCTAssertEqual(formatLanSocketAddress(lanV4), "192.168.1.42:39410")
+
+        let ulaV6 = NWEndpoint.hostPort(
+            host: .ipv6(try XCTUnwrap(IPv6Address("fd12:3456::1"))),
+            port: 39410
+        )
+        XCTAssertEqual(formatLanSocketAddress(ulaV6), "[fd12:3456::1]:39410")
+
+        let loopbackV4 = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 39410)
+        let linkLocalV4 = NWEndpoint.hostPort(
+            host: .ipv4(try XCTUnwrap(IPv4Address("169.254.10.20"))),
+            port: 39410
+        )
+        let multicastV4 = NWEndpoint.hostPort(
+            host: .ipv4(try XCTUnwrap(IPv4Address("224.0.0.251"))),
+            port: 39410
+        )
+        let anyV4 = NWEndpoint.hostPort(host: .ipv4(.any), port: 39410)
+        let loopbackV6 = NWEndpoint.hostPort(host: .ipv6(.loopback), port: 39410)
+        let linkLocalV6 = NWEndpoint.hostPort(
+            host: .ipv6(try XCTUnwrap(IPv6Address("fe80::1"))),
+            port: 39410
+        )
+        let multicastV6 = NWEndpoint.hostPort(
+            host: .ipv6(try XCTUnwrap(IPv6Address("ff02::1"))),
+            port: 39410
+        )
+        let anyV6 = NWEndpoint.hostPort(host: .ipv6(.any), port: 39410)
+        let hostName = NWEndpoint.hostPort(host: .name("luma-host.local", nil), port: 39410)
+        let zeroPort = NWEndpoint.hostPort(
+            host: .ipv4(try XCTUnwrap(IPv4Address("192.168.1.42"))),
+            port: .any
+        )
+
+        for filtered in [loopbackV4, linkLocalV4, multicastV4, anyV4, loopbackV6, linkLocalV6, multicastV6, anyV6, hostName, zeroPort] {
+            XCTAssertNil(formatLanSocketAddress(filtered))
+        }
+    }
+
+    func testShouldStopCaptureSessionOnFailure() {
+        // beginTrack / encoder init failure while session & input remain active must stop session.
+        XCTAssertTrue(shouldStopCaptureSessionOnFailure(
+            sessionRunning: true, hasInput: true, emitTrack: true, hasEncoder: false
+        ))
+        // Missing camera input while running must stop session regardless of emitTrack.
+        XCTAssertTrue(shouldStopCaptureSessionOnFailure(
+            sessionRunning: true, hasInput: false, emitTrack: false, hasEncoder: false
+        ))
+        XCTAssertTrue(shouldStopCaptureSessionOnFailure(
+            sessionRunning: true, hasInput: false, emitTrack: true, hasEncoder: true
+        ))
+        // Already stopped or healthy active state must not trigger redundant stop.
+        XCTAssertFalse(shouldStopCaptureSessionOnFailure(
+            sessionRunning: false, hasInput: true, emitTrack: true, hasEncoder: false
+        ))
+        XCTAssertFalse(shouldStopCaptureSessionOnFailure(
+            sessionRunning: true, hasInput: true, emitTrack: false, hasEncoder: false
+        ))
+        XCTAssertFalse(shouldStopCaptureSessionOnFailure(
+            sessionRunning: true, hasInput: true, emitTrack: true, hasEncoder: true
+        ))
+    }
+
+    func testMapNormalizedTapToSensorPoint() {
+        // Center stays (0.5, 0.5) across all 4 rotations and both mirror settings.
+        for deg: Int32 in [0, 90, 180, 270] {
+            for mirror in [false, true] {
+                let pt = mapNormalizedTapToSensorPoint(
+                    normXX10000: 5000,
+                    normYX10000: 5000,
+                    rotationAdjustmentDegrees: deg,
+                    mirrorHorizontal: mirror
+                )
+                XCTAssertEqual(pt.x, 0.5, accuracy: 1e-6)
+                XCTAssertEqual(pt.y, 0.5, accuracy: 1e-6)
+            }
+        }
+
+        // Asymmetric tap (u = 0.2, v = 0.3) without horizontal mirror across all 4 rotations.
+        let unmirroredCases: [(Int32, CGFloat, CGFloat)] = [
+            (270, 0.2, 0.3), // rot90 = 0: (um, v)
+            (0, 0.3, 0.8),   // rot90 = 1: (v, 1 - um)
+            (90, 0.8, 0.7),  // rot90 = 2: (1 - um, 1 - v)
+            (180, 0.7, 0.2), // rot90 = 3: (1 - v, um)
+        ]
+        for (deg, expectedX, expectedY) in unmirroredCases {
+            let pt = mapNormalizedTapToSensorPoint(
+                normXX10000: 2000,
+                normYX10000: 3000,
+                rotationAdjustmentDegrees: deg,
+                mirrorHorizontal: false
+            )
+            XCTAssertEqual(pt.x, expectedX, accuracy: 1e-6)
+            XCTAssertEqual(pt.y, expectedY, accuracy: 1e-6)
+        }
+
+        // Asymmetric tap (u = 0.2, v = 0.3) with horizontal mirror (um = 0.8) across all 4 rotations.
+        let mirroredCases: [(Int32, CGFloat, CGFloat)] = [
+            (270, 0.8, 0.3), // rot90 = 0: (um, v)
+            (0, 0.3, 0.2),   // rot90 = 1: (v, 1 - um)
+            (90, 0.2, 0.7),  // rot90 = 2: (1 - um, 1 - v)
+            (180, 0.7, 0.8), // rot90 = 3: (1 - v, um)
+        ]
+        for (deg, expectedX, expectedY) in mirroredCases {
+            let pt = mapNormalizedTapToSensorPoint(
+                normXX10000: 2000,
+                normYX10000: 3000,
+                rotationAdjustmentDegrees: deg,
+                mirrorHorizontal: true
+            )
+            XCTAssertEqual(pt.x, expectedX, accuracy: 1e-6)
+            XCTAssertEqual(pt.y, expectedY, accuracy: 1e-6)
+        }
+
+        // Out-of-range coordinates clamp to [0.0, 1.0].
+        let clampedNoMirror = mapNormalizedTapToSensorPoint(
+            normXX10000: 15_000,
+            normYX10000: 0,
+            rotationAdjustmentDegrees: 270,
+            mirrorHorizontal: false
+        )
+        XCTAssertEqual(clampedNoMirror.x, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(clampedNoMirror.y, 0.0, accuracy: 1e-6)
+
+        let clampedMirrored = mapNormalizedTapToSensorPoint(
+            normXX10000: 15_000,
+            normYX10000: 12_000,
+            rotationAdjustmentDegrees: 270,
+            mirrorHorizontal: true
+        )
+        XCTAssertEqual(clampedMirrored.x, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(clampedMirrored.y, 1.0, accuracy: 1e-6)
+    }
+
+    func testIsFullSensorFieldOfView() {
+        // Zero/negative maxFullFov disables FOV gating.
+        XCTAssertTrue(isFullSensorFieldOfView(fieldOfView: 40.0, maxFullFov: 0.0))
+        XCTAssertTrue(isFullSensorFieldOfView(fieldOfView: 0.0, maxFullFov: -1.0))
+
+        // Large FOV where maxFullFov - 3.0 (97.0) exceeds 0.95 * maxFullFov (95.0).
+        XCTAssertTrue(isFullSensorFieldOfView(fieldOfView: 97.0, maxFullFov: 100.0))
+        XCTAssertFalse(isFullSensorFieldOfView(fieldOfView: 96.9, maxFullFov: 100.0))
+
+        // Narrower FOV where 0.95 * maxFullFov (47.5) exceeds maxFullFov - 3.0 (47.0).
+        XCTAssertTrue(isFullSensorFieldOfView(fieldOfView: 47.5, maxFullFov: 50.0))
+        XCTAssertFalse(isFullSensorFieldOfView(fieldOfView: 47.4, maxFullFov: 50.0))
+    }
+
+    func testScoreCaptureFormat() {
+        let baseFull = scoreCaptureFormat(
+            fieldOfView: 70.0, maxFullFov: 70.0,
+            isVideoRangeYuv: false, isBinned: false, isHdrSupported: true,
+            formatMaxFps: 120.0, targetFps: 120
+        )
+        let cropped = scoreCaptureFormat(
+            fieldOfView: 60.0, maxFullFov: 70.0,
+            isVideoRangeYuv: true, isBinned: true, isHdrSupported: false,
+            formatMaxFps: 60.0, targetFps: 60
+        )
+        XCTAssertGreaterThan(baseFull, cropped)
+
+        let videoRange = scoreCaptureFormat(
+            fieldOfView: 70.0, maxFullFov: 70.0,
+            isVideoRangeYuv: true, isBinned: false, isHdrSupported: true,
+            formatMaxFps: 120.0, targetFps: 120
+        )
+        XCTAssertEqual(videoRange - baseFull, 100.0, accuracy: 1e-6)
+
+        let binned = scoreCaptureFormat(
+            fieldOfView: 70.0, maxFullFov: 70.0,
+            isVideoRangeYuv: false, isBinned: true, isHdrSupported: true,
+            formatMaxFps: 120.0, targetFps: 120
+        )
+        XCTAssertEqual(binned - baseFull, 50.0, accuracy: 1e-6)
+
+        let nonHdr = scoreCaptureFormat(
+            fieldOfView: 70.0, maxFullFov: 70.0,
+            isVideoRangeYuv: false, isBinned: false, isHdrSupported: false,
+            formatMaxFps: 120.0, targetFps: 120
+        )
+        XCTAssertEqual(nonHdr - baseFull, 20.0, accuracy: 1e-6)
+
+        // Low-power <=60fps readout bonus applies for targetFps <= 60 when formatMaxFps <= 60.5.
+        let lowPower60 = scoreCaptureFormat(
+            fieldOfView: 70.0, maxFullFov: 70.0,
+            isVideoRangeYuv: true, isBinned: true, isHdrSupported: false,
+            formatMaxFps: 60.0, targetFps: 60
+        )
+        let highPower60 = scoreCaptureFormat(
+            fieldOfView: 70.0, maxFullFov: 70.0,
+            isVideoRangeYuv: true, isBinned: true, isHdrSupported: false,
+            formatMaxFps: 120.0, targetFps: 60
+        )
+        XCTAssertEqual(lowPower60 - highPower60, 40.0, accuracy: 1e-6)
+
+        // Omitted when targetFps > 60 even if comparing formats.
+        let target120A = scoreCaptureFormat(
+            fieldOfView: 70.0, maxFullFov: 70.0,
+            isVideoRangeYuv: true, isBinned: true, isHdrSupported: false,
+            formatMaxFps: 120.0, targetFps: 120
+        )
+        let target120B = scoreCaptureFormat(
+            fieldOfView: 70.0, maxFullFov: 70.0,
+            isVideoRangeYuv: true, isBinned: true, isHdrSupported: false,
+            formatMaxFps: 240.0, targetFps: 120
+        )
+        XCTAssertEqual(target120A, target120B, accuracy: 1e-6)
+    }
+
+    func testSelectBestLensId() {
+        let full4k60 = ProfilePriorityKey(
+            isFullFrame: true, width: 3840, height: 2160, framesPerSecond: 60,
+            constrainedHighSpeed: false, bitrateBps: 20_000_000
+        )
+        let full1080p120 = ProfilePriorityKey(
+            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 120,
+            constrainedHighSpeed: false, bitrateBps: 18_000_000
+        )
+        let cropped1080p240 = ProfilePriorityKey(
+            isFullFrame: false, width: 1920, height: 1080, framesPerSecond: 240,
+            constrainedHighSpeed: false, bitrateBps: 25_000_000
+        )
+
+        // 1. Full-frame non-wide beats cropped wide.
+        XCTAssertEqual(
+            selectBestLensId(
+                candidates: [
+                    LensCandidateRankInput(lensId: "wide", bestRecordProfile: cropped1080p240),
+                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full1080p120),
+                ],
+                preferredWideLensId: "wide"
+            ),
+            "ultra"
+        )
+
+        // 2. Wide wins full-frame tie even when another lens has higher-res full-frame profile.
+        XCTAssertEqual(
+            selectBestLensId(
+                candidates: [
+                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full4k60),
+                    LensCandidateRankInput(lensId: "wide", bestRecordProfile: full1080p120),
+                ],
+                preferredWideLensId: "wide"
+            ),
+            "wide"
+        )
+
+        // 3. ProfilePriorityKey breaks ties when neither candidate is preferredWideLensId.
+        XCTAssertEqual(
+            selectBestLensId(
+                candidates: [
+                    LensCandidateRankInput(lensId: "tele", bestRecordProfile: full1080p120),
+                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full4k60),
+                ],
+                preferredWideLensId: "wide"
+            ),
+            "ultra"
+        )
+
+        // 4. Non-nil bestRecordProfile beats nil profile.
+        XCTAssertEqual(
+            selectBestLensId(
+                candidates: [
+                    LensCandidateRankInput(lensId: "tele", bestRecordProfile: nil),
+                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: cropped1080p240),
+                ],
+                preferredWideLensId: "wide"
+            ),
+            "ultra"
+        )
+
+        // 5. Empty candidates falls back to preferredWideLensId or "".
+        XCTAssertEqual(selectBestLensId(candidates: [], preferredWideLensId: "wide"), "wide")
+        XCTAssertEqual(selectBestLensId(candidates: [], preferredWideLensId: nil), "")
+    }
+}

@@ -1,0 +1,44 @@
+name: Luma
+options:
+  bundleIdPrefix: com.luma
+  deploymentTarget:
+    iOS: "17.5"
+  xcodeVersion: "26.6"
+  defaultConfig: Debug
+
+packages:
+  LumaKit:
+    path: LumaKit
+
+targets:
+  Luma:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.5"
+    sources:
+      - path: Sources
+    dependencies:
+      - package: LumaKit
+        product: LumaCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.luma.app
+        INFOPLIST_FILE: Sources/Info.plist
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1"
+
+  LumaTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Tests
+      - path: Sources/Capture/CapturePolicy.swift
+      - path: Sources/Capture/ExposureMath.swift
+      - path: Sources/Codec/HevcCsd.swift
+      - path: Sources/Network/SocketAddressFormatter.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.luma.app.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"

@@ -1,0 +1,78 @@
+[package]
+name = "luma-net"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[lib]
+name = "luma"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["uniffi-cli"]
+
+[features]
+default = ["host", "mobile-core"]
+host = [
+    "iroh/portmapper",
+    "dep:iroh-mdns-address-lookup",
+    "dep:shiguredo_mp4",
+    "dep:memmap2",
+    "dep:tempfile",
+]
+mobile-core = []
+mobile = ["mobile-core", "dep:uniffi"]
+uniffi-cli = ["mobile", "uniffi/cli"]
+qlog = ["iroh/qlog"]
+
+[dependencies]
+iroh = { version = "1", default-features = false, features = [
+    "tls-ring-ml-kem",
+    "fast-apple-datapath",
+    "metrics",
+] }
+noq-proto = { version = "1", default-features = false }
+data-encoding = "2"
+moq-net = { version = "0.22", features = ["async"] }
+kio = { version = "0.7", features = ["async", "runtime"] }
+kodecs-h265 = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+url = "2"
+postcard = { version = "1", features = ["use-std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs"] }
+tokio-util = { version = "0.7", default-features = false }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+# host 专属特性依赖
+iroh-mdns-address-lookup = { version = "0.6", optional = true }
+shiguredo_mp4 = { version = "2026.5", optional = true }
+memmap2 = { version = "0.9", optional = true }
+tempfile = { version = "3", optional = true }
+
+# mobile 专属特性依赖
+uniffi = { version = "0.33", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+unused_async = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace]

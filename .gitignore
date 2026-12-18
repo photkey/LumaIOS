@@ -1,0 +1,28 @@
+# Xcode & XcodeGen generated projects / archives / outputs
+build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+*.xcarchive/
+*.ipa
+*.dSYM.zip
+*.dSYM
+xcuserdata/
+
+# SwiftPM, XCFramework & Rust intermediate build directories
+.build/
+.swiftpm/
+rust-core/target/
+LumaKit/LumaFFI.xcframework/
+generated-swift/
+build-ffi/
+build-swift-tmp/
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.tmp
+*.swp
