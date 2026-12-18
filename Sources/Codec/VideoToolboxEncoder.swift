@@ -319,7 +319,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
                     guard let base = buf.baseAddress else { return OSStatus(kCMBlockBufferBadPointerParameterErr) }
                     return CMBlockBufferCopyDataBytes(
                         blockBuffer,
-                        atOffsetToCopyFrom: 0,
+                        atOffset: 0,
                         dataLength: copyLen,
                         destination: base
                     )
