@@ -793,8 +793,9 @@ final class LumaController {
     private static func hardwareModelIdentifier() -> String {
         var sysinfo = utsname()
         uname(&sysinfo)
-        let id = withUnsafePointer(to: &sysinfo.machine) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: sysinfo.machine)) { cStr in
+        let capacity = MemoryLayout.size(ofValue: sysinfo.machine)
+        let id = withUnsafePointer(to: sysinfo.machine) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: capacity) { cStr in
                 String(cString: cStr)
             }
         }
