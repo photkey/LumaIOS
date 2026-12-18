@@ -316,7 +316,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
             if copyLen > 0 {
                 var copyBuf = [UInt8](repeating: 0, count: copyLen)
                 let copyStatus = copyBuf.withUnsafeMutableBytes { buf -> OSStatus in
-                    guard let base = buf.baseAddress else { return OSStatus(kCMBlockBufferBadBlockPointerErr) }
+                    guard let base = buf.baseAddress else { return OSStatus(kCMBlockBufferBadPointerParameterErr) }
                     return CMBlockBufferCopyDataBytes(
                         blockBuffer,
                         atOffsetToCopyFrom: 0,
