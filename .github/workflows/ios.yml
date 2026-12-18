@@ -30,8 +30,9 @@ jobs:
           command -v xcodegen >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           xcodegen --version
 
-      - name: Cache Rust toolchain build artifacts
-        uses: actions/cache@v6
+      - name: Restore Rust toolchain build cache
+        id: rust-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -56,6 +57,17 @@ jobs:
           cargo run --no-default-features --features uniffi-cli --bin uniffi-bindgen -- \
             generate --library target/debug/libluma.dylib \
             --language swift --out-dir ../generated-swift
+
+      - name: Save Rust toolchain build cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust-core/target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       - name: Package LumaFFI.xcframework & Swift bindings
         run: |
