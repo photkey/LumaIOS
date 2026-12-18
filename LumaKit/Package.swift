@@ -22,6 +22,11 @@ let package = Package(
             dependencies: ["LumaFFI"],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
+            ],
+            linkerSettings: [
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("Security"),
+                .linkedLibrary("resolv"),
             ]
         ),
     ]

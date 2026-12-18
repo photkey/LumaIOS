@@ -39,13 +39,15 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust-core/target
-          key: ${{ runner.os }}-rust-ios-${{ hashFiles('rust-core/Cargo.lock', 'rust-core/rust-toolchain.toml') }}
+          key: ${{ runner.os }}-rust-ios17.5-${{ hashFiles('rust-core/Cargo.lock', 'rust-core/rust-toolchain.toml') }}
           restore-keys: |
+            ${{ runner.os }}-rust-ios17.5-
             ${{ runner.os }}-rust-ios-
 
       - name: Build Rust luma-net (aarch64-apple-ios) & Swift UniFFI bindings
         working-directory: rust-core
         env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.5"
           LUMA_DEFAULT_IROH_RELAY_URL: ${{ secrets.LUMA_DEFAULT_IROH_RELAY_URL }}
           LUMA_DEFAULT_MOQ_RELAY_URL: ${{ secrets.LUMA_DEFAULT_MOQ_RELAY_URL }}
           LUMA_DEFAULT_RELAY_TOKEN: ${{ secrets.LUMA_DEFAULT_RELAY_TOKEN }}
