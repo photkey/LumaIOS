@@ -2850,6 +2850,20 @@ async fn run_broadcast_track_loop(
                 let store = &store_g;
                 let pts_us = (hdr.frame_id as i64) * (1_000_000 / hdr.nominal_fps.max(1) as i64);
 
+                let store_spec_override = spec_override
+                    .map(|s| TrackSpec {
+                        color_spec: hdr_color_spec,
+                        ..s
+                    })
+                    .or_else(|| {
+                        store_spec
+                            .filter(|st| st.color_spec != hdr_color_spec)
+                            .map(|st| TrackSpec {
+                                color_spec: hdr_color_spec,
+                                ..st
+                            })
+                    });
+
                 if let Ok((_meta, inserted, progress)) = store.append_frame_with_status(
                     IngestFrame {
                         device_id: &device_id_g,
@@ -2861,7 +2875,7 @@ async fn run_broadcast_track_loop(
                         flags: hdr.flags as u32,
                         annexb_bytes: &annexb,
                     },
-                    spec_override,
+                    store_spec_override,
                 ) {
                     if !inserted {
                         continue;

@@ -12,7 +12,7 @@ use crate::mp4_archive::{
     ArchiveSampleMeta, MmapMp4Track, commit_faststart_mp4_tmp, write_faststart_mp4_streaming_to_tmp,
 };
 use crate::protocol::{
-    DEFAULT_HOST_RAM_BUDGET_BYTES, EncodedFramePacket, FrameMeta, SessionStoreReader,
+    ColorSpec, DEFAULT_HOST_RAM_BUDGET_BYTES, EncodedFramePacket, FrameMeta, SessionStoreReader,
     TimelineColumn, TrackDrainProgress, TrackSpec, device_mp4_filename,
 };
 
@@ -614,7 +614,11 @@ impl UnifiedSessionStore {
             Cow::Borrowed(slice) => bytes::Bytes::copy_from_slice(slice),
             Cow::Owned(vec) => bytes::Bytes::from(vec),
         };
-        Ok((stored.meta, track.spec, bytes))
+        let mut spec = track.spec;
+        spec.color_spec = ColorSpec::from_lmf1_flags(stored.meta.flags as u8).map_err(|e| {
+            format!("invalid frame color_spec flags on '{device_id}'#{frame_id}: {e}")
+        })?;
+        Ok((stored.meta, spec, bytes))
     }
 }
 
@@ -1209,5 +1213,42 @@ mod tests {
         let total_in_cols: u32 = cols.iter().map(|c| u32::from(c.frame_count)).sum();
         assert_eq!(cols.len(), 10);
         assert_eq!(total_in_cols, 3150);
+    }
+
+    #[test]
+    fn read_encoded_frame_bytes_decodes_authoritative_per_frame_color_spec_from_flags() {
+        use crate::protocol::{ChromaSiting, ColorMatrix, ColorRange, FLAG_KEYFRAME};
+
+        let store = UnifiedSessionStore::new("s-color", 1);
+        let default_spec = test_spec();
+        store.ensure_track("cam1", default_spec);
+        let frame_color = ColorSpec {
+            matrix: ColorMatrix::Bt601,
+            range: ColorRange::Full,
+            siting: ChromaSiting::Center,
+        };
+        let flags = FLAG_KEYFRAME | u32::from(frame_color.to_lmf1_flags_bits());
+        store
+            .append_frame(
+                IngestFrame {
+                    device_id: "cam1",
+                    group_key: 0,
+                    frame_id: 7,
+                    gop_idr_frame_id: 7,
+                    pts_us: 7_000,
+                    capture_utc_us: 7_000,
+                    flags,
+                    annexb_bytes: &[0, 0, 0, 1, 0x26],
+                },
+                None,
+            )
+            .expect("append frame");
+        let (meta, spec, bytes) = store
+            .read_encoded_frame_bytes("cam1", 7)
+            .expect("read frame");
+        assert_eq!(meta.frame_id, 7);
+        assert_eq!(spec.color_spec, frame_color);
+        assert_eq!(spec.width, default_spec.width);
+        assert_eq!(bytes.as_ref(), &[0, 0, 0, 1, 0x26]);
     }
 }

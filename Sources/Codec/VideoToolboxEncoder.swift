@@ -248,46 +248,23 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         from formatDesc: CMFormatDescription,
         inputPixelFormat: OSType
     ) -> ColorSpec {
-        let matrixStr = CMFormatDescriptionGetExtension(
-            formatDesc,
-            extensionKey: kCMFormatDescriptionExtension_YCbCrMatrix
-        ) as? String
-        let matrix: ColorMatrix = (matrixStr == (kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4 as String))
-            ? .bt601
-            : .bt709
-
-        let range: ColorRange
-        if let fullRange = CMFormatDescriptionGetExtension(
-            formatDesc,
-            extensionKey: kCMFormatDescriptionExtension_FullRangeVideo
-        ) as? Bool {
-            range = fullRange ? .full : .limited
-        } else if inputPixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
-            range = .full
-        } else {
-            range = .limited
+        let extracted = extractHevcColorSpecComponents(
+            from: formatDesc,
+            inputPixelFormat: inputPixelFormat
+        )
+        let matrix: ColorMatrix = switch extracted.matrix {
+        case .bt709: .bt709
+        case .bt601: .bt601
         }
-
-        let siting: ChromaSiting
-        if let chromaStr = (CMFormatDescriptionGetExtension(
-            formatDesc,
-            extensionKey: kCMFormatDescriptionExtension_ChromaLocationTopField
-        ) as? String) ?? (CMFormatDescriptionGetExtension(
-            formatDesc,
-            extensionKey: kCMFormatDescriptionExtension_ChromaLocationBottomField
-        ) as? String) {
-            if chromaStr == (kCMFormatDescriptionChromaLocation_Center as String) {
-                siting = .center
-            } else if chromaStr == (kCMFormatDescriptionChromaLocation_TopLeft as String) {
-                siting = .topLeft
-            } else {
-                siting = .left
-            }
-        } else {
-            // HEVC VUI default (ISO/IEC 23008-2 E.3.1): chroma_sample_loc_type = 0 (Left).
-            siting = .left
+        let range: ColorRange = switch extracted.range {
+        case .limited: .limited
+        case .full: .full
         }
-
+        let siting: ChromaSiting = switch extracted.siting {
+        case .left: .left
+        case .center: .center
+        case .topLeft: .topLeft
+        }
         return ColorSpec(matrix: matrix, range: range, siting: siting)
     }
 

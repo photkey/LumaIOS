@@ -1,5 +1,75 @@
 import CoreMedia
+import CoreVideo
 import Foundation
+
+enum HevcColorMatrix: Equatable {
+    case bt709
+    case bt601
+}
+
+enum HevcColorRange: Equatable {
+    case limited
+    case full
+}
+
+enum HevcChromaSiting: Equatable {
+    case left
+    case center
+    case topLeft
+}
+
+struct HevcExtractedColorSpec: Equatable {
+    let matrix: HevcColorMatrix
+    let range: HevcColorRange
+    let siting: HevcChromaSiting
+}
+
+func extractHevcColorSpecComponents(
+    from formatDesc: CMFormatDescription,
+    inputPixelFormat: OSType
+) -> HevcExtractedColorSpec {
+    let matrixStr = CMFormatDescriptionGetExtension(
+        formatDesc,
+        extensionKey: kCMFormatDescriptionExtension_YCbCrMatrix
+    ) as? String
+    let matrix: HevcColorMatrix = (matrixStr == (kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4 as String))
+        ? .bt601
+        : .bt709
+
+    let range: HevcColorRange
+    if let fullRange = CMFormatDescriptionGetExtension(
+        formatDesc,
+        extensionKey: kCMFormatDescriptionExtension_FullRangeVideo
+    ) as? Bool {
+        range = fullRange ? .full : .limited
+    } else if inputPixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+        range = .full
+    } else {
+        range = .limited
+    }
+
+    let siting: HevcChromaSiting
+    if let chromaStr = (CMFormatDescriptionGetExtension(
+        formatDesc,
+        extensionKey: kCMFormatDescriptionExtension_ChromaLocationTopField
+    ) as? String) ?? (CMFormatDescriptionGetExtension(
+        formatDesc,
+        extensionKey: kCMFormatDescriptionExtension_ChromaLocationBottomField
+    ) as? String) {
+        if chromaStr == (kCMFormatDescriptionChromaLocation_Center as String) {
+            siting = .center
+        } else if chromaStr == (kCMFormatDescriptionChromaLocation_TopLeft as String) {
+            siting = .topLeft
+        } else {
+            siting = .left
+        }
+    } else {
+        // HEVC VUI default (ISO/IEC 23008-2 E.3.1): chroma_sample_loc_type = 0 (Left).
+        siting = .left
+    }
+
+    return HevcExtractedColorSpec(matrix: matrix, range: range, siting: siting)
+}
 
 func extractHevcCsd(from formatDesc: CMFormatDescription) -> (Data, UInt8) {
     var paramCount: Int = 0

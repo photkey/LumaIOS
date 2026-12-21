@@ -1,10 +1,70 @@
 import CoreGraphics
 import CoreMedia
+import CoreVideo
 import Foundation
 import Network
 import XCTest
 
 final class LumaCoreLogicTests: XCTestCase {
+    func testExtractHevcColorSpecComponentsCoversMatrixRangeAndSitingFallbacks() {
+        func makeFormatDesc(_ extensions: [CFString: Any]?) -> CMFormatDescription {
+            var desc: CMFormatDescription?
+            let cfExt = extensions.map { $0 as CFDictionary }
+            let status = CMVideoFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                codecType: kCMVideoCodecType_HEVC,
+                width: 1920,
+                height: 1080,
+                extensions: cfExt,
+                formatDescriptionOut: &desc
+            )
+            XCTAssertEqual(status, noErr)
+            return desc!
+        }
+
+        let explicit601FullCenter = makeFormatDesc([
+            kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
+            kCMFormatDescriptionExtension_FullRangeVideo: true,
+            kCMFormatDescriptionExtension_ChromaLocationTopField: kCMFormatDescriptionChromaLocation_Center,
+        ])
+        XCTAssertEqual(
+            extractHevcColorSpecComponents(
+                from: explicit601FullCenter,
+                inputPixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            ),
+            HevcExtractedColorSpec(matrix: .bt601, range: .full, siting: .center)
+        )
+
+        let explicit709LimitedTopLeftBottom = makeFormatDesc([
+            kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+            kCMFormatDescriptionExtension_FullRangeVideo: false,
+            kCMFormatDescriptionExtension_ChromaLocationBottomField: kCMFormatDescriptionChromaLocation_TopLeft,
+        ])
+        XCTAssertEqual(
+            extractHevcColorSpecComponents(
+                from: explicit709LimitedTopLeftBottom,
+                inputPixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            ),
+            HevcExtractedColorSpec(matrix: .bt709, range: .limited, siting: .topLeft)
+        )
+
+        let emptyExt = makeFormatDesc(nil)
+        XCTAssertEqual(
+            extractHevcColorSpecComponents(
+                from: emptyExt,
+                inputPixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            ),
+            HevcExtractedColorSpec(matrix: .bt709, range: .full, siting: .left)
+        )
+        XCTAssertEqual(
+            extractHevcColorSpecComponents(
+                from: emptyExt,
+                inputPixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            ),
+            HevcExtractedColorSpec(matrix: .bt709, range: .limited, siting: .left)
+        )
+    }
+
     func testSolveMatchedExposureParams() {
         let bright = solveMatchedExposureParams(
             minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
