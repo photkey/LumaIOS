@@ -629,8 +629,14 @@ impl SessionStoreReader for UnifiedSessionStore {
 
     fn device_ids(&self) -> Vec<String> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let mut ids: Vec<String> = guard.tracks.keys().cloned().collect();
+        let mut ids: Vec<String> = guard
+            .tracks
+            .keys()
+            .chain(guard.pending.keys())
+            .cloned()
+            .collect();
         ids.sort();
+        ids.dedup();
         ids
     }
 
