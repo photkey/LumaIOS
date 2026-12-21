@@ -43,6 +43,8 @@ const MAX_LIVE_OPEN_GROUPS: usize = 2;
 const LIVE_RX_STALL_KEYFRAME_MS: u64 = 3000;
 const NO_LIVE_FRAME_WATERMARK: u64 = u64::MAX;
 const HOST_ORIGIN_CACHE_BUDGET_BYTES: u64 = 32 << 20;
+const UNPAIRED_LAN_HINT_TTL: Duration = Duration::from_secs(120);
+const MAX_UNPAIRED_LAN_HINTS: usize = 64;
 const HOST_ORIGIN_CACHE_EXPIRY: Duration = Duration::from_secs(10);
 const EXTRA_EVENT_CONTROL_RESERVE: usize = 16;
 
@@ -289,6 +291,7 @@ struct HostShared {
     paired_persist: Mutex<PairedPersistState>,
     paired_persist_done: Notify,
     addr_hints: RwLock<HashMap<EndpointId, Vec<SocketAddr>>>,
+    unpaired_lan_hints: RwLock<HashMap<EndpointId, (Vec<SocketAddr>, Instant)>>,
     device_consumers: RwLock<HashMap<String, (bool, bool)>>,
     track_specs: RwLock<HashMap<String, TrackSpec>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
@@ -453,6 +456,18 @@ impl HostShared {
                 addr.addrs.insert(TransportAddr::Ip(sa));
             }
         }
+        let now = Instant::now();
+        if let Some((hints, seen_at)) = self
+            .unpaired_lan_hints
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer_id)
+            && now.duration_since(*seen_at) <= UNPAIRED_LAN_HINT_TTL
+        {
+            for &sa in hints {
+                addr.addrs.insert(TransportAddr::Ip(sa));
+            }
+        }
         let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
         match cfg.iroh_relay_mode {
             IrohRelayMode::Disabled => {}
@@ -491,6 +506,40 @@ impl HostShared {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(peer_id, addrs);
         }
+    }
+
+    fn record_unpaired_lan_hint(&self, conn: &Connection) {
+        let peer_id = conn.remote_id();
+        if self.find_paired_by_endpoint(&peer_id).is_some() {
+            return;
+        }
+        let mut addrs = Vec::new();
+        for p in conn.paths().iter() {
+            if let TransportAddr::Ip(sa) = p.remote_addr()
+                && !addrs.contains(sa)
+            {
+                addrs.push(*sa);
+            }
+        }
+        if addrs.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .unpaired_lan_hints
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (_, seen_at)| now.duration_since(*seen_at) <= UNPAIRED_LAN_HINT_TTL);
+        if !guard.contains_key(&peer_id)
+            && guard.len() >= MAX_UNPAIRED_LAN_HINTS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, seen_at))| *seen_at)
+                .map(|(k, _)| *k)
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(peer_id, (addrs, now));
     }
 
     fn is_epoch_preempted(&self, epoch: u64, is_record: bool) -> bool {
@@ -1140,6 +1189,7 @@ impl LumaHost {
             paired_persist: Mutex::new(PairedPersistState::default()),
             paired_persist_done: Notify::new(),
             addr_hints: RwLock::new(HashMap::new()),
+            unpaired_lan_hints: RwLock::new(HashMap::new()),
             device_consumers: RwLock::new(HashMap::new()),
             track_specs: RwLock::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
@@ -1453,6 +1503,11 @@ impl LumaHost {
             )));
         }
         self.shared.record_conn_addr_hints(&conn);
+        self.shared
+            .unpaired_lan_hints
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&peer_id);
         let persist_shared = Arc::clone(&self.shared);
         let _ = tokio::task::spawn_blocking(move || {
             persist_shared.persist_paired_devices();
@@ -3026,6 +3081,7 @@ async fn handle_incoming_ctrl_connection(
                     .await
                 }
                 Err(reason) => {
+                    shared.record_unpaired_lan_hint(&conn);
                     let ack = HostMsg::HelloAck {
                         accepted: false,
                         alias: String::new(),
@@ -3050,6 +3106,18 @@ async fn handle_incoming_ctrl_connection(
                     Err(reason)
                 }
             }
+        }
+        ClientMsg::LanPresence => {
+            shared.record_unpaired_lan_hint(&conn);
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                tokio::select! {
+                    _ = send.stopped() => {}
+                    _ = conn.closed() => {}
+                }
+            })
+            .await;
+            Ok(())
         }
         _ => {
             conn.close(403u32.into(), b"host_initiates_bind_only");
@@ -3349,6 +3417,7 @@ async fn run_active_peer_session(
                 break;
             }
             ClientMsg::Heartbeat
+            | ClientMsg::LanPresence
             | ClientMsg::BindResponse { .. }
             | ClientMsg::Hello { .. }
             | ClientMsg::HelloAck { .. } => {}
@@ -4796,5 +4865,191 @@ mod host_tests {
         assert_eq!(saved.zoom_ratio_x100, 124);
         assert_eq!(saved.focus_mode, FocusMode::Auto);
         assert_eq!(saved.focus_distance_millidiopters, 0);
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn unpaired_lan_presence_enables_relayless_bind_and_rebind_after_unpair() {
+        use crate::protocol::{ClientConfig, MobileEvent, MobileEventListener};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = LumaHostConfig {
+            host_name: "PresenceHost".to_string(),
+            secret_key: Some(SecretKey::generate()),
+            paired_db_path: Some(tmp.path().join("paired.json")),
+            iroh_relay_mode: IrohRelayMode::Disabled,
+            custom_iroh_relay_urls: Vec::new(),
+            iroh_relay_token: String::new(),
+            moq_relay_url: String::new(),
+            moq_relay_token: String::new(),
+            moq_routing: MoqRouting::Auto,
+            loopback_only: true,
+            enable_mdns: false,
+            ..Default::default()
+        };
+        let host = LumaHost::bind(cfg, None).await.expect("bind host");
+        let host_id = host.shared.endpoint.id();
+        let host_code = host.host_device_code();
+        let host_csv = host
+            .shared
+            .endpoint
+            .addr()
+            .ip_addrs()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(!host_csv.is_empty(), "host must expose loopback address");
+
+        struct AutoApprove {
+            client: std::sync::OnceLock<Arc<crate::mobile_client::LumaMobileClient>>,
+        }
+        impl MobileEventListener for AutoApprove {
+            fn on_event(&self, ev: MobileEvent) {
+                if let MobileEvent::BindRequestReceived { request_id, .. } = ev
+                    && let Some(c) = self.client.get()
+                {
+                    let _ = c.respond_bind_request(request_id, true);
+                }
+            }
+        }
+        struct Proxy(Arc<AutoApprove>);
+        impl MobileEventListener for Proxy {
+            fn on_event(&self, ev: MobileEvent) {
+                self.0.on_event(ev);
+            }
+        }
+        let cb = Arc::new(AutoApprove {
+            client: std::sync::OnceLock::new(),
+        });
+        let client_cfg = ClientConfig {
+            device_model: "PresencePhone".to_string(),
+            os: "TestOS".to_string(),
+            os_version: "1.0".to_string(),
+            secret_path: tmp.path().join("mob_secret").to_string_lossy().into_owned(),
+            paired_host_path: tmp
+                .path()
+                .join("mobile_paired.json")
+                .to_string_lossy()
+                .into_owned(),
+            ram_budget_bytes: 16 * 1024 * 1024,
+            iroh_relay_url: "disabled".to_string(),
+            iroh_relay_token: String::new(),
+            moq_relay_url: "disabled".to_string(),
+            moq_relay_token: String::new(),
+        };
+        let client = crate::mobile_client::LumaMobileClient::new(
+            client_cfg,
+            Box::new(Proxy(Arc::clone(&cb))),
+        )
+        .expect("mobile client");
+        let _ = cb.client.set(Arc::clone(&client));
+        let mobile_code = client.device_code();
+        let mobile_id = parse_device_code(&mobile_code).expect("parse mobile code");
+
+        let caps = crate::protocol::DeviceCapabilities {
+            bluetooth_audio: false,
+            lenses: vec![],
+            live_profiles: vec![],
+            record_profiles: vec![],
+            current_selection: crate::protocol::MediaSelection {
+                live_profile_id: "720p30".to_string(),
+                live_bitrate_bps: 3_000_000,
+                record_profile_id: "1080p60".to_string(),
+                record_bitrate_bps: 10_000_000,
+                lens_id: "0".to_string(),
+                rotation_adjustment_degrees: 0,
+                zoom_ratio_x100: 100,
+                exposure_compensation: 0,
+                antibanding_mode: crate::protocol::AntibandingMode::Auto,
+                mirror_horizontal: false,
+                exposure_mode: crate::protocol::ExposureMode::Auto,
+                exposure_time_ns: 0,
+                sensitivity_iso: 0,
+                focus_mode: crate::protocol::FocusMode::Auto,
+                focus_distance_millidiopters: 0,
+                isp_denoise_minimal: false,
+            },
+        };
+        let c_start = Arc::clone(&client);
+        tokio::task::spawn_blocking(move || c_start.start(caps))
+            .await
+            .unwrap()
+            .expect("client start");
+        client.add_lan_addr(format!("{host_code} (2)"), host_csv);
+
+        let wait_for_hint = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if host
+                        .shared
+                        .unpaired_lan_hints
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&mobile_id)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("host must learn unpaired mobile LAN address via ClientMsg::LanPresence");
+        };
+
+        // First bind with ZERO register_addr_hint and relay disabled.
+        wait_for_hint().await;
+        let bound = host
+            .bind_device_by_code(&mobile_code, None, CancellationToken::new())
+            .await
+            .expect("relay-less first bind via LanPresence");
+        assert!(
+            !host
+                .shared
+                .unpaired_lan_hints
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&mobile_id),
+            "binding must clear mobile from unpaired_lan_hints"
+        );
+        assert_ne!(host_id, mobile_id);
+
+        // Wait until the upgraded live control session is registered before unpairing.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if host
+                    .shared
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&bound.device_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("bound control session must register on host");
+
+        // Unpair from host; mobile must automatically re-announce LanPresence without a new add_lan_addr call.
+        assert!(host.unpair_peer(&bound.device_id, "test_unpair"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.is_paired() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("mobile must clear pairing after host unpair");
+
+        wait_for_hint().await;
+        let rebound = host
+            .bind_device_by_code(&mobile_code, None, CancellationToken::new())
+            .await
+            .expect("relay-less re-bind after unpair via LanPresence");
+        assert_ne!(rebound.device_id, "");
+
+        let c_disc = Arc::clone(&client);
+        let _ = tokio::task::spawn_blocking(move || c_disc.disconnect()).await;
+        host.shutdown().await;
     }
 }

@@ -1120,6 +1120,7 @@ pub enum ClientMsg {
         seq: u32,
         t1_mono_us: i64,
     },
+    LanPresence,
 }
 
 /// Control plane messages sent from desktop host to mobile client.

@@ -17,7 +17,7 @@ required-features = ["uniffi-cli"]
 default = ["host", "mobile-core"]
 host = [
     "iroh/portmapper",
-    "dep:iroh-mdns-address-lookup",
+    "dep:swarm-discovery",
     "dep:shiguredo_mp4",
     "dep:memmap2",
     "dep:tempfile",
@@ -50,7 +50,7 @@ thiserror = "2"
 tracing = "0.1"
 
 # host 专属特性依赖
-iroh-mdns-address-lookup = { version = "0.6", optional = true }
+swarm-discovery = { version = "0.6", optional = true }
 shiguredo_mp4 = { version = "2026.5", optional = true }
 memmap2 = { version = "0.9", optional = true }
 tempfile = { version = "3", optional = true }

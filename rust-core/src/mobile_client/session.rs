@@ -30,7 +30,7 @@ use crate::protocol::{
     MODE_LIVE, MODE_RECORD, MODE_STANDBY, MOQ_HANDSHAKE_TIMEOUT, MobileConnState, MobileEvent,
     MobileEventListener, MobileIdentity, MoqRouting, TelemetrySnapshot, ThermalState,
     TrackBeginParams, encode_device_code, format_device_code_short, moq_namespace_prefix,
-    moq_versions, next_conn_gen, peer_node_id, read_ctrl_msg, write_ctrl_msg,
+    moq_versions, next_conn_gen, parse_device_code, peer_node_id, read_ctrl_msg, write_ctrl_msg,
 };
 use crate::relay_link::{RelayLinkConfig, RelayLinkHandle, spawn_relay_link};
 use crate::transport_iroh::{
@@ -197,6 +197,7 @@ struct SessionShared {
     persistent_origin: Mutex<Option<PersistentOrigin>>,
     active_conn: Mutex<Option<ActiveConnectionHandles>>,
     reconnect_task: Mutex<Option<(u64, JoinHandle<()>)>>,
+    presence_task: Mutex<Option<JoinHandle<()>>>,
     rt_handle: tokio::runtime::Handle,
 }
 
@@ -632,6 +633,35 @@ impl SessionShared {
         }
     }
 
+    fn stop_unpaired_presence_supervisor(&self) {
+        if let Some(task) = self
+            .presence_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+
+    fn unpaired_presence_targets(&self) -> Vec<(EndpointId, Vec<SocketAddr>)> {
+        let guard = self.lan_addrs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_host: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
+        for (key, addrs) in guard.iter() {
+            let base_key = key.split([' ', '-']).next().unwrap_or(key);
+            let Ok(host_id) = parse_device_code(base_key) else {
+                continue;
+            };
+            let entry = by_host.entry(host_id).or_default();
+            for &sa in addrs {
+                if !entry.contains(&sa) {
+                    entry.push(sa);
+                }
+            }
+        }
+        by_host.into_iter().collect()
+    }
+
     /// Clears `active_conn` if it still matches `conn_gen`, cancelling and aborting sibling tasks
     /// without touching a newer replacement connection.
     fn clear_active_conn_if_gen(&self, conn_gen: u64) {
@@ -827,6 +857,7 @@ impl SessionShared {
         self.rt_handle.spawn(async move {
             sh.sync_endpoint_relay_policy().await;
         });
+        spawn_unpaired_presence_supervisor(Arc::clone(self));
     }
 }
 
@@ -985,6 +1016,7 @@ impl MobileSessionRunner {
             persistent_origin: Mutex::new(None),
             active_conn: Mutex::new(None),
             reconnect_task: Mutex::new(None),
+            presence_task: Mutex::new(None),
             rt_handle,
         });
 
@@ -1058,6 +1090,7 @@ impl MobileSessionRunner {
                     path_kind: LinkPathKind::Disconnected,
                     srtt_us: 0,
                 });
+            spawn_unpaired_presence_supervisor(Arc::clone(&self.shared));
         }
         Ok(())
     }
@@ -1160,6 +1193,7 @@ impl MobileSessionRunner {
         self.rt().spawn(async move {
             sh.sync_endpoint_relay_policy().await;
         });
+        spawn_unpaired_presence_supervisor(Arc::clone(&self.shared));
         Ok(())
     }
 
@@ -1316,8 +1350,18 @@ impl MobileSessionRunner {
                 .unwrap_or_else(|e| e.into_inner());
             if guard.get(&key) != Some(&parsed) {
                 guard.insert(key, parsed);
-                drop(guard);
-                self.shared.lan_notify.notify_waiters();
+            }
+            drop(guard);
+            self.shared.lan_notify.notify_waiters();
+            if !self.shared.manual_disconnect.load(Ordering::Acquire)
+                && self
+                    .shared
+                    .saved_record
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            {
+                spawn_unpaired_presence_supervisor(Arc::clone(&self.shared));
             }
         }
     }
@@ -1389,6 +1433,7 @@ impl MobileSessionRunner {
         crate::mobile_client::unregister_active_ingest(&self.shared.ingest);
         self.shared.manual_disconnect.store(true, Ordering::Release);
         self.shared.stop_reconnect_supervisor();
+        self.shared.stop_unpaired_presence_supervisor();
         self.shared.close_all_active_moq_conns(b"disconnect");
         self.shared.set_relay_rtt_handle(None);
         if let Some(pending) = self
@@ -1937,6 +1982,7 @@ fn activate_control_session(
             tasks: Vec::new(),
         })
     };
+    shared.stop_unpaired_presence_supervisor();
 
     let superseded_prior = prev_to_close.is_some();
     if let Some(mut old) = prev_to_close {
@@ -2716,6 +2762,96 @@ fn lan_key_matches_host(key: &str, host_hex: &str, host_code: &str) -> bool {
     key == "_default"
         || base_key.eq_ignore_ascii_case(host_hex)
         || base_key.eq_ignore_ascii_case(host_code)
+}
+
+fn spawn_unpaired_presence_supervisor(shared: Arc<SessionShared>) {
+    if shared.manual_disconnect.load(Ordering::Acquire)
+        || shared
+            .saved_record
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    {
+        return;
+    }
+    let mut slot = shared
+        .presence_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+        return;
+    }
+    let handle = shared.rt_handle.clone();
+    let task_shared = Arc::clone(&shared);
+    let task = handle.spawn(async move {
+        loop {
+            let mut connected_woke = std::pin::pin!(task_shared.connected_notify.notified());
+            connected_woke.as_mut().enable();
+            let mut lan_woke = std::pin::pin!(task_shared.lan_notify.notified());
+            lan_woke.as_mut().enable();
+
+            if task_shared.manual_disconnect.load(Ordering::Acquire)
+                || task_shared
+                    .saved_record
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            {
+                break;
+            }
+
+            let targets = task_shared.unpaired_presence_targets();
+            if !targets.is_empty()
+                && let Ok(endpoint) = task_shared.ensure_persistent_endpoint().await
+            {
+                for (host_id, addrs) in targets {
+                    if task_shared.manual_disconnect.load(Ordering::Acquire)
+                        || task_shared
+                            .saved_record
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some()
+                    {
+                        return;
+                    }
+                    let mut dial_addr = EndpointAddr::new(host_id);
+                    for sa in addrs {
+                        dial_addr.addrs.insert(TransportAddr::Ip(sa));
+                    }
+                    let Ok(Ok(conn)) = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        endpoint.connect(dial_addr, ALPN_CTRL),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    if let Ok(Ok((mut send, mut recv))) =
+                        tokio::time::timeout(Duration::from_secs(2), conn.open_bi()).await
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            write_ctrl_msg(&mut send, &ClientMsg::LanPresence),
+                        )
+                        .await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(16))
+                            .await;
+                    }
+                    conn.close(0u32.into(), b"lan_presence_ok");
+                }
+            }
+
+            tokio::select! {
+                _ = connected_woke => break,
+                _ = lan_woke => {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            }
+        }
+    });
+    *slot = Some(task);
 }
 
 fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {

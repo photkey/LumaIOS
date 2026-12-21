@@ -334,38 +334,9 @@ async fn bind_endpoint_with_ips(
 
     #[cfg(feature = "host")]
     let mdns_handle = if let Some(service_name) = enable_mdns_service {
-        // Restrict mDNS announcements to local LAN addresses (excluding TUN virtual adapters)
-        // plus relay URL TXT so WAN reflexive addresses never overwrite LAN SRV ports.
-        let lan_filter = AddrFilter::new(|addrs| {
-            let filtered: Vec<TransportAddr> = addrs
-                .iter()
-                .filter(|addr| match addr {
-                    TransportAddr::Ip(sa) if is_filtered_candidate_ip(sa.ip()) => false,
-                    TransportAddr::Ip(sa) => match sa.ip() {
-                        IpAddr::V4(v4) => v4.is_private(),
-                        IpAddr::V6(v6) => {
-                            !v6.is_loopback()
-                                && !v6.is_unspecified()
-                                && (v6.segments()[0] & 0xfe00) == 0xfc00
-                        }
-                    },
-                    TransportAddr::Relay(_) => true,
-                    _ => false,
-                })
-                .cloned()
-                .collect();
-            if filtered.is_empty() {
-                Cow::Borrowed(addrs)
-            } else {
-                Cow::Owned(filtered)
-            }
-        });
-        match iroh_mdns_address_lookup::MdnsAddressLookup::builder()
-            .service_name(service_name)
-            .addr_filter(lan_filter)
-            .build(ep.id())
-        {
+        match LanMdnsAdvertiser::new(service_name, ep.id()) {
             Ok(mdns) => {
+                let mdns = Arc::new(mdns);
                 if let Ok(svc) = ep.address_lookup() {
                     svc.add(mdns.clone());
                 }
@@ -445,7 +416,111 @@ pub async fn bind_client_endpoint_on_port(
 }
 
 #[cfg(feature = "host")]
-pub type MdnsHandle = iroh_mdns_address_lookup::MdnsAddressLookup;
+pub struct LanMdnsAdvertiser {
+    guard: swarm_discovery::DropGuard,
+    active_v4: std::sync::Mutex<std::collections::BTreeSet<Ipv4Addr>>,
+}
+
+#[cfg(feature = "host")]
+impl std::fmt::Debug for LanMdnsAdvertiser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanMdnsAdvertiser").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "host")]
+impl LanMdnsAdvertiser {
+    fn new(service_name: &str, endpoint_id: iroh::EndpointId) -> Result<Self, String> {
+        let handle = tokio::runtime::Handle::current();
+        let guard = swarm_discovery::Discoverer::new_interactive(
+            service_name.to_string(),
+            crate::protocol::encode_device_code(&endpoint_id),
+        )
+        .with_ip_class(swarm_discovery::IpClass::Auto)
+        .spawn(&handle)
+        .map_err(|e| format!("swarm-discovery spawn failed: {e}"))?;
+        Ok(Self {
+            guard,
+            active_v4: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        })
+    }
+}
+
+#[cfg(feature = "host")]
+fn is_lan_mdns_ip(ip: IpAddr) -> bool {
+    if is_filtered_candidate_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => {
+            !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+#[cfg(feature = "host")]
+impl iroh::address_lookup::AddressLookup for LanMdnsAdvertiser {
+    fn publish(&self, data: &iroh::address_lookup::EndpointData) {
+        let mut by_port: std::collections::HashMap<u16, Vec<IpAddr>> =
+            std::collections::HashMap::new();
+        let mut next_v4: std::collections::BTreeSet<Ipv4Addr> = std::collections::BTreeSet::new();
+        for sa in data.ip_addrs() {
+            let ip = sa.ip();
+            if !is_lan_mdns_ip(ip) {
+                continue;
+            }
+            if let IpAddr::V4(v4) = ip {
+                next_v4.insert(v4);
+            }
+            let entry = by_port.entry(sa.port()).or_default();
+            if !entry.contains(&ip) {
+                entry.push(ip);
+            }
+        }
+
+        // Reconcile per-interface IPv4 multicast sockets before publishing addresses so
+        // announcements egress on physical LAN adapters even when a TUN owns the default route.
+        {
+            let mut active = self.active_v4.lock().unwrap_or_else(|e| e.into_inner());
+            for old_ip in active.difference(&next_v4) {
+                self.guard.remove_interface_v4(*old_ip);
+            }
+            for new_ip in next_v4.difference(&active) {
+                self.guard.add_interface_v4(*new_ip);
+            }
+            *active = next_v4;
+        }
+
+        self.guard.remove_all();
+        for (port, ips) in by_port {
+            self.guard.add(port, ips);
+        }
+        if let Some(relay) = data.relay_urls().next() {
+            if let Err(err) = self
+                .guard
+                .set_txt_attribute("relay".to_string(), Some(relay.to_string()))
+            {
+                tracing::warn!(%err, "failed to set mDNS relay TXT attribute");
+            }
+        } else {
+            self.guard.remove_txt_attribute("relay".to_string());
+        }
+        if let Some(user_data) = data.user_data() {
+            if let Err(err) = self
+                .guard
+                .set_txt_attribute("user-data".to_string(), Some(user_data.to_string()))
+            {
+                tracing::warn!(%err, "failed to set mDNS user-data TXT attribute");
+            }
+        } else {
+            self.guard.remove_txt_attribute("user-data".to_string());
+        }
+    }
+}
+
+#[cfg(feature = "host")]
+pub type MdnsHandle = Arc<LanMdnsAdvertiser>;
 
 #[cfg(not(feature = "host"))]
 pub type MdnsHandle = ();
