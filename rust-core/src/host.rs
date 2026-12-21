@@ -91,17 +91,18 @@ impl PliBackoffState {
 const EXTRA_EVENT_KEYFRAME_RESERVE: usize = EXTRA_EVENT_CONTROL_RESERVE / 2;
 
 #[inline]
-fn try_send_extra_event(
-    tx: &mpsc::Sender<NetHostEvent>,
-    ev: NetHostEvent,
-) -> Option<NetHostEvent> {
+fn try_send_extra_event(tx: &mpsc::Sender<NetHostEvent>, ev: NetHostEvent) -> Option<NetHostEvent> {
     match &ev {
         NetHostEvent::LiveFrameArrived {
             is_keyframe: false, ..
         }
         | NetHostEvent::TelemetryUpdated { .. }
         | NetHostEvent::SessionWriteAdvanced {
-            progress: TrackDrainProgress { track_finished: false, .. },
+            progress:
+                TrackDrainProgress {
+                    track_finished: false,
+                    ..
+                },
             ..
         } => {
             if tx.capacity() > EXTRA_EVENT_CONTROL_RESERVE {
@@ -321,7 +322,11 @@ impl HostShared {
         }
     }
 
-    fn inspect_peer_media_path(&self, remote_id: &EndpointId, ctrl_conn: &Connection) -> (LinkPathKind, u64) {
+    fn inspect_peer_media_path(
+        &self,
+        remote_id: &EndpointId,
+        ctrl_conn: &Connection,
+    ) -> (LinkPathKind, u64) {
         let (_, _, cur_routing) = self.transport_policy_snapshot();
         let (ctrl_pk, ctrl_srtt) = inspect_connection_path(ctrl_conn, Some(&self.endpoint));
         if cur_routing == MoqRouting::ForceRelay && ctrl_pk != LinkPathKind::Disconnected {
@@ -904,7 +909,8 @@ struct CtrlProtocolHandler {
 
 impl std::fmt::Debug for CtrlProtocolHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CtrlProtocolHandler").finish_non_exhaustive()
+        f.debug_struct("CtrlProtocolHandler")
+            .finish_non_exhaustive()
     }
 }
 
@@ -1035,7 +1041,8 @@ impl ProtocolHandler for MoqProtocolHandler {
                             _ = session.closed() => {}
                         }
                         if !driver_done {
-                            let _ = tokio::time::timeout(Duration::from_millis(200), driver_fut).await;
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(200), driver_fut).await;
                         }
                     }
                     Ok(Err(err)) => debug!("ALPN_MOQ accept failed: {err}"),
@@ -1047,10 +1054,7 @@ impl ProtocolHandler for MoqProtocolHandler {
         }
 
         let mut map = shared.moq_conns.lock().unwrap_or_else(|e| e.into_inner());
-        if map
-            .get(&remote_id)
-            .is_some_and(|t| t.conn_gen == conn_gen)
-        {
+        if map.get(&remote_id).is_some_and(|t| t.conn_gen == conn_gen) {
             map.remove(&remote_id);
         }
         Ok(())
@@ -1115,7 +1119,7 @@ impl LumaHost {
         ));
         let shutdown = CancellationToken::new();
 
-        let (initial_seq, initial_paired) =
+        let (initial_seq, initial_paired, paired_reset_reason) =
             load_paired_store_file(config.paired_db_path.as_deref());
 
         let shared = Arc::new(HostShared {
@@ -1151,6 +1155,9 @@ impl LumaHost {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown: shutdown.clone(),
         });
+        if let Some(reason) = paired_reset_reason {
+            shared.emit(NetHostEvent::PairedStoreReset { reason });
+        }
 
         let router = Router::builder(endpoint.clone())
             .accept(
@@ -1203,11 +1210,7 @@ impl LumaHost {
             shared,
             router,
             relay_link,
-            tasks: Mutex::new(vec![
-                announce_task,
-                redial_task,
-                relay_status_task,
-            ]),
+            tasks: Mutex::new(vec![announce_task, redial_task, relay_status_task]),
             origin_task: Mutex::new(Some(origin_task)),
         })
     }
@@ -1279,20 +1282,13 @@ impl LumaHost {
         }
 
         let canonical_peer_code = encode_device_code(&peer_id);
-        let request_id = self
-            .shared
-            .next_bind_req_id
-            .fetch_add(1, Ordering::Relaxed);
+        let request_id = self.shared.next_bind_req_id.fetch_add(1, Ordering::Relaxed);
         let seq = self.shared.next_cam_seq.fetch_add(1, Ordering::Relaxed);
         let provisional_device_id = format!("cam-{}", 1000 + seq);
         let provisional_alias = format!("Cam {seq}");
 
         let host_name = {
-            let cfg = self
-                .shared
-                .config
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner());
             host_name_override
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| cfg.host_name.clone())
@@ -1503,7 +1499,9 @@ impl LumaHost {
         {
             let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(peer) = peers.get(device_id) {
-                let _ = peer.ctrl_tx.send(HostMsg::SetCaptureState { hw_mode, epoch });
+                let _ = peer
+                    .ctrl_tx
+                    .send(HostMsg::SetCaptureState { hw_mode, epoch });
             }
         }
         if hw_mode == MODE_STANDBY {
@@ -1533,7 +1531,9 @@ impl LumaHost {
                 .iter()
                 .map(|(dev_id, peer)| {
                     let hw_mode = self.shared.target_hw_mode_for_device(dev_id);
-                    let _ = peer.ctrl_tx.send(HostMsg::SetCaptureState { hw_mode, epoch });
+                    let _ = peer
+                        .ctrl_tx
+                        .send(HostMsg::SetCaptureState { hw_mode, epoch });
                     (dev_id.clone(), hw_mode)
                 })
                 .collect()
@@ -1621,10 +1621,7 @@ impl LumaHost {
                 .announced_broadcasts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .map(|(p, d)| (p.clone(), d.clone()))
-                .collect()
+            guard.iter().map(|(p, d)| (p.clone(), d.clone())).collect()
         };
         for (path, dev) in announced {
             self.shared.spawn_epoch_subscriber(path, dev, new_epoch);
@@ -1773,7 +1770,10 @@ impl LumaHost {
                 .draining_record_store
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if drain.as_ref().is_some_and(|(ep, _)| *ep <= epoch && *ep < active_ep) {
+            if drain
+                .as_ref()
+                .is_some_and(|(ep, _)| *ep <= epoch && *ep < active_ep)
+            {
                 *drain = None;
             }
         }
@@ -1842,19 +1842,15 @@ impl LumaHost {
         )
         .map_err(ClientError::InvalidConfig)?;
         crate::relay_link::validate_relay_url(&moq_relay_url)?;
-        let (eff_moq_url, eff_moq_token) = resolve_effective_moq_settings(
-            iroh_relay_mode,
-            &moq_relay_url,
-            &moq_relay_token,
-        );
+        let (eff_moq_url, eff_moq_token) =
+            resolve_effective_moq_settings(iroh_relay_mode, &moq_relay_url, &moq_relay_token);
         crate::relay_link::validate_relay_url(&eff_moq_url)?;
-        let eff_iroh_token = if iroh_relay_mode != IrohRelayMode::Disabled
-            && iroh_relay_token.trim().is_empty()
-        {
-            default_relay_token()
-        } else {
-            iroh_relay_token.clone()
-        };
+        let eff_iroh_token =
+            if iroh_relay_mode != IrohRelayMode::Disabled && iroh_relay_token.trim().is_empty() {
+                default_relay_token()
+            } else {
+                iroh_relay_token.clone()
+            };
 
         let (prev_eff_moq_url, prev_moq_token, _) = self.shared.transport_policy_snapshot();
         let should_attach_moq = iroh_relay_mode != IrohRelayMode::Disabled
@@ -1940,8 +1936,7 @@ impl LumaHost {
         if let Some(handle) = old {
             handle.shutdown().await;
         }
-        if moq_relay_url.trim().is_empty()
-            || moq_relay_url.trim().eq_ignore_ascii_case("disabled")
+        if moq_relay_url.trim().is_empty() || moq_relay_url.trim().eq_ignore_ascii_case("disabled")
         {
             return Ok(());
         }
@@ -2124,10 +2119,11 @@ fn spawn_host_redial_supervisor(shared: Arc<HostShared>) -> tokio::task::JoinHan
             next_attempt.retain(|dev_id, _| offline_targets.iter().any(|e| &e.device_id == dev_id));
 
             for entry in offline_targets {
-                let (due_at, cur_backoff) = next_attempt
-                    .get(&entry.device_id)
-                    .copied()
-                    .unwrap_or((now + Duration::from_millis(1500), Duration::from_millis(750)));
+                let (due_at, cur_backoff) =
+                    next_attempt.get(&entry.device_id).copied().unwrap_or((
+                        now + Duration::from_millis(1500),
+                        Duration::from_millis(750),
+                    ));
                 if now < due_at {
                     next_attempt
                         .entry(entry.device_id.clone())
@@ -2370,7 +2366,12 @@ fn apply_track_finish_hint(store: &UnifiedSessionStore, device_id: &str, total_g
     store.set_track_progress_hint(device_id, Some(total_groups), finished_hint);
 }
 
-fn handle_track_finish_msg(shared: &Arc<HostShared>, device_id: &str, epoch: u64, total_groups: u32) {
+fn handle_track_finish_msg(
+    shared: &Arc<HostShared>,
+    device_id: &str,
+    epoch: u64,
+    total_groups: u32,
+) {
     let active_ep = shared.active_epoch.load(Ordering::Acquire);
     let (target_store, is_draining) = if epoch == active_ep {
         (Some(shared.current_store()), false)
@@ -2474,7 +2475,11 @@ async fn run_track_subscriber(params: TrackSubscriberParams) {
         sub_gen,
     };
 
-    let Ok(mut following) = shared.origin.consume().follow(broadcast_path.as_str(), None) else {
+    let Ok(mut following) = shared
+        .origin
+        .consume()
+        .follow(broadcast_path.as_str(), None)
+    else {
         return;
     };
 
@@ -2724,8 +2729,7 @@ async fn run_broadcast_track_loop(
             }
         };
         let group_key = group.start;
-        let is_live_only =
-            !is_record && shared.active_mode.load(Ordering::Acquire) != MODE_RECORD;
+        let is_live_only = !is_record && shared.active_mode.load(Ordering::Acquire) != MODE_RECORD;
         if is_live_only {
             let mut aborts = live_group_aborts.lock().unwrap_or_else(|e| e.into_inner());
             aborts.retain(|(_, h)| !h.is_finished());
@@ -2799,14 +2803,10 @@ async fn run_broadcast_track_loop(
                     }
                 }
 
-                let is_active_epoch = epoch == shared_g.active_epoch.load(Ordering::Acquire);
-                let header_fallback = TrackSpec {
-                    width: 1920,
-                    height: 1080,
-                    nominal_fps: hdr.nominal_fps.max(1),
-                    rotation_90: hdr.rotation_90,
-                    mirror_h: (hdr.flags as u32 & crate::protocol::FLAG_MIRROR_H) != 0,
+                let Ok(hdr_color_spec) = hdr.color_spec() else {
+                    continue;
                 };
+                let is_active_epoch = epoch == shared_g.active_epoch.load(Ordering::Acquire);
                 let shared_active_spec = if is_active_epoch {
                     shared_g
                         .track_specs
@@ -2822,22 +2822,22 @@ async fn run_broadcast_track_loop(
                 } else {
                     None
                 };
-                let (spec, spec_override) = resolve_subscriber_track_spec(
-                    is_active_epoch,
-                    shared_active_spec,
-                    store_spec,
-                    header_fallback,
-                );
+                let (spec, spec_override) =
+                    resolve_subscriber_track_spec(is_active_epoch, shared_active_spec, store_spec);
 
                 if !should_store {
                     // MODE_LIVE zero-store fast path: lock-free monotonic `frame_id` watermark
                     // prevents any duplicate or late out-of-order frame across route handovers.
-                    if advance_live_frame_watermark(&max_live_g, hdr.frame_id, is_keyframe)
+                    if let Some(s) = spec
+                        && advance_live_frame_watermark(&max_live_g, hdr.frame_id, is_keyframe)
                         && is_active_epoch
                     {
                         shared_g.emit(NetHostEvent::LiveFrameArrived {
                             device_id: device_id_g.clone(),
-                            spec,
+                            spec: TrackSpec {
+                                color_spec: hdr_color_spec,
+                                ..s
+                            },
                             frame_id: hdr.frame_id,
                             is_keyframe,
                             capture_utc_us: hdr.capture_utc_us,
@@ -2866,12 +2866,16 @@ async fn run_broadcast_track_loop(
                     if !inserted {
                         continue;
                     }
-                    if advance_live_frame_watermark(&max_live_g, hdr.frame_id, is_keyframe)
+                    if let Some(s) = spec
+                        && advance_live_frame_watermark(&max_live_g, hdr.frame_id, is_keyframe)
                         && epoch == shared_g.active_epoch.load(Ordering::Acquire)
                     {
                         shared_g.emit(NetHostEvent::LiveFrameArrived {
                             device_id: device_id_g.clone(),
-                            spec,
+                            spec: TrackSpec {
+                                color_spec: hdr_color_spec,
+                                ..s
+                            },
                             frame_id: hdr.frame_id,
                             is_keyframe,
                             capture_utc_us: hdr.capture_utc_us,
@@ -3131,7 +3135,8 @@ async fn run_active_peer_session(
             let subs = shared.subscribers.lock().unwrap_or_else(|e| e.into_inner());
             for s in subs.values() {
                 if !s.is_record && s.device_id == device_id {
-                    s.live_watermark.store(NO_LIVE_FRAME_WATERMARK, Ordering::Release);
+                    s.live_watermark
+                        .store(NO_LIVE_FRAME_WATERMARK, Ordering::Release);
                 }
             }
         }
@@ -3151,7 +3156,10 @@ async fn run_active_peer_session(
         alive.store(false, Ordering::Release);
         let removed_active = {
             let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-            if peers.get(&device_id).is_some_and(|p| p.conn_gen == conn_gen) {
+            if peers
+                .get(&device_id)
+                .is_some_and(|p| p.conn_gen == conn_gen)
+            {
                 peers.remove(&device_id);
                 true
             } else {
@@ -3184,12 +3192,12 @@ async fn run_active_peer_session(
 
     let (ctrl_path_kind, srtt_us) = inspect_connection_path(&conn, Some(&shared.endpoint));
     let (_, _, routing) = shared.transport_policy_snapshot();
-    let path_kind = if routing == MoqRouting::ForceRelay && ctrl_path_kind != LinkPathKind::Disconnected
-    {
-        LinkPathKind::MoqRelay
-    } else {
-        ctrl_path_kind
-    };
+    let path_kind =
+        if routing == MoqRouting::ForceRelay && ctrl_path_kind != LinkPathKind::Disconnected {
+            LinkPathKind::MoqRelay
+        } else {
+            ctrl_path_kind
+        };
     info!(%device_id, ?path_kind, srtt_us, "mobile peer connected");
 
     shared.emit(NetHostEvent::DeviceConnected {
@@ -3369,21 +3377,21 @@ async fn run_active_peer_session(
 
 /// Resolves `(emit_spec, store_spec_override)` for an incoming MoQ media frame.
 ///
+/// Never fabricates placeholder dimensions: when `TrackStarted` has not arrived yet, returns
+/// `(None, None)` so `UnifiedSessionStore` buffers frames in its bounded pending queue.
 /// For a draining historical RECORD epoch (`!is_active_epoch`), `shared.track_specs` already
 /// belongs to the newer LIVE epoch and must not overwrite the draining store's `TrackSpec`.
 fn resolve_subscriber_track_spec(
     is_active_epoch: bool,
     shared_active_spec: Option<TrackSpec>,
     store_spec: Option<TrackSpec>,
-    header_fallback: TrackSpec,
-) -> (TrackSpec, Option<TrackSpec>) {
+) -> (Option<TrackSpec>, Option<TrackSpec>) {
     if is_active_epoch {
-        let spec = shared_active_spec.or(store_spec).unwrap_or(header_fallback);
-        (spec, Some(spec))
-    } else if let Some(spec) = store_spec {
-        (spec, None)
+        let spec = shared_active_spec.or(store_spec);
+        let override_spec = shared_active_spec.filter(|s| store_spec != Some(*s));
+        (spec, override_spec)
     } else {
-        (header_fallback, Some(header_fallback))
+        (store_spec, None)
     }
 }
 
@@ -3396,45 +3404,61 @@ pub fn bump_next_cam_seq(next_cam_seq: &mut u64, device_id: &str) {
     }
 }
 
-/// Parses & migrates `paired_devices.json` bytes into `(next_cam_seq, devices, reset_legacy_selection)`.
-pub fn parse_paired_store_bytes(
-    bytes: &[u8],
-) -> Result<(u64, Vec<PersistedPairedDevice>, bool), String> {
+/// Strictly parses v3 `paired_devices.json` bytes into `(next_cam_seq, devices)`.
+/// Older or incompatible schemas are rejected with no migration shim.
+pub fn parse_paired_store_bytes(bytes: &[u8]) -> Result<(u64, Vec<PersistedPairedDevice>), String> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok((1, Vec::new(), false));
+        return Ok((1, Vec::new()));
     }
     let file = serde_json::from_slice::<PersistedPairedStore>(bytes)
         .map_err(|e| format!("parse paired devices store: {e}"))?;
-    let reset_legacy_selection = file.schema_version < PAIRED_STORE_SCHEMA_VERSION;
+    if file.schema_version != PAIRED_STORE_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported paired store schema_version {} (expected {PAIRED_STORE_SCHEMA_VERSION})",
+            file.schema_version
+        ));
+    }
     let mut next_cam_seq = file.next_cam_seq.max(1);
     let mut devices = Vec::with_capacity(file.devices.len());
     for mut dev in file.devices {
         bump_next_cam_seq(&mut next_cam_seq, &dev.device_id);
-        dev.saved_selection = if reset_legacy_selection {
-            None
-        } else {
-            dev.saved_selection.map(|s| s.without_transient_focus())
-        };
+        dev.saved_selection = dev.saved_selection.map(|s| s.without_transient_focus());
         devices.push(dev);
     }
-    Ok((next_cam_seq, devices, reset_legacy_selection))
+    Ok((next_cam_seq, devices))
 }
 
 fn load_paired_store_file(
     path_opt: Option<&Path>,
-) -> (u64, HashMap<String, PersistedPairedDevice>) {
+) -> (u64, HashMap<String, PersistedPairedDevice>, Option<String>) {
     let mut paired = HashMap::new();
     let Some(path) = path_opt else {
-        return (1, paired);
+        return (1, paired, None);
     };
-    let Ok(bytes) = std::fs::read(path) else {
-        return (1, paired);
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (1, paired, None),
+        Err(err) => {
+            let reason = format!(
+                "paired_devices.json reset to v{PAIRED_STORE_SCHEMA_VERSION}: read error: {err}"
+            );
+            warn!(path = %path.display(), "{reason}");
+            if let Err(save_err) = save_paired_store_file(path, &PersistedPairedStore::default()) {
+                warn!(path = %path.display(), "failed writing reset v3 paired store: {save_err}");
+            }
+            return (1, paired, Some(reason));
+        }
     };
-    let (max_seq, devices, reset_legacy_selection) = match parse_paired_store_bytes(&bytes) {
+    let (max_seq, devices) = match parse_paired_store_bytes(&bytes) {
         Ok(parsed) => parsed,
         Err(err) => {
-            warn!(path = %path.display(), "ignoring legacy or malformed paired devices store: {err}");
-            return (1, paired);
+            let reason =
+                format!("paired_devices.json reset to v{PAIRED_STORE_SCHEMA_VERSION}: {err}");
+            warn!(path = %path.display(), "{reason}");
+            if let Err(save_err) = save_paired_store_file(path, &PersistedPairedStore::default()) {
+                warn!(path = %path.display(), "failed writing reset v3 paired store: {save_err}");
+            }
+            return (1, paired, Some(reason));
         }
     };
     for dev in devices {
@@ -3447,21 +3471,21 @@ fn load_paired_store_file(
     info!(
         count = paired.len(),
         next_cam_seq = max_seq,
-        reset_legacy_selection,
         "restored persisted paired devices"
     );
-    (max_seq, paired)
+    (max_seq, paired, None)
 }
 
 pub fn save_paired_store_file(path: &Path, data: &PersistedPairedStore) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(data)
-        .map_err(|e| format!("serialize paired devices: {e}"))?;
+    let bytes =
+        serde_json::to_vec_pretty(data).map_err(|e| format!("serialize paired devices: {e}"))?;
     write_file_atomic(path, &bytes)
 }
 
 #[cfg(test)]
 mod host_tests {
     use super::*;
+    use crate::protocol::{ColorSpec, Rotation90};
 
     #[test]
     fn live_and_dual_mode_subscriptions_align_with_live_group_max_age() {
@@ -3527,8 +3551,9 @@ mod host_tests {
             width: 1280,
             height: 720,
             nominal_fps: 30,
-            rotation_90: 0,
+            rotation_90: Rotation90::Deg0,
             mirror_h: false,
+            color_spec: ColorSpec::default(),
         };
         // Fill channel down to capacity == EXTRA_EVENT_CONTROL_RESERVE (16)
         for fid in 0..8u32 {
@@ -3629,7 +3654,10 @@ mod host_tests {
         assert!(matches!(
             received[9],
             NetHostEvent::SessionWriteAdvanced {
-                progress: TrackDrainProgress { track_finished: true, .. },
+                progress: TrackDrainProgress {
+                    track_finished: true,
+                    ..
+                },
                 ..
             }
         ));
@@ -3662,16 +3690,15 @@ mod host_tests {
         );
     }
 
-    #[test]
-    fn legacy_paired_store_resets_saved_selection_once_and_preserves_v2() {
+    #[tokio::test]
+    async fn incompatible_paired_store_resets_to_empty_v3_and_emits_reset_event() {
         use crate::protocol::{AntibandingMode, ExposureMode, FocusMode, PRESET_SMART_ANTI_BLUR};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("paired_devices.json");
         let code_a = encode_device_code(&iroh::SecretKey::from_bytes(&[0x11u8; 32]).public());
-        let code_b = encode_device_code(&iroh::SecretKey::from_bytes(&[0x22u8; 32]).public());
 
-        let legacy_sel = MediaSelection {
+        let sel = MediaSelection {
             live_profile_id: "live_1280x720_30".to_string(),
             live_bitrate_bps: 3_000_000,
             record_profile_id: "hs_1920x1080_120".to_string(),
@@ -3690,62 +3717,77 @@ mod host_tests {
             isp_denoise_minimal: false,
         };
 
-        // Legacy v0/v1 JSON omits `schema_version`: serde defaults it to 0 < PAIRED_STORE_SCHEMA_VERSION.
-        let legacy_json = serde_json::json!({
+        // Older v2 store resets cleanly to an empty v3 store and emits PairedStoreReset.
+        let v2_json = serde_json::json!({
+            "schema_version": 2,
             "next_cam_seq": 3,
-            "devices": [
-                {
-                    "device_id": "cam-1001",
-                    "peer_endpoint_id": code_a,
-                    "alias": "Table Left",
-                    "saved_selection": legacy_sel,
-                    "active_preset": PRESET_SMART_ANTI_BLUR,
-                    "saved_post": VideoPostParams::smart_anti_blur()
-                },
-                {
-                    "device_id": "cam-1002",
-                    "peer_endpoint_id": code_b,
-                    "alias": "Table Right",
-                    "saved_selection": legacy_sel,
-                    "active_preset": PRESET_NATIVE_CLEAR,
-                    "saved_post": VideoPostParams::native_clear()
-                }
-            ]
+            "devices": [{
+                "device_id": "cam-1001",
+                "peer_endpoint_id": code_a,
+                "alias": "Table Left",
+                "saved_selection": sel,
+                "active_preset": PRESET_SMART_ANTI_BLUR,
+                "saved_post": VideoPostParams::smart_anti_blur()
+            }]
         });
-        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&v2_json).unwrap()).unwrap();
 
-        let (seq, loaded) = load_paired_store_file(Some(&path));
-        assert_eq!(seq, 3);
-        assert_eq!(loaded.len(), 2);
-        let dev_a = loaded.get("cam-1001").unwrap();
-        let dev_b = loaded.get("cam-1002").unwrap();
-        assert!(dev_a.saved_selection.is_none());
-        assert!(dev_b.saved_selection.is_none());
-        assert_eq!(dev_a.alias, "Table Left");
-        assert_eq!(dev_a.active_preset, PRESET_SMART_ANTI_BLUR);
-        assert_eq!(dev_a.saved_post, VideoPostParams::smart_anti_blur());
-        assert_eq!(dev_b.alias, "Table Right");
-
-        // Saving with current schema_version = PAIRED_STORE_SCHEMA_VERSION preserves future selections.
-        let mut dev_a_updated = dev_a.clone();
-        dev_a_updated.saved_selection = Some(legacy_sel.clone());
-        let v2_store = PersistedPairedStore {
-            schema_version: PAIRED_STORE_SCHEMA_VERSION,
-            next_cam_seq: seq,
-            devices: vec![dev_a_updated, dev_b.clone()],
+        let (extra_tx, mut extra_rx) = mpsc::channel(16);
+        let cfg = LumaHostConfig {
+            host_name: "TestHost".to_string(),
+            secret_key: Some(SecretKey::generate()),
+            paired_db_path: Some(path.clone()),
+            iroh_relay_mode: IrohRelayMode::Disabled,
+            custom_iroh_relay_urls: Vec::new(),
+            moq_relay_url: String::new(),
+            moq_relay_token: String::new(),
+            moq_routing: MoqRouting::Auto,
+            loopback_only: true,
+            enable_mdns: false,
+            ..Default::default()
         };
-        save_paired_store_file(&path, &v2_store).unwrap();
+        let host = LumaHost::bind(cfg, Some(extra_tx))
+            .await
+            .expect("bind host");
+        match extra_rx.try_recv().expect("PairedStoreReset event") {
+            NetHostEvent::PairedStoreReset { reason } => {
+                assert!(reason.contains("schema_version 2"), "unexpected: {reason}");
+            }
+            other => panic!("expected PairedStoreReset, got {other:?}"),
+        }
+        let reset_on_disk: PersistedPairedStore =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reset_on_disk, PersistedPairedStore::default());
+        assert_eq!(reset_on_disk.schema_version, PAIRED_STORE_SCHEMA_VERSION);
+        host.shutdown().await;
 
-        let (_, reloaded_v2) = load_paired_store_file(Some(&path));
-        let restored_a = reloaded_v2
+        // Saving a valid v3 store preserves saved_selection (stripping transient manual focus).
+        let v3_store = PersistedPairedStore {
+            schema_version: PAIRED_STORE_SCHEMA_VERSION,
+            next_cam_seq: 2,
+            devices: vec![PersistedPairedDevice {
+                device_id: "cam-1001".to_string(),
+                peer_endpoint_id: code_a,
+                alias: "Table Left".to_string(),
+                saved_selection: Some(sel),
+                active_preset: PRESET_SMART_ANTI_BLUR.to_string(),
+                saved_post: VideoPostParams::smart_anti_blur(),
+            }],
+        };
+        save_paired_store_file(&path, &v3_store).unwrap();
+
+        let (seq, reloaded_v3, reset_reason) = load_paired_store_file(Some(&path));
+        assert!(reset_reason.is_none());
+        assert_eq!(seq, 2);
+        let restored_a = reloaded_v3
             .get("cam-1001")
             .unwrap()
             .saved_selection
             .as_ref()
-            .expect("v2 schema must preserve saved_selection");
+            .expect("v3 schema must preserve saved_selection");
         assert_eq!(restored_a.record_profile_id, "hs_1920x1080_120");
         assert_eq!(restored_a.focus_mode, FocusMode::Auto);
-        assert!(reloaded_v2.get("cam-1002").unwrap().saved_selection.is_none());
+        assert_eq!(restored_a.focus_distance_millidiopters, 0);
     }
 
     #[tokio::test]
@@ -3810,9 +3852,7 @@ mod host_tests {
     #[cfg(feature = "mobile-core")]
     #[tokio::test]
     async fn update_transport_policy_hot_switches_iroh_relay_mode_and_notifies_connected_peer() {
-        use crate::protocol::{
-            ClientConfig, MobileEvent, MobileEventListener,
-        };
+        use crate::protocol::{ClientConfig, MobileEvent, MobileEventListener};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let cfg = LumaHostConfig {
@@ -3866,9 +3906,11 @@ mod host_tests {
             moq_relay_url: "disabled".to_string(),
             moq_relay_token: String::new(),
         };
-        let client =
-            crate::mobile_client::LumaMobileClient::new(client_cfg, Box::new(Proxy(Arc::clone(&cb))))
-                .expect("mobile client");
+        let client = crate::mobile_client::LumaMobileClient::new(
+            client_cfg,
+            Box::new(Proxy(Arc::clone(&cb))),
+        )
+        .expect("mobile client");
         let _ = cb.client.set(Arc::clone(&client));
 
         let caps = crate::protocol::DeviceCapabilities {
@@ -3952,7 +3994,10 @@ mod host_tests {
         {
             let cfg_snap = host.shared.config.read().unwrap_or_else(|e| e.into_inner());
             assert_eq!(cfg_snap.iroh_relay_mode, IrohRelayMode::Custom);
-            assert_eq!(cfg_snap.custom_iroh_relay_urls, vec![custom_iroh_url.to_string()]);
+            assert_eq!(
+                cfg_snap.custom_iroh_relay_urls,
+                vec![custom_iroh_url.to_string()]
+            );
             assert_eq!(cfg_snap.iroh_relay_token, "custom-iroh-tok");
             assert_eq!(cfg_snap.moq_routing, MoqRouting::ForceRelay);
         }
@@ -3965,11 +4010,11 @@ mod host_tests {
                 .contains(&custom_url_parsed),
             "host endpoint_relay_map must contain custom relay URL"
         );
-        let host_dial = host.shared.build_peer_dial_addr(client_id_for_assert(&client));
+        let host_dial = host
+            .shared
+            .build_peer_dial_addr(client_id_for_assert(&client));
         assert!(
-            host_dial
-                .relay_urls()
-                .any(|u| u == &custom_url_parsed),
+            host_dial.relay_urls().any(|u| u == &custom_url_parsed),
             "host build_peer_dial_addr must advertise custom relay URL"
         );
 
@@ -3986,7 +4031,10 @@ mod host_tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(mobile_updated, "mobile paired_host.json must persist hot-updated iroh_relay_mode=custom and ForceRelay");
+        assert!(
+            mobile_updated,
+            "mobile paired_host.json must persist hot-updated iroh_relay_mode=custom and ForceRelay"
+        );
 
         // Toggle Custom -> Disabled + Auto
         host.update_transport_policy(
@@ -4033,7 +4081,10 @@ mod host_tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(mobile_disabled, "mobile paired_host.json must persist iroh_relay_mode=disabled");
+        assert!(
+            mobile_disabled,
+            "mobile paired_host.json must persist iroh_relay_mode=disabled"
+        );
 
         let mob_relays_after: Vec<String> = tokio::task::spawn_blocking({
             let c = Arc::clone(&client);
@@ -4135,8 +4186,9 @@ mod host_tests {
                 width: 1920,
                 height: 1080,
                 nominal_fps: 60,
-                rotation_90: 0,
+                rotation_90: Rotation90::Deg0,
                 mirror_h: false,
+                color_spec: ColorSpec::default(),
             },
         );
 
@@ -4155,8 +4207,9 @@ mod host_tests {
                 width: 1920,
                 height: 1080,
                 nominal_fps: 60,
-                rotation_90: 0,
+                rotation_90: Rotation90::Deg0,
                 mirror_h: false,
+                color_spec: ColorSpec::default(),
             },
         );
         apply_track_finish_hint(&store, "cam_empty", 0);
@@ -4171,57 +4224,44 @@ mod host_tests {
             width: 1920,
             height: 1080,
             nominal_fps: 240,
-            rotation_90: 90,
+            rotation_90: Rotation90::Deg90,
             mirror_h: true,
+            color_spec: ColorSpec::default(),
         };
         let live_spec = TrackSpec {
             width: 1280,
             height: 720,
             nominal_fps: 30,
-            rotation_90: 0,
+            rotation_90: Rotation90::Deg0,
             mirror_h: false,
-        };
-        let hdr_fallback = TrackSpec {
-            width: 1920,
-            height: 1080,
-            nominal_fps: 240,
-            rotation_90: 90,
-            mirror_h: true,
+            color_spec: ColorSpec::default(),
         };
 
         // 1. Draining RECORD store with confirmed spec ignores newer active LIVE spec.
-        let (emit_spec, override_spec) = resolve_subscriber_track_spec(
-            false,
-            Some(live_spec),
-            Some(record_spec),
-            hdr_fallback,
-        );
-        assert_eq!(emit_spec, record_spec);
+        let (emit_spec, override_spec) =
+            resolve_subscriber_track_spec(false, Some(live_spec), Some(record_spec));
+        assert_eq!(emit_spec, Some(record_spec));
         assert_eq!(override_spec, None);
 
         // 2. Placeholder created by early TrackFinish has unconfirmed spec, so store.track_spec()
-        //    returns None and frame 0 adopts header_fallback instead of a bogus 60fps default.
+        //    returns None and frame resolution yields (None, None) for pending buffering.
         let store = UnifiedSessionStore::new("s-drain-placeholder", 2);
         apply_track_finish_hint(&store, "cam-late", 5);
         assert_eq!(store.track_spec("cam-late"), None);
-        let (emit_late, override_late) = resolve_subscriber_track_spec(
-            false,
-            Some(live_spec),
-            store.track_spec("cam-late"),
-            hdr_fallback,
-        );
-        assert_eq!(emit_late, hdr_fallback);
-        assert_eq!(override_late, Some(hdr_fallback));
+        let (emit_late, override_late) =
+            resolve_subscriber_track_spec(false, Some(live_spec), store.track_spec("cam-late"));
+        assert_eq!(emit_late, None);
+        assert_eq!(override_late, None);
 
-        // 3. Active epoch adopts shared_active_spec as usual.
-        let (emit_active, override_active) = resolve_subscriber_track_spec(
-            true,
-            Some(live_spec),
-            Some(record_spec),
-            hdr_fallback,
-        );
-        assert_eq!(emit_active, live_spec);
+        // 3. Active epoch adopts shared_active_spec and only overrides when store differs.
+        let (emit_active, override_active) =
+            resolve_subscriber_track_spec(true, Some(live_spec), Some(record_spec));
+        assert_eq!(emit_active, Some(live_spec));
         assert_eq!(override_active, Some(live_spec));
+        let (emit_same, override_same) =
+            resolve_subscriber_track_spec(true, Some(live_spec), Some(live_spec));
+        assert_eq!(emit_same, Some(live_spec));
+        assert_eq!(override_same, None);
     }
 
     #[tokio::test]
@@ -4305,7 +4345,11 @@ mod host_tests {
             active_preset: PRESET_NATIVE_CLEAR.to_string(),
             saved_post: VideoPostParams::native_clear(),
         };
-        assert!(host.shared.try_insert_paired_device(&peer_id, entry1).is_ok());
+        assert!(
+            host.shared
+                .try_insert_paired_device(&peer_id, entry1)
+                .is_ok()
+        );
 
         let entry2 = PersistedPairedDevice {
             device_id: "cam-1002".to_string(),
@@ -4377,7 +4421,9 @@ mod host_tests {
             enable_mdns: false,
             ..Default::default()
         };
-        let host = LumaHost::bind(cfg, Some(extra_tx)).await.expect("bind host");
+        let host = LumaHost::bind(cfg, Some(extra_tx))
+            .await
+            .expect("bind host");
         let store = host.shared.current_store();
         store.ensure_track(
             "cam-empty",
@@ -4385,8 +4431,9 @@ mod host_tests {
                 width: 1920,
                 height: 1080,
                 nominal_fps: 60,
-                rotation_90: 0,
+                rotation_90: Rotation90::Deg0,
                 mirror_h: false,
+                color_spec: ColorSpec::default(),
             },
         );
 
@@ -4473,7 +4520,7 @@ mod host_tests {
 
     #[tokio::test]
     async fn notify_archive_drained_clears_draining_store_and_acks_obsolete_or_already_finished_tracks()
-    {
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (extra_tx, mut extra_rx) = mpsc::channel(16);
         let cfg = LumaHostConfig {
@@ -4489,7 +4536,9 @@ mod host_tests {
             enable_mdns: false,
             ..Default::default()
         };
-        let host = LumaHost::bind(cfg, Some(extra_tx)).await.expect("bind host");
+        let host = LumaHost::bind(cfg, Some(extra_tx))
+            .await
+            .expect("bind host");
         let peer_id = SecretKey::generate().public();
         host.shared
             .try_insert_paired_device(
@@ -4552,8 +4601,9 @@ mod host_tests {
             width: 1280,
             height: 720,
             nominal_fps: 60,
-            rotation_90: 0,
+            rotation_90: Rotation90::Deg0,
             mirror_h: false,
+            color_spec: ColorSpec::default(),
         };
         rec_store.ensure_track("cam-obsolete", spec);
         rec_store
@@ -4578,7 +4628,10 @@ mod host_tests {
 
         // Case 1: Reconnecting camera resends TrackFinish for an already-finished draining track -> immediate ArchiveDrained.
         handle_track_finish_msg(&host.shared, "cam-obsolete", 2, 1);
-        match peer_rx.try_recv().expect("ArchiveDrained for already-finished track") {
+        match peer_rx
+            .try_recv()
+            .expect("ArchiveDrained for already-finished track")
+        {
             HostMsg::ArchiveDrained { epoch } => assert_eq!(epoch, 2),
             other => panic!("expected ArchiveDrained(2), got {other:?}"),
         }
@@ -4639,7 +4692,10 @@ mod host_tests {
 
         // Case 3: Late camera reconnects with obsolete non-zero epoch 2 after archive finished -> immediate ArchiveDrained, no respawn.
         handle_track_finish_msg(&host.shared, "cam-obsolete", 2, 9);
-        match peer_rx.try_recv().expect("ArchiveDrained for obsolete epoch 2") {
+        match peer_rx
+            .try_recv()
+            .expect("ArchiveDrained for obsolete epoch 2")
+        {
             HostMsg::ArchiveDrained { epoch } => assert_eq!(epoch, 2),
             other => panic!("expected ArchiveDrained(2), got {other:?}"),
         }
@@ -4717,7 +4773,8 @@ mod host_tests {
 
         host.shutdown().await;
 
-        let (_, reloaded) = load_paired_store_file(Some(&paired_path));
+        let (_, reloaded, reset_reason) = load_paired_store_file(Some(&paired_path));
+        assert!(reset_reason.is_none());
         let saved = reloaded
             .get("cam-1001")
             .and_then(|d| d.saved_selection.as_ref())

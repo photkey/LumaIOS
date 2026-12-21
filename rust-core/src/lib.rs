@@ -5,11 +5,11 @@ pub mod relay_link;
 pub mod transport_iroh;
 
 #[cfg(feature = "host")]
+pub mod host;
+#[cfg(feature = "host")]
 pub mod mp4_archive;
 #[cfg(feature = "host")]
 pub mod unified_store;
-#[cfg(feature = "host")]
-pub mod host;
 
 #[cfg(feature = "mobile-core")]
 pub mod mobile_client;
@@ -143,7 +143,7 @@ mod tests {
             frame_id: 123,
             gop_idr_frame_id: 120,
             capture_utc_us: 1_700_000_000_000_000,
-            rotation_90: 1,
+            rotation_90: crate::protocol::Rotation90::Deg90,
             flags: FLAG_KEYFRAME as u8,
             nominal_fps: 240,
         };
@@ -156,6 +156,25 @@ mod tests {
         assert_eq!(sliced_payload.as_ref(), annexb.as_slice());
         // Verify zero-copy pointer identity into `packet`!
         assert_eq!(sliced_payload.as_ptr(), unsafe { packet.as_ptr().add(24) });
+        for code in 0..=11u8 {
+            let spec = crate::protocol::ColorSpec::try_from(code).expect("valid ColorSpec");
+            assert_eq!(spec.to_u8(), code);
+            let encoded = hdr.with_color_spec(spec).encode();
+            let decoded = Lmf1Header::decode(&encoded).expect("decode ColorSpec header");
+            assert_eq!(decoded.color_spec().expect("spec"), spec);
+            assert!(decoded.is_keyframe());
+        }
+        for bad in 12..=15u8 {
+            assert!(crate::protocol::ColorSpec::try_from(bad).is_err());
+            let mut raw = hdr.encode();
+            raw[21] = (FLAG_KEYFRAME as u8) | (bad << crate::protocol::FLAG_COLOR_SPEC_SHIFT);
+            assert!(Lmf1Header::decode(&raw).is_err());
+        }
+        for bad_rot in [4u8, 5, 255] {
+            let mut raw = hdr.encode();
+            raw[20] = bad_rot;
+            assert!(Lmf1Header::decode(&raw).is_err());
+        }
 
         // Device code 52-char Base32 roundtrip + formatting
         let sk = iroh::SecretKey::from_bytes(&[0x42u8; 32]);
@@ -366,11 +385,11 @@ mod tests {
     #[cfg(all(feature = "host", feature = "mobile-core"))]
     #[tokio::test]
     async fn next_epoch_preempts_old_backlog() {
-        use std::sync::Arc;
         use crate::host::{LumaHost, LumaHostConfig};
         use crate::protocol::{
             IrohRelayMode, MobileEvent, MobileEventListener, NetHostEvent, SessionStoreReader,
         };
+        use std::sync::Arc;
 
         let cfg = LumaHostConfig {
             iroh_relay_mode: IrohRelayMode::Disabled,
@@ -421,9 +440,11 @@ mod tests {
             moq_relay_url: "disabled".to_string(),
             moq_relay_token: String::new(),
         };
-        let client =
-            crate::mobile_client::LumaMobileClient::new(client_cfg, Box::new(CbProxy(Arc::clone(&cb))))
-                .expect("mobile client");
+        let client = crate::mobile_client::LumaMobileClient::new(
+            client_cfg,
+            Box::new(CbProxy(Arc::clone(&cb))),
+        )
+        .expect("mobile client");
         let _ = cb.client.set(Arc::clone(&client));
 
         let caps = crate::protocol::DeviceCapabilities {
@@ -545,7 +566,9 @@ mod tests {
         }
         assert!(got_e2, "epoch 2 frame must be ingested after preemption");
 
-        tokio::task::spawn_blocking(move || drop(client)).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(client))
+            .await
+            .unwrap();
         host.shutdown().await;
     }
 
@@ -562,8 +585,9 @@ mod tests {
             width: 1920,
             height: 1080,
             nominal_fps: 60,
-            rotation_90: 1,
+            rotation_90: crate::protocol::Rotation90::Deg90,
             mirror_h: true,
+            color_spec: crate::protocol::ColorSpec::default(),
         };
         let device_id = "cam-1";
         store.ensure_track(device_id, spec);
@@ -627,14 +651,20 @@ mod tests {
             .expect("archive_and_hot_swap_to_mmap");
         assert_eq!(mp4_filename, "cam-1.mp4");
         assert!(archived_bytes > 0);
-        assert_eq!(store.hot_ram_bytes(), 0, "all RAM slabs must be freed after mmap swap");
+        assert_eq!(
+            store.hot_ram_bytes(),
+            0,
+            "all RAM slabs must be freed after mmap swap"
+        );
         assert!(store.is_mmap_backed(device_id));
         assert!(out_dir.join(&mp4_filename).is_file());
 
         store
             .with_encoded_frame(device_id, 0, |pkt| {
                 assert!(!pkt.annexb_bytes.is_empty());
-                assert!(crate::protocol::annexb_has_parameter_sets(&pkt.annexb_bytes));
+                assert!(crate::protocol::annexb_has_parameter_sets(
+                    &pkt.annexb_bytes
+                ));
             })
             .expect("read mmap frame 0");
         store
@@ -651,7 +681,12 @@ mod tests {
                 .archive_and_hot_swap_to_mmap(device_id, cancel_tmp.path(), &cancelled)
                 .is_err()
         );
-        assert!(std::fs::read_dir(cancel_tmp.path()).unwrap().next().is_none());
+        assert!(
+            std::fs::read_dir(cancel_tmp.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
 
         drop(store);
     }
@@ -767,7 +802,10 @@ mod tests {
             (4096, 3072),
             (0, 720),
         ] {
-            assert!(!is_standard_widescreen(w, h), "{w}x{h} should be special ratio");
+            assert!(
+                !is_standard_widescreen(w, h),
+                "{w}x{h} should be special ratio"
+            );
         }
 
         // 2b. Full-frame sensor aspect ratio check (3% tolerance)
@@ -861,7 +899,10 @@ mod tests {
             mk("reg_4032x3024_60", 4032, 3024, 60, false, true),
             mk("hs_4032x3024_60", 4032, 3024, 60, true, true),
         ];
-        let best_rec = recs.iter().max_by_key(|p| record_profile_priority_key(p)).unwrap();
+        let best_rec = recs
+            .iter()
+            .max_by_key(|p| record_profile_priority_key(p))
+            .unwrap();
         assert_eq!(best_rec.profile_id, "reg_4032x3024_60");
 
         let lives = [
@@ -872,7 +913,10 @@ mod tests {
             mk("live_4096x3072_30", 4096, 3072, 30, false, true),
             mk("live_4096x3072_60", 4096, 3072, 60, false, true),
         ];
-        let best_live = lives.iter().max_by_key(|p| live_profile_priority_key(p)).unwrap();
+        let best_live = lives
+            .iter()
+            .max_by_key(|p| live_profile_priority_key(p))
+            .unwrap();
         assert_eq!(best_live.profile_id, "live_4096x3072_60");
 
         // When no full-frame profile is offered, uncapped area still wins over 2.4M cap / 120fps

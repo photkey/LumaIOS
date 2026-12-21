@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -53,6 +52,173 @@ pub const MODE_RECORD: u8 = 2;
 /// Frame flag bits.
 pub const FLAG_KEYFRAME: u32 = 1 << 0;
 pub const FLAG_MIRROR_H: u32 = 1 << 1;
+/// 4-bit `ColorSpec` packed into `Lmf1Header.flags` bits `2..=5`.
+pub const FLAG_COLOR_SPEC_SHIFT: u8 = 2;
+pub const FLAG_COLOR_SPEC_MASK: u32 = 0b0011_1100;
+
+#[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Rotation90 {
+    #[default]
+    Deg0 = 0,
+    Deg90 = 1,
+    Deg180 = 2,
+    Deg270 = 3,
+}
+
+impl Rotation90 {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn is_quarter_turn(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+}
+
+impl TryFrom<u8> for Rotation90 {
+    type Error = String;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Deg0),
+            1 => Ok(Self::Deg90),
+            2 => Ok(Self::Deg180),
+            3 => Ok(Self::Deg270),
+            _ => Err(format!("invalid rotation_90 value {value}; expected 0..=3")),
+        }
+    }
+}
+
+impl From<Rotation90> for u8 {
+    #[inline]
+    fn from(value: Rotation90) -> Self {
+        value as u8
+    }
+}
+
+#[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ColorMatrix {
+    #[default]
+    Bt709 = 0,
+    Bt601 = 1,
+}
+
+#[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ColorRange {
+    #[default]
+    Limited = 0,
+    Full = 1,
+}
+
+/// HEVC VUI `chroma_sample_loc_type` siting for 4:2:0 chroma samples:
+/// `Left` (0) = (2i, 2j+0.5), `Center` (1) = (2i+0.5, 2j+0.5), `TopLeft` (2) = (2i, 2j).
+#[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ChromaSiting {
+    #[default]
+    Left = 0,
+    Center = 1,
+    TopLeft = 2,
+}
+
+/// Authoritative video colorimetry, range, and 4:2:0 chroma siting packed into
+/// `Lmf1Header.flags` bits `2..=5` and written to ISO BMFF `colr` (`nclx`) boxes.
+#[cfg_attr(feature = "mobile", derive(uniffi::Record))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct ColorSpec {
+    pub matrix: ColorMatrix,
+    pub range: ColorRange,
+    pub siting: ChromaSiting,
+}
+
+impl ColorSpec {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        (self.matrix as u8) | ((self.range as u8) << 1) | ((self.siting as u8) << 2)
+    }
+
+    #[inline]
+    pub const fn to_lmf1_flags_bits(self) -> u8 {
+        self.to_u8() << FLAG_COLOR_SPEC_SHIFT
+    }
+
+    #[inline]
+    pub fn from_lmf1_flags(flags: u8) -> Result<Self, String> {
+        Self::try_from((flags & (FLAG_COLOR_SPEC_MASK as u8)) >> FLAG_COLOR_SPEC_SHIFT)
+    }
+
+    /// Returns ISO/IEC 23091-2 (H.273) / ISO BMFF `colr` (`nclx`) tuple:
+    /// `(colour_primaries, transfer_characteristics, matrix_coefficients, full_range)`.
+    #[inline]
+    pub const fn nclx_codes(self) -> (u16, u16, u16, bool) {
+        let full = self.full_range();
+        match self.matrix {
+            ColorMatrix::Bt709 => (1, 1, 1, full),
+            ColorMatrix::Bt601 => (6, 6, 6, full),
+        }
+    }
+
+    #[inline]
+    pub const fn full_range(self) -> bool {
+        matches!(self.range, ColorRange::Full)
+    }
+
+    #[inline]
+    pub const fn is_bt601(self) -> bool {
+        matches!(self.matrix, ColorMatrix::Bt601)
+    }
+}
+
+impl TryFrom<u8> for ColorSpec {
+    type Error = String;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        if value >= 12 {
+            return Err(format!(
+                "invalid ColorSpec wire code {value}; expected 0..=11"
+            ));
+        }
+        let matrix = if (value & 0b0001) != 0 {
+            ColorMatrix::Bt601
+        } else {
+            ColorMatrix::Bt709
+        };
+        let range = if (value & 0b0010) != 0 {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        };
+        let siting = match value >> 2 {
+            0 => ChromaSiting::Left,
+            1 => ChromaSiting::Center,
+            2 => ChromaSiting::TopLeft,
+            _ => unreachable!("checked value < 12"),
+        };
+        Ok(Self {
+            matrix,
+            range,
+            siting,
+        })
+    }
+}
+
+impl From<ColorSpec> for u8 {
+    #[inline]
+    fn from(value: ColorSpec) -> Self {
+        value.to_u8()
+    }
+}
 
 /// `LMF1` wire frame header constants (24-byte plaintext header, zero trailing AEAD tag).
 pub const LMF1_MAGIC: [u8; 4] = *b"LMF1";
@@ -74,33 +240,6 @@ pub const LIVE_GROUP_MAX_AGE: std::time::Duration = std::time::Duration::from_mi
 pub const MIN_LIVE_ABR_BITRATE_BPS: u32 = 350_000;
 /// Default host RAM slab budget (2 GiB).
 pub const DEFAULT_HOST_RAM_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MainWorkspaceTab {
-    LiveMonitor,
-    PlayerCoverMatrix,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlayerMatrixLayoutMode {
-    PlayerRow,
-    PlayerCol,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverCropViewMode {
-    SmartCardRoi,
-    FullCenter,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordingState {
-    Idle,
-    Ready,
-    Recording,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -738,15 +877,16 @@ pub struct TrackSpec {
     pub width: u16,
     pub height: u16,
     pub nominal_fps: u16,
-    pub rotation_90: u8,
+    pub rotation_90: Rotation90,
     pub mirror_h: bool,
+    pub color_spec: ColorSpec,
 }
 
 impl TrackSpec {
     /// Returns upright display dimensions `(oriented_width, oriented_height)` after applying `rotation_90`.
     #[inline]
     pub fn oriented_dimensions(&self) -> (u16, u16) {
-        if (self.rotation_90 & 1) == 1 {
+        if self.rotation_90.is_quarter_turn() {
             (self.height, self.width)
         } else {
             (self.width, self.height)
@@ -758,10 +898,8 @@ impl TrackSpec {
 pub struct FrameMeta {
     pub frame_id: u32,
     pub gop_idr_frame_id: u32,
-    pub container_index: u32,
     pub capture_utc_us: i64,
     pub flags: u32,
-    pub decodable: bool,
 }
 
 impl FrameMeta {
@@ -775,118 +913,6 @@ impl FrameMeta {
 pub struct TimelineColumn {
     pub col: u16,
     pub frame_count: u16,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaybackTileState {
-    Waiting,
-    Valid,
-    Buffering,
-    Paused,
-    Error,
-    GapSegmentBreak,
-    GapLateJoin,
-    GapEarlyExitOrBuffering,
-    GapFrameDrop,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TagEvent {
-    pub tap_index: u32,
-    pub tag_id: String,
-    pub label: String,
-    pub source_device_id: String,
-    pub source_frame_id: u32,
-    pub displayed_capture_utc_us: i64,
-    pub reaction_comp_us: i64,
-    pub effective_target_utc_us: i64,
-    pub preview_rate_when_tagged: f64,
-    pub created_at_pc_utc_us: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogicalPeriod {
-    pub period_id: String,
-    pub name: String,
-    pub start_utc_us: i64,
-    pub end_utc_us: i64,
-    pub anchor_tag_id: Option<String>,
-    pub notes: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DetectionHit {
-    pub device_id: String,
-    pub frame_id: u32,
-    pub capture_utc_us: i64,
-    pub det_score: f32,
-    pub src_bbox_xyxy: [f32; 4],
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CardCandidateScore {
-    pub code: String,
-    pub weight: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CardObservation {
-    pub device_id: String,
-    pub frame_id: u32,
-    pub capture_utc_us: i64,
-    pub det_score: f32,
-    pub readable_prob: f32,
-    pub src_bbox_xyxy: [f32; 4],
-    pub candidates: Vec<CardCandidateScore>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CardCandidateDisplay {
-    pub code: String,
-    pub badge: i32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TapCoverRecord {
-    pub tap_index: u32,
-    pub device_id: String,
-    pub frame_id: u32,
-    pub quality_score: f32,
-    pub manual_locked: bool,
-    pub card_roi_uv: Option<[f32; 4]>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TapLifecycleState {
-    Empty,
-    Ready,
-    AiSuggested,
-    Confirmed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionCameraRecord {
-    pub device_id: String,
-    pub display_name: String,
-    pub manual_offset_us: i64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReviewSessionMeta {
-    pub session_id: String,
-    pub mp4_finalized: bool,
-    pub table_players: u32,
-    pub table_cards: u32,
-    pub start_utc_us: i64,
-    pub end_utc_us: i64,
-    pub default_preview_rate: f64,
-    pub cameras: Vec<SessionCameraRecord>,
-    pub tags: Vec<TagEvent>,
-    pub periods: Vec<LogicalPeriod>,
-    pub detections: Vec<DetectionHit>,
-    pub observations: Vec<CardObservation>,
-    pub tap_covers: BTreeMap<u32, TapCoverRecord>,
-    pub card_results: BTreeMap<u32, String>,
 }
 
 pub struct EncodedFramePacket<'a> {
@@ -922,6 +948,7 @@ pub fn device_mp4_filename(device_id: &str) -> String {
 
 /// Authoritative persisted paired-device entry shared by `LumaHost` and `DeviceStore`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedPairedDevice {
     pub device_id: String,
     pub peer_endpoint_id: String,
@@ -932,13 +959,13 @@ pub struct PersistedPairedDevice {
 }
 
 /// Schema version for `state/paired_devices.json`.
-/// v2: One-time reset of legacy widescreen/pixel-capped `saved_selection` entries to Open Gate defaults.
-pub const PAIRED_STORE_SCHEMA_VERSION: u32 = 2;
+/// v3: Clean-room v4 schema; incompatible/older schemas reset cleanly and require re-pairing.
+pub const PAIRED_STORE_SCHEMA_VERSION: u32 = 3;
 
 /// Single authoritative persisted paired-device store (`state/paired_devices.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedPairedStore {
-    #[serde(default)]
     pub schema_version: u32,
     pub next_cam_seq: u64,
     pub devices: Vec<PersistedPairedDevice>,
@@ -964,7 +991,6 @@ pub trait SessionStoreReader: Send + Sync + 'static {
     fn live_edge_head(&self, device_id: &str) -> Option<FrameMeta>;
     fn capture_bounds(&self, device_id: &str) -> Option<(i64, i64)>;
     fn by_frame_id(&self, device_id: &str, frame_id: u32) -> Option<FrameMeta>;
-    fn by_container_index(&self, device_id: &str, idx: u32) -> Option<FrameMeta>;
     fn nearest_utc(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta>;
     fn at_or_before(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta>;
     fn at_or_after(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta>;
@@ -1044,61 +1070,8 @@ pub enum NetHostEvent {
         device_id: String,
         progress: TrackDrainProgress,
     },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct VideoTextureView {
-    pub slot_id: u32,
-    pub raw_width: u16,
-    pub raw_height: u16,
-    pub nominal_fps: u16,
-    pub rotation_90: u8,
-    pub mirror_h: bool,
-    pub full_range: bool,
-    pub bt601: bool,
-    pub frame_id: u32,
-    pub capture_utc_us: i64,
-}
-
-impl VideoTextureView {
-    #[inline]
-    pub fn oriented_dimensions(&self) -> (u16, u16) {
-        if (self.rotation_90 & 1) == 1 {
-            (self.raw_height, self.raw_width)
-        } else {
-            (self.raw_width, self.raw_height)
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum GpuPipelineEvent {
-    LiveTextureReady {
-        device_id: String,
-        view: VideoTextureView,
-    },
-    ReviewTextureReady {
-        device_id: String,
-        view: VideoTextureView,
-    },
-    KeyframeNeeded {
-        device_id: String,
-    },
-    DecodeError {
-        is_review: bool,
-        device_id: String,
-        is_fatal_init: bool,
+    PairedStoreReset {
         reason: String,
-    },
-    AiInferenceBatchReady {
-        session_id: String,
-        hits: Vec<DetectionHit>,
-        observations: Vec<CardObservation>,
-    },
-    CoverExtracted {
-        session_id: String,
-        record: TapCoverRecord,
-        rgba_512: std::sync::Arc<Vec<u8>>,
     },
 }
 
@@ -1473,6 +1446,10 @@ pub fn annexb_to_hvc1_sample(annexb: &[u8]) -> (Vec<u8>, HevcParameterSets) {
 }
 
 /// Converts an MP4 `hvc1` 4-byte BE length-prefixed sample back to Annex-B (`0x00000001` start codes).
-pub fn hvc1_sample_to_annexb(sample: &[u8], csd_annexb: &[u8], is_idr: bool) -> Result<Vec<u8>, String> {
+pub fn hvc1_sample_to_annexb(
+    sample: &[u8],
+    csd_annexb: &[u8],
+    is_idr: bool,
+) -> Result<Vec<u8>, String> {
     hvcc_to_annexb(sample, 4, csd_annexb, is_idr)
 }

@@ -11,7 +11,7 @@ private struct ActiveTrackKey: Equatable {
     let width: UInt16
     let height: UInt16
     let nominalFps: UInt16
-    let rotation90: UInt8
+    let rotation90: Rotation90
     let mirrorH: Bool
 }
 
@@ -587,7 +587,12 @@ final class CaptureEngine: NSObject,
             return false
         }
 
-        let rot90 = UInt8(normalizedRotation90(adjustmentDegrees: selection.rotationAdjustmentDegrees))
+        guard let rot90 = UInt8(exactly: normalizedRotation90(adjustmentDegrees: selection.rotationAdjustmentDegrees))
+            .flatMap(Rotation90.init(rawValue:))
+        else {
+            failureCodeOut = "invalid_rotation"
+            return false
+        }
         let trackParams = TrackBeginParams(
             mode: mode.rawValue,
             epoch: epoch,
@@ -595,7 +600,7 @@ final class CaptureEngine: NSObject,
             height: UInt16(clamping: height),
             nominalFps: UInt16(clamping: fps),
             bitrateBps: UInt32(clamping: bitrateBps),
-            rotation90: rot90,
+            rotation90: rot90.rawValue,
             mirrorH: selection.mirrorHorizontal
         )
         let desiredTrackKey = ActiveTrackKey(
@@ -604,7 +609,7 @@ final class CaptureEngine: NSObject,
             width: trackParams.width,
             height: trackParams.height,
             nominalFps: trackParams.nominalFps,
-            rotation90: trackParams.rotation90,
+            rotation90: rot90,
             mirrorH: trackParams.mirrorH
         )
 
@@ -679,41 +684,45 @@ final class CaptureEngine: NSObject,
                     height: height,
                     fps: fps,
                     bitrateBps: bitrateBps,
-                    mode: mode
-                ) { [weak self] failedEnc, status in
-                    guard let self else { return }
-                    self.configQueue.async {
-                        guard self.currentEncoder() === failedEnc,
-                              self.desiredMode != .standby,
-                              self.desiredEmitTrack
-                        else {
-                            return
-                        }
-                        self.setHealthCode("vt_encode_error_\(status)")
-                        // Detach the invalidated encoder without ending an active RECORD track
-                        // so `applyCapturePipelineLocked` rebuilds VideoToolbox cleanly.
-                        self.swapEncoder(nil)?.stop()
-                        let now = ProcessInfo.processInfo.systemUptime
-                        let elapsed = now - self.lastEncoderRecoveryAt
-                        if elapsed >= 1.0 {
-                            self.lastEncoderRecoveryAt = now
-                            self.applyCapturePipelineLocked()
-                        } else {
-                            let delay = max(0.1, 1.0 - elapsed)
-                            self.configQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                                guard let self,
-                                      self.desiredMode != .standby,
-                                      self.desiredEmitTrack,
-                                      self.currentEncoder() == nil
-                                else {
-                                    return
-                                }
-                                self.lastEncoderRecoveryAt = ProcessInfo.processInfo.systemUptime
+                    mode: mode,
+                    onColorSpecChanged: { [client] colorSpec in
+                        client.updateTrackColorSpec(colorSpec: colorSpec)
+                    },
+                    onEncoderError: { [weak self] failedEnc, status in
+                        guard let self else { return }
+                        self.configQueue.async {
+                            guard self.currentEncoder() === failedEnc,
+                                  self.desiredMode != .standby,
+                                  self.desiredEmitTrack
+                            else {
+                                return
+                            }
+                            self.setHealthCode("vt_encode_error_\(status)")
+                            // Detach the invalidated encoder without ending an active RECORD track
+                            // so `applyCapturePipelineLocked` rebuilds VideoToolbox cleanly.
+                            self.swapEncoder(nil)?.stop()
+                            let now = ProcessInfo.processInfo.systemUptime
+                            let elapsed = now - self.lastEncoderRecoveryAt
+                            if elapsed >= 1.0 {
+                                self.lastEncoderRecoveryAt = now
                                 self.applyCapturePipelineLocked()
+                            } else {
+                                let delay = max(0.1, 1.0 - elapsed)
+                                self.configQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                                    guard let self,
+                                          self.desiredMode != .standby,
+                                          self.desiredEmitTrack,
+                                          self.currentEncoder() == nil
+                                    else {
+                                        return
+                                    }
+                                    self.lastEncoderRecoveryAt = ProcessInfo.processInfo.systemUptime
+                                    self.applyCapturePipelineLocked()
+                                }
                             }
                         }
                     }
-                }
+                )
             } catch {
                 failureCodeOut = "encoder_init_failed"
                 return false

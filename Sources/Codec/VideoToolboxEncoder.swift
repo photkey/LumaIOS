@@ -9,6 +9,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     private let width: Int32
     private let height: Int32
     private let fps: Int32
+    private let onColorSpecChanged: @Sendable (ColorSpec) -> Void
     private let onEncoderError: (@Sendable (VideoToolboxEncoder, OSStatus) -> Void)?
 
     private static let pliCooldownSeconds: TimeInterval = 1.0
@@ -28,6 +29,8 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     private var cachedFormatDesc: CMFormatDescription?
     private var cachedCsdAnnexb: Data = Data()
     private var cachedNalLenSize: UInt8 = 4
+    private var cachedInputPixelFormat: OSType = 0
+    private var cachedColorSpec: ColorSpec?
 
     init(
         client: LumaMobileClient,
@@ -36,12 +39,14 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         fps: Int32,
         bitrateBps: Int32,
         mode: CaptureMode,
+        onColorSpecChanged: @escaping @Sendable (ColorSpec) -> Void,
         onEncoderError: (@Sendable (VideoToolboxEncoder, OSStatus) -> Void)? = nil
     ) throws {
         self.client = client
         self.width = width
         self.height = height
         self.fps = fps
+        self.onColorSpecChanged = onColorSpecChanged
         self.onEncoderError = onEncoderError
 
         let spec: [CFString: Any] = [
@@ -150,6 +155,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
 
     func encode(sampleBuffer: CMSampleBuffer, captureCenterMonoUs: Int64) {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let inputPixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer)
 
         let encodeStatus: OSStatus
         do {
@@ -183,7 +189,8 @@ final class VideoToolboxEncoder: @unchecked Sendable {
                     status: status,
                     infoFlags: infoFlags,
                     sampleBuffer: encodedSampleBuffer,
-                    captureCenterMonoUs: captureCenterMonoUs
+                    captureCenterMonoUs: captureCenterMonoUs,
+                    inputPixelFormat: inputPixelFormat
                 )
             }
         }
@@ -237,11 +244,59 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         }
     }
 
+    private static func extractColorSpec(
+        from formatDesc: CMFormatDescription,
+        inputPixelFormat: OSType
+    ) -> ColorSpec {
+        let matrixStr = CMFormatDescriptionGetExtension(
+            formatDesc,
+            extensionKey: kCMFormatDescriptionExtension_YCbCrMatrix
+        ) as? String
+        let matrix: ColorMatrix = (matrixStr == (kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4 as String))
+            ? .bt601
+            : .bt709
+
+        let range: ColorRange
+        if let fullRange = CMFormatDescriptionGetExtension(
+            formatDesc,
+            extensionKey: kCMFormatDescriptionExtension_FullRangeVideo
+        ) as? Bool {
+            range = fullRange ? .full : .limited
+        } else if inputPixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+            range = .full
+        } else {
+            range = .limited
+        }
+
+        let siting: ChromaSiting
+        if let chromaStr = (CMFormatDescriptionGetExtension(
+            formatDesc,
+            extensionKey: kCMFormatDescriptionExtension_ChromaLocationTopField
+        ) as? String) ?? (CMFormatDescriptionGetExtension(
+            formatDesc,
+            extensionKey: kCMFormatDescriptionExtension_ChromaLocationBottomField
+        ) as? String) {
+            if chromaStr == (kCMFormatDescriptionChromaLocation_Center as String) {
+                siting = .center
+            } else if chromaStr == (kCMFormatDescriptionChromaLocation_TopLeft as String) {
+                siting = .topLeft
+            } else {
+                siting = .left
+            }
+        } else {
+            // HEVC VUI default (ISO/IEC 23008-2 E.3.1): chroma_sample_loc_type = 0 (Left).
+            siting = .left
+        }
+
+        return ColorSpec(matrix: matrix, range: range, siting: siting)
+    }
+
     private func handleEncodedFrame(
         status: OSStatus,
         infoFlags: VTEncodeInfoFlags,
         sampleBuffer: CMSampleBuffer?,
-        captureCenterMonoUs: Int64
+        captureCenterMonoUs: Int64,
+        inputPixelFormat: OSType
     ) {
         if status != noErr {
             reportEncoderErrorIfActive(status)
@@ -269,19 +324,39 @@ final class VideoToolboxEncoder: @unchecked Sendable {
 
         var csdData = Data()
         var nalLenSize: UInt8 = 4
+        var colorSpecToReport: ColorSpec?
         if let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
             stateLock.lock()
-            if cachedFormatDesc == nil || !CMFormatDescriptionEqual(formatDesc, otherFormatDescription: cachedFormatDesc!) {
+            let formatChanged = cachedFormatDesc.map {
+                !CMFormatDescriptionEqual(formatDesc, otherFormatDescription: $0)
+            } ?? true
+            if formatChanged {
                 let extracted = extractHevcCsd(from: formatDesc)
                 cachedFormatDesc = formatDesc
                 cachedCsdAnnexb = extracted.0
                 cachedNalLenSize = extracted.1
+            }
+            if formatChanged || inputPixelFormat != cachedInputPixelFormat || cachedColorSpec == nil {
+                let derivedSpec = Self.extractColorSpec(from: formatDesc, inputPixelFormat: inputPixelFormat)
+                cachedInputPixelFormat = inputPixelFormat
+                if derivedSpec != cachedColorSpec {
+                    cachedColorSpec = derivedSpec
+                    colorSpecToReport = derivedSpec
+                }
+            }
+            if colorSpecToReport == nil && isKeyframe, let spec = cachedColorSpec {
+                // Re-sync Rust track ColorSpec on keyframes so Level 0 track restarts stay race-free;
+                // MediaIngestEngine::update_track_color_spec deduplicates unchanged specs with zero wire traffic.
+                colorSpecToReport = spec
             }
             if isKeyframe {
                 csdData = cachedCsdAnnexb
             }
             nalLenSize = cachedNalLenSize
             stateLock.unlock()
+        }
+        if let colorSpecToReport {
+            onColorSpecChanged(colorSpecToReport)
         }
 
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }

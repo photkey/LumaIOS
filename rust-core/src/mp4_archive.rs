@@ -6,14 +6,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use memmap2::Mmap;
-use shiguredo_mp4::boxes::{Hvc1Box, HvccBox, HvccNalUintArray, SampleEntry, VisualSampleEntryFields};
+use shiguredo_mp4::boxes::{
+    Hvc1Box, HvccBox, HvccNalUintArray, SampleEntry, VisualSampleEntryFields,
+};
 use shiguredo_mp4::mux::{
     Mp4FileMuxer, Mp4FileMuxerOptions, Sample as MuxSample, estimate_maximum_moov_box_size,
 };
 use shiguredo_mp4::{TrackKind, Uint};
 
 use crate::protocol::{
-    FLAG_KEYFRAME, HevcParameterSets, TrackSpec, annexb_to_hvc1_sample_into, hvc1_sample_to_annexb,
+    FLAG_KEYFRAME, HevcParameterSets, Rotation90, TrackSpec, annexb_to_hvc1_sample_into,
+    hvc1_sample_to_annexb,
 };
 
 pub struct ArchiveSampleInput<'a> {
@@ -70,12 +73,13 @@ impl MmapMp4Track {
         (self.mp4_path, self.sample_ranges, self.csd_annexb)
     }
 
-    pub fn read_frame_annexb(&self, container_index: usize, is_idr: bool) -> Result<Vec<u8>, String> {
+    pub fn read_frame_annexb(&self, sample_index: usize, is_idr: bool) -> Result<Vec<u8>, String> {
         let &(offset, len) = self
             .sample_ranges
-            .get(container_index)
-            .ok_or_else(|| format!("container_index {container_index} out of bounds"))?;
-        let start = usize::try_from(offset).map_err(|_| "mp4 sample offset overflow".to_string())?;
+            .get(sample_index)
+            .ok_or_else(|| format!("sample_index {sample_index} out of bounds"))?;
+        let start =
+            usize::try_from(offset).map_err(|_| "mp4 sample offset overflow".to_string())?;
         let end = start
             .checked_add(len)
             .ok_or_else(|| "mp4 sample end overflow".to_string())?;
@@ -406,9 +410,8 @@ fn build_hevc_sample_entry(spec: TrackSpec, ps: &HevcParameterSets) -> SampleEnt
         if rbsp.len() >= 12 {
             num_temporal_layers = ((rbsp[0] >> 1) & 0x07).saturating_add(1);
             temporal_id_nested = rbsp[0] & 0x01;
-            general_constraint_indicator_flags = u64::from_be_bytes([
-                0, 0, rbsp[6], rbsp[7], rbsp[8], rbsp[9], rbsp[10], rbsp[11],
-            ]);
+            general_constraint_indicator_flags =
+                u64::from_be_bytes([0, 0, rbsp[6], rbsp[7], rbsp[8], rbsp[9], rbsp[10], rbsp[11]]);
         }
         if let Ok(sps) = kodecs_h265::Sps::parse(sps_raw, sps_raw.len()) {
             let ptl = &sps.profile_tier_level;
@@ -445,6 +448,20 @@ fn build_hevc_sample_entry(spec: TrackSpec, ps: &HevcParameterSets) -> SampleEnt
         nalu_arrays,
     };
 
+    let (colour_primaries, transfer_characteristics, matrix_coefficients, full_range) =
+        spec.color_spec.nclx_codes();
+    let mut colr_payload = Vec::with_capacity(11);
+    colr_payload.extend_from_slice(b"nclx");
+    colr_payload.extend_from_slice(&colour_primaries.to_be_bytes());
+    colr_payload.extend_from_slice(&transfer_characteristics.to_be_bytes());
+    colr_payload.extend_from_slice(&matrix_coefficients.to_be_bytes());
+    colr_payload.push(if full_range { 0x80 } else { 0x00 });
+    let colr_box = shiguredo_mp4::boxes::UnknownBox {
+        box_type: shiguredo_mp4::BoxType::Normal(*b"colr"),
+        box_size: shiguredo_mp4::BoxSize::U32(8 + colr_payload.len() as u32),
+        payload: colr_payload,
+    };
+
     SampleEntry::Hvc1(Hvc1Box {
         visual: VisualSampleEntryFields {
             data_reference_index: VisualSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
@@ -457,16 +474,16 @@ fn build_hevc_sample_entry(spec: TrackSpec, ps: &HevcParameterSets) -> SampleEnt
             depth: VisualSampleEntryFields::DEFAULT_DEPTH,
         },
         hvcc_box,
-        unknown_boxes: Vec::new(),
+        unknown_boxes: vec![colr_box],
     })
 }
 
-pub fn orientation_matrix(rotation_90: u8, mirror_h: bool) -> [i32; 9] {
-    let mut matrix = match rotation_90 % 4 {
-        1 => [0, 0x0001_0000, 0, -0x0001_0000, 0, 0, 0, 0, 0x4000_0000],
-        2 => [-0x0001_0000, 0, 0, 0, -0x0001_0000, 0, 0, 0, 0x4000_0000],
-        3 => [0, -0x0001_0000, 0, 0x0001_0000, 0, 0, 0, 0, 0x4000_0000],
-        _ => [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000],
+pub fn orientation_matrix(rotation_90: Rotation90, mirror_h: bool) -> [i32; 9] {
+    let mut matrix = match rotation_90 {
+        Rotation90::Deg0 => [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000],
+        Rotation90::Deg90 => [0, 0x0001_0000, 0, -0x0001_0000, 0, 0, 0, 0, 0x4000_0000],
+        Rotation90::Deg180 => [-0x0001_0000, 0, 0, 0, -0x0001_0000, 0, 0, 0, 0x4000_0000],
+        Rotation90::Deg270 => [0, -0x0001_0000, 0, 0x0001_0000, 0, 0, 0, 0, 0x4000_0000],
     };
     if mirror_h {
         matrix[0] = -matrix[0];
@@ -479,7 +496,8 @@ fn patch_tkhd_matrix_if_present(buf: &mut [u8], matrix: &[i32; 9]) {
     let mut i = 0usize;
     while i + 12 <= buf.len() {
         if &buf[i + 4..i + 8] == b"tkhd" {
-            let box_size = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
+            let box_size =
+                u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
             let version = buf[i + 8];
             let matrix_rel = if version == 1 {
                 8 + 4 + 32 + 16
@@ -532,8 +550,13 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 nominal_fps: 240,
-                rotation_90: 0,
+                rotation_90: Rotation90::Deg0,
                 mirror_h: false,
+                color_spec: crate::protocol::ColorSpec {
+                    matrix: crate::protocol::ColorMatrix::Bt601,
+                    range: crate::protocol::ColorRange::Full,
+                    siting: crate::protocol::ChromaSiting::Center,
+                },
             },
             &ps,
         );
@@ -546,6 +569,15 @@ mod tests {
         assert_eq!(
             hvc1.hvcc_box.general_constraint_indicator_flags.get(),
             0x9000_0000_0000
+        );
+        let colr = hvc1
+            .unknown_boxes
+            .iter()
+            .find(|b| b.box_type == shiguredo_mp4::BoxType::Normal(*b"colr"))
+            .expect("colr nclx box must be attached to hvc1");
+        assert_eq!(
+            colr.payload,
+            vec![b'n', b'c', b'l', b'x', 0, 6, 0, 6, 0, 6, 0x80]
         );
     }
 }

@@ -26,17 +26,16 @@ use crate::crypto::{
 use crate::mobile_client::ingest::{MediaIngestEngine, MobileRamPool};
 use crate::protocol::{
     ALPN_CTRL, ALPN_MOQ, BIND_CONFIRM_TIMEOUT_SECS, ClientConfig, ClientError, ClientMsg,
-    DeviceCapabilities, HostMsg, IrohRelayMode, LinkPathKind, MIN_LIVE_ABR_BITRATE_BPS, MODE_LIVE,
-    MODE_RECORD, MODE_STANDBY, MOQ_HANDSHAKE_TIMEOUT, MobileConnState, MobileEvent,
+    ColorSpec, DeviceCapabilities, HostMsg, IrohRelayMode, LinkPathKind, MIN_LIVE_ABR_BITRATE_BPS,
+    MODE_LIVE, MODE_RECORD, MODE_STANDBY, MOQ_HANDSHAKE_TIMEOUT, MobileConnState, MobileEvent,
     MobileEventListener, MobileIdentity, MoqRouting, TelemetrySnapshot, ThermalState,
-    TrackBeginParams, TrackSpec, encode_device_code, format_device_code_short,
-    moq_namespace_prefix, moq_versions, next_conn_gen, peer_node_id, read_ctrl_msg,
-    write_ctrl_msg,
+    TrackBeginParams, encode_device_code, format_device_code_short, moq_namespace_prefix,
+    moq_versions, next_conn_gen, peer_node_id, read_ctrl_msg, write_ctrl_msg,
 };
 use crate::relay_link::{RelayLinkConfig, RelayLinkHandle, spawn_relay_link};
 use crate::transport_iroh::{
-    IrohSession, RateController, RateSample, apply_endpoint_relay_map, bind_client_endpoint_on_port,
-    inspect_connection_path, resolve_relay_map,
+    IrohSession, RateController, RateSample, apply_endpoint_relay_map,
+    bind_client_endpoint_on_port, inspect_connection_path, resolve_relay_map,
 };
 
 /// Inbound control silence timeout before tearing down a black-hole cellular connection.
@@ -53,17 +52,14 @@ const DIRECT_MOQ_BLACKHOLE_TIMEOUT: Duration = Duration::from_millis(3500);
 const RETIRED_RECORD_FALLBACK_RELEASE: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedPairingRecord {
     pub assigned_device_id: String,
     pub alias: String,
     pub host_endpoint_id: EndpointId,
-    #[serde(default)]
     pub host_addrs: Vec<SocketAddr>,
-    #[serde(default)]
     pub iroh_relay_mode: IrohRelayMode,
-    #[serde(default)]
     pub custom_iroh_relay_urls: Vec<String>,
-    #[serde(default)]
     pub iroh_relay_token: String,
     pub moq_relay_url: String,
     pub moq_relay_token: String,
@@ -119,7 +115,10 @@ impl Drop for PendingBindGuard<'_> {
             .pending_bind
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|p| p.prompt_id == self.prompt_id) {
+        if guard
+            .as_ref()
+            .is_some_and(|p| p.prompt_id == self.prompt_id)
+        {
             *guard = None;
         }
     }
@@ -251,10 +250,7 @@ impl SessionShared {
     }
 
     fn set_relay_rtt_handle(&self, handle: Option<Arc<AtomicU64>>) {
-        *self
-            .relay_rtt_us
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = handle;
+        *self.relay_rtt_us.lock().unwrap_or_else(|e| e.into_inner()) = handle;
     }
 
     fn inspect_media_path(&self, ctrl_conn: &Connection, ep: &Endpoint) -> (LinkPathKind, u64) {
@@ -313,7 +309,8 @@ impl SessionShared {
 
     fn effective_moq_relay(&self, rec_url: &str, rec_tok: &str) -> (String, String) {
         let cfg_url = self.config.moq_relay_url.trim();
-        if cfg_url.eq_ignore_ascii_case("disabled") || rec_url.trim().eq_ignore_ascii_case("disabled")
+        if cfg_url.eq_ignore_ascii_case("disabled")
+            || rec_url.trim().eq_ignore_ascii_case("disabled")
         {
             return (String::new(), String::new());
         }
@@ -561,7 +558,12 @@ impl SessionShared {
                 }
             }
             None => {
-                if !self.config.iroh_relay_url.trim().eq_ignore_ascii_case("disabled") {
+                if !self
+                    .config
+                    .iroh_relay_url
+                    .trim()
+                    .eq_ignore_ascii_case("disabled")
+                {
                     let rurl_str = if self.config.iroh_relay_url.trim().is_empty() {
                         default_iroh_relay_url()
                     } else {
@@ -634,10 +636,7 @@ impl SessionShared {
     /// without touching a newer replacement connection.
     fn clear_active_conn_if_gen(&self, conn_gen: u64) {
         let cleared = {
-            let mut active_guard = self
-                .active_conn
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut active_guard = self.active_conn.lock().unwrap_or_else(|e| e.into_inner());
             if active_guard
                 .as_ref()
                 .is_some_and(|a| a.conn_gen == conn_gen)
@@ -768,8 +767,11 @@ impl SessionShared {
             changed = true;
         }
         let live_addrs = extract_remote_ip_addrs(conn);
-        if self.record_verified_host_addrs(saved.host_endpoint_id, &live_addrs, &mut saved.host_addrs)
-        {
+        if self.record_verified_host_addrs(
+            saved.host_endpoint_id,
+            &live_addrs,
+            &mut saved.host_addrs,
+        ) {
             changed = true;
         }
         if changed {
@@ -1023,7 +1025,9 @@ impl MobileSessionRunner {
             .last_capabilities
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(capabilities);
-        self.shared.manual_disconnect.store(false, Ordering::Release);
+        self.shared
+            .manual_disconnect
+            .store(false, Ordering::Release);
 
         let shared = Arc::clone(&self.shared);
         self.rt().block_on(async move {
@@ -1033,23 +1037,27 @@ impl MobileSessionRunner {
 
         if self.is_paired() {
             if !self.shared.connected.load(Ordering::Acquire) {
-                self.shared.listener.on_event(MobileEvent::ConnectionChanged {
-                    state: MobileConnState::Connecting,
+                self.shared
+                    .listener
+                    .on_event(MobileEvent::ConnectionChanged {
+                        state: MobileConnState::Connecting,
+                        assigned_device_id: String::new(),
+                        alias: String::new(),
+                        path_kind: LinkPathKind::Disconnected,
+                        srtt_us: 0,
+                    });
+                spawn_reconnect_supervisor(Arc::clone(&self.shared));
+            }
+        } else {
+            self.shared
+                .listener
+                .on_event(MobileEvent::ConnectionChanged {
+                    state: MobileConnState::Unpaired,
                     assigned_device_id: String::new(),
                     alias: String::new(),
                     path_kind: LinkPathKind::Disconnected,
                     srtt_us: 0,
                 });
-                spawn_reconnect_supervisor(Arc::clone(&self.shared));
-            }
-        } else {
-            self.shared.listener.on_event(MobileEvent::ConnectionChanged {
-                state: MobileConnState::Unpaired,
-                assigned_device_id: String::new(),
-                alias: String::new(),
-                path_kind: LinkPathKind::Disconnected,
-                srtt_us: 0,
-            });
         }
         Ok(())
     }
@@ -1139,13 +1147,15 @@ impl MobileSessionRunner {
         self.shared.listener.on_event(MobileEvent::Unpaired {
             reason: "local_unpair".to_string(),
         });
-        self.shared.listener.on_event(MobileEvent::ConnectionChanged {
-            state: MobileConnState::Unpaired,
-            assigned_device_id: String::new(),
-            alias: String::new(),
-            path_kind: LinkPathKind::Disconnected,
-            srtt_us: 0,
-        });
+        self.shared
+            .listener
+            .on_event(MobileEvent::ConnectionChanged {
+                state: MobileConnState::Unpaired,
+                assigned_device_id: String::new(),
+                alias: String::new(),
+                path_kind: LinkPathKind::Disconnected,
+                srtt_us: 0,
+            });
         let sh = Arc::clone(&self.shared);
         self.rt().spawn(async move {
             sh.sync_endpoint_relay_policy().await;
@@ -1168,19 +1178,23 @@ impl MobileSessionRunner {
                     total_groups,
                 });
             }
-            let spec = TrackSpec {
-                width: params.width,
-                height: params.height,
-                nominal_fps: params.nominal_fps,
-                rotation_90: params.rotation_90,
-                mirror_h: params.mirror_h,
-            };
-            let _ = conn.ctrl_tx.send(ClientMsg::TrackStarted {
-                epoch: params.epoch,
-                spec,
-            });
+            if let Some((epoch, spec)) = self.shared.ingest.active_track_spec() {
+                let _ = conn.ctrl_tx.send(ClientMsg::TrackStarted { epoch, spec });
+            }
         }
         Ok(())
+    }
+
+    pub fn update_track_color_spec(&self, color_spec: ColorSpec) {
+        if let Some((epoch, spec)) = self.shared.ingest.update_track_color_spec(color_spec)
+            && let Some(ref conn) = *self
+                .shared
+                .active_conn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        {
+            let _ = conn.ctrl_tx.send(ClientMsg::TrackStarted { epoch, spec });
+        }
     }
 
     pub fn push_annexb_frame(
@@ -1203,9 +1217,13 @@ impl MobileSessionRunner {
         capture_mono_us: i64,
         is_keyframe: bool,
     ) -> Result<(), ClientError> {
-        self.shared
-            .ingest
-            .push_hvcc(hvcc_data, csd_annexb, nal_len_size, capture_mono_us, is_keyframe)
+        self.shared.ingest.push_hvcc(
+            hvcc_data,
+            csd_annexb,
+            nal_len_size,
+            capture_mono_us,
+            is_keyframe,
+        )
     }
 
     pub fn end_track(&self) -> Result<(), ClientError> {
@@ -1253,11 +1271,7 @@ impl MobileSessionRunner {
             bluetooth_audio,
             camera_health_code,
         };
-        let mut guard = self
-            .shared
-            .health
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.shared.health.lock().unwrap_or_else(|e| e.into_inner());
         if *guard == next {
             return;
         }
@@ -1318,7 +1332,12 @@ impl MobileSessionRunner {
         }
         let shared = Arc::clone(&self.shared);
         self.rt().spawn(async move {
-            let ep_opt = shared.node.lock().await.as_ref().map(|n| n.endpoint.clone());
+            let ep_opt = shared
+                .node
+                .lock()
+                .await
+                .as_ref()
+                .map(|n| n.endpoint.clone());
             if let Some(ep) = ep_opt {
                 ep.network_change().await;
             }
@@ -1417,10 +1436,7 @@ impl Drop for MobileSessionRunner {
     }
 }
 
-async fn close_connection_handles_async(
-    mut handles: ActiveConnectionHandles,
-    close_reason: &[u8],
-) {
+async fn close_connection_handles_async(mut handles: ActiveConnectionHandles, close_reason: &[u8]) {
     handles.alive.store(false, Ordering::Release);
     handles.shutdown.cancel();
     handles.ctrl_conn.close(0u32.into(), close_reason);
@@ -1735,7 +1751,10 @@ fn extract_remote_ip_addrs(conn: &Connection) -> Vec<SocketAddr> {
     out
 }
 
-async fn dial_saved_host_once(shared: Arc<SessionShared>, saved: SavedPairingRecord) -> Result<(), ClientError> {
+async fn dial_saved_host_once(
+    shared: Arc<SessionShared>,
+    saved: SavedPairingRecord,
+) -> Result<(), ClientError> {
     let endpoint = shared.ensure_persistent_endpoint().await?;
     let dial_addr = shared.build_dial_addr(saved.host_endpoint_id, &saved.host_addrs);
     let identity = shared.identity();
@@ -1841,7 +1860,9 @@ async fn dial_saved_host_once(shared: Arc<SessionShared>, saved: SavedPairingRec
                 return Ok(());
             };
             shared.sync_endpoint_relay_policy().await;
-            activate_control_session(shared, endpoint, ctrl_conn, send, recv, updated, true, false)
+            activate_control_session(
+                shared, endpoint, ctrl_conn, send, recv, updated, true, false,
+            )
         }
         HostMsg::Unpair { reason } => {
             ctrl_conn.close(0u32.into(), b"unpaired");
@@ -1850,7 +1871,9 @@ async fn dial_saved_host_once(shared: Arc<SessionShared>, saved: SavedPairingRec
         }
         _ => {
             ctrl_conn.close(1u32.into(), b"unexpected_msg");
-            Err(ClientError::Transport("unexpected response to Hello".into()))
+            Err(ClientError::Transport(
+                "unexpected response to Hello".into(),
+            ))
         }
     }
 }
@@ -1876,10 +1899,7 @@ fn activate_control_session(
     //    cannot ghost-reconnect right after the user clicked Disconnect or Unpair (TOCTOU fix).
     // 2. Mobile outbound (`is_outbound == true`) ALWAYS wins over incoming host redials.
     let prev_to_close = {
-        let mut active_guard = shared
-            .active_conn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut active_guard = shared.active_conn.lock().unwrap_or_else(|e| e.into_inner());
         if shared.manual_disconnect.load(Ordering::Acquire) {
             ctrl_conn.close(2u32.into(), b"manual_disconnect");
             return Ok(());
@@ -1941,11 +1961,11 @@ fn activate_control_session(
         alive.store(false, Ordering::Release);
         shutdown.cancel();
         let removed_active = {
-            let mut active_guard = shared
-                .active_conn
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if active_guard.as_ref().is_some_and(|a| a.conn_gen == conn_gen) {
+            let mut active_guard = shared.active_conn.lock().unwrap_or_else(|e| e.into_inner());
+            if active_guard
+                .as_ref()
+                .is_some_and(|a| a.conn_gen == conn_gen)
+            {
                 active_guard.take();
                 true
             } else {
@@ -1986,7 +2006,9 @@ fn activate_control_session(
     }
 
     let session_gen = shared.next_session_gen.fetch_add(1, Ordering::Relaxed);
-    shared.active_session_gen.store(session_gen, Ordering::Release);
+    shared
+        .active_session_gen
+        .store(session_gen, Ordering::Release);
     shared.connected.store(true, Ordering::Release);
     shared.connected_notify.notify_waiters();
 
@@ -2671,10 +2693,7 @@ fn activate_control_session(
     ];
 
     {
-        let mut active_guard = shared
-            .active_conn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut active_guard = shared.active_conn.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut cur) = *active_guard
             && cur.conn_gen == conn_gen
         {
@@ -3156,7 +3175,8 @@ impl LiveAbrController {
             .clamp(0.05, 1.0);
         self.last_tick_at = Some(now);
 
-        if mode != self.prev_mode || (mode == MODE_LIVE && configured_live_bps != self.last_configured_bps)
+        if mode != self.prev_mode
+            || (mode == MODE_LIVE && configured_live_bps != self.last_configured_bps)
         {
             self.prev_mode = mode;
             self.last_configured_bps = configured_live_bps;
@@ -3229,8 +3249,8 @@ impl LiveAbrController {
         let since_adjust = self
             .last_adjust_at
             .map(|prev| now.saturating_duration_since(prev));
-        let min_delta = ((u64::from(last) * 12) / 100)
-            .max(u64::from(Self::MIN_CHANGE_ABS_BPS)) as u32;
+        let min_delta =
+            ((u64::from(last) * 12) / 100).max(u64::from(Self::MIN_CHANGE_ABS_BPS)) as u32;
 
         let should_emit = if next_smoothed < last {
             let drop_bps = last - next_smoothed;
@@ -3296,7 +3316,10 @@ mod abr_tests {
         let mut abr = LiveAbrController::new();
         let t0 = Instant::now();
         // Enter MODE_LIVE @ 3 Mbps
-        assert_eq!(abr.step(t0, MODE_LIVE, 3_000_000, 320_000, None, None), None);
+        assert_eq!(
+            abr.step(t0, MODE_LIVE, 3_000_000, 320_000, None, None),
+            None
+        );
 
         // 10 seconds of static VBR scene: encoder emits ~380 kbps, network delivers ~380 kbps, !capped
         for tick in 1..=50u64 {
@@ -3309,7 +3332,10 @@ mod abr_tests {
                 est,
                 s,
             );
-            assert_eq!(out, None, "static VBR scene must never trigger false ABR downgrade");
+            assert_eq!(
+                out, None,
+                "static VBR scene must never trigger false ABR downgrade"
+            );
         }
         // Even at 700 kbps actual VBR output matched by 680 kbps goodput (ratio 0.97 >= 0.65): no downgrade
         for tick in 51..=70u64 {
@@ -3330,7 +3356,10 @@ mod abr_tests {
     fn abr_breaks_sustained_encoder_goodput_inversion_even_when_uncapped() {
         let mut abr = LiveAbrController::new();
         let t0 = Instant::now();
-        assert_eq!(abr.step(t0, MODE_LIVE, 3_000_000, 3_000_000, None, None), None);
+        assert_eq!(
+            abr.step(t0, MODE_LIVE, 3_000_000, 3_000_000, None, None),
+            None
+        );
 
         // Reproduces the exact 5G failure mode: !capped, encoder pushes 3000 kbps, goodput is stuck at 450 kbps.
         let mut cut_at_ms = None;
@@ -3365,7 +3394,10 @@ mod abr_tests {
     fn abr_cooldown_and_hysteresis_prevent_oscillation_storms() {
         let mut abr = LiveAbrController::new();
         let t0 = Instant::now();
-        assert_eq!(abr.step(t0, MODE_LIVE, 3_000_000, 2_900_000, None, None), None);
+        assert_eq!(
+            abr.step(t0, MODE_LIVE, 3_000_000, 2_900_000, None, None),
+            None
+        );
 
         // Rapid fluctuating capped estimates over 10 seconds (50 ticks)
         let mut emissions = Vec::new();
@@ -3406,12 +3438,22 @@ mod abr_tests {
     fn abr_holds_steady_during_active_mismatch_and_caps_full_recovery_to_4_per_10s() {
         let mut abr = LiveAbrController::new();
         let t0 = Instant::now();
-        assert_eq!(abr.step(t0, MODE_LIVE, 3_000_000, 3_000_000, None, None), None);
+        assert_eq!(
+            abr.step(t0, MODE_LIVE, 3_000_000, 3_000_000, None, None),
+            None
+        );
 
         // 1. Severe drop to floor 350 kbps on tick 1
         let (est_drop, s_drop) = sample(350_000, 350_000, true);
         assert_eq!(
-            abr.step(t0 + Duration::from_millis(200), MODE_LIVE, 3_000_000, 3_000_000, est_drop, s_drop),
+            abr.step(
+                t0 + Duration::from_millis(200),
+                MODE_LIVE,
+                3_000_000,
+                3_000_000,
+                est_drop,
+                s_drop
+            ),
             Some(350_000)
         );
 
@@ -3427,7 +3469,10 @@ mod abr_tests {
                 est,
                 s,
             );
-            assert_eq!(out, None, "must not climb during active encoder/goodput mismatch");
+            assert_eq!(
+                out, None,
+                "must not climb during active encoder/goodput mismatch"
+            );
         }
         assert_eq!(
             abr.smoothed_live_bps,
@@ -3453,7 +3498,10 @@ mod abr_tests {
                 last_bps = bps;
             }
         }
-        assert_eq!(last_bps, 3_000_000, "full 350 -> 3000 kbps recovery must converge to ceiling");
+        assert_eq!(
+            last_bps, 3_000_000,
+            "full 350 -> 3000 kbps recovery must converge to ceiling"
+        );
         for (i, &start_ms) in times_ms.iter().enumerate() {
             let in_window = times_ms[i..]
                 .iter()
@@ -3470,24 +3518,48 @@ mod abr_tests {
     fn abr_consecutive_severe_drops_respect_half_second_encoder_guard() {
         let mut abr = LiveAbrController::new();
         let t0 = Instant::now();
-        assert_eq!(abr.step(t0, MODE_LIVE, 3_000_000, 3_000_000, None, None), None);
+        assert_eq!(
+            abr.step(t0, MODE_LIVE, 3_000_000, 3_000_000, None, None),
+            None
+        );
 
         // Initial severe drop (-40%) fires immediately
         let (e1, s1) = sample(1_800_000, 1_800_000, true);
         assert_eq!(
-            abr.step(t0 + Duration::from_millis(200), MODE_LIVE, 3_000_000, 3_000_000, e1, s1),
+            abr.step(
+                t0 + Duration::from_millis(200),
+                MODE_LIVE,
+                3_000_000,
+                3_000_000,
+                e1,
+                s1
+            ),
             Some(1_800_000)
         );
         // Back-to-back severe drop 200ms later (-44%) is held by SEVERE_DROP_COOLDOWN (500ms)
         let (e2, s2) = sample(1_000_000, 1_000_000, true);
         assert_eq!(
-            abr.step(t0 + Duration::from_millis(400), MODE_LIVE, 3_000_000, 1_800_000, e2, s2),
+            abr.step(
+                t0 + Duration::from_millis(400),
+                MODE_LIVE,
+                3_000_000,
+                1_800_000,
+                e2,
+                s2
+            ),
             None
         );
         // At +600ms (>= 500ms after first drop), severe drop fires cleanly
         let (e3, s3) = sample(1_000_000, 1_000_000, true);
         assert_eq!(
-            abr.step(t0 + Duration::from_millis(800), MODE_LIVE, 3_000_000, 1_800_000, e3, s3),
+            abr.step(
+                t0 + Duration::from_millis(800),
+                MODE_LIVE,
+                3_000_000,
+                1_800_000,
+                e3,
+                s3
+            ),
             Some(1_000_000)
         );
     }
@@ -3504,8 +3576,16 @@ mod abr_tests {
             device_model: "TestPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
-            secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
-            paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
+            secret_path: dir
+                .path()
+                .join("iroh_secret")
+                .to_string_lossy()
+                .into_owned(),
+            paired_host_path: dir
+                .path()
+                .join("paired.json")
+                .to_string_lossy()
+                .into_owned(),
             ram_budget_bytes: 16 * 1024 * 1024,
             iroh_relay_url: "disabled".to_string(),
             iroh_relay_token: String::new(),
@@ -3514,10 +3594,7 @@ mod abr_tests {
         };
         let client = MobileSessionRunner::new(cfg, Box::new(NoopListener)).expect("mobile client");
 
-        spawn_reconnect_supervisor_with_backoff(
-            Arc::clone(&client.shared),
-            Duration::from_secs(6),
-        );
+        spawn_reconnect_supervisor_with_backoff(Arc::clone(&client.shared), Duration::from_secs(6));
         assert!(
             client
                 .shared
@@ -3558,10 +3635,7 @@ mod abr_tests {
         // Subsequent disconnect must be able to spawn a fresh supervisor (not stuck forever).
         client.shared.connected.store(false, Ordering::Release);
         let seq_before = client.shared.reconnect_seq.load(Ordering::Relaxed);
-        spawn_reconnect_supervisor_with_backoff(
-            Arc::clone(&client.shared),
-            Duration::from_secs(6),
-        );
+        spawn_reconnect_supervisor_with_backoff(Arc::clone(&client.shared), Duration::from_secs(6));
         assert_eq!(
             client.shared.reconnect_seq.load(Ordering::Relaxed),
             seq_before + 1,
@@ -3587,7 +3661,11 @@ mod abr_tests {
             device_model: "TestPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
-            secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
+            secret_path: dir
+                .path()
+                .join("iroh_secret")
+                .to_string_lossy()
+                .into_owned(),
             paired_host_path: paired_path.to_string_lossy().into_owned(),
             ram_budget_bytes: 16 * 1024 * 1024,
             iroh_relay_url: "disabled".to_string(),
@@ -3614,7 +3692,11 @@ mod abr_tests {
         assert_eq!(client.shared.active_session_gen.load(Ordering::Acquire), 0);
         assert!(!paired_path.exists());
         let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(recorded.iter().any(|e| matches!(e, MobileEvent::Unpaired { .. })));
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, MobileEvent::Unpaired { .. }))
+        );
         assert!(recorded.iter().any(|e| matches!(
             e,
             MobileEvent::ConnectionChanged {
@@ -3657,11 +3739,8 @@ mod abr_tests {
         assert_eq!(wait1, Duration::from_millis(200));
         assert_eq!(next1, Duration::from_millis(400));
 
-        let (wait_cap, next_cap) = next_direct_moq_retry_delay(
-            false,
-            Duration::from_millis(50),
-            Duration::from_secs(6),
-        );
+        let (wait_cap, next_cap) =
+            next_direct_moq_retry_delay(false, Duration::from_millis(50), Duration::from_secs(6));
         assert_eq!(wait_cap, Duration::from_secs(6));
         assert_eq!(next_cap, Duration::from_secs(8));
 
@@ -3712,8 +3791,16 @@ mod abr_tests {
             device_model: "TestPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
-            secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
-            paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
+            secret_path: dir
+                .path()
+                .join("iroh_secret")
+                .to_string_lossy()
+                .into_owned(),
+            paired_host_path: dir
+                .path()
+                .join("paired.json")
+                .to_string_lossy()
+                .into_owned(),
             ram_budget_bytes: 16 * 1024 * 1024,
             iroh_relay_url: "disabled".to_string(),
             iroh_relay_token: String::new(),
@@ -3790,7 +3877,10 @@ mod abr_tests {
             .expect("peer 2 closed promptly");
 
         // After manual_disconnect=true, registration must atomically reject and close the connection.
-        client.shared.manual_disconnect.store(true, Ordering::Release);
+        client
+            .shared
+            .manual_disconnect
+            .store(true, Ordering::Release);
         let (c3, s3) = open_pair().await;
         assert!(!client.shared.try_register_active_moq_conn(3, c3, host_id));
         let _ = tokio::time::timeout(Duration::from_secs(2), s3.closed())
@@ -3798,7 +3888,10 @@ mod abr_tests {
             .expect("rejected conn on manual_disconnect closed promptly");
 
         // After saved_record=None (unpair), registration must atomically reject and close even if not disconnected.
-        client.shared.manual_disconnect.store(false, Ordering::Release);
+        client
+            .shared
+            .manual_disconnect
+            .store(false, Ordering::Release);
         *client
             .shared
             .saved_record
@@ -3827,8 +3920,16 @@ mod abr_tests {
             device_model: "TestPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
-            secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
-            paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
+            secret_path: dir
+                .path()
+                .join("iroh_secret")
+                .to_string_lossy()
+                .into_owned(),
+            paired_host_path: dir
+                .path()
+                .join("paired.json")
+                .to_string_lossy()
+                .into_owned(),
             ram_budget_bytes: 16 * 1024 * 1024,
             iroh_relay_url: "disabled".to_string(),
             iroh_relay_token: String::new(),
@@ -3874,7 +3975,10 @@ mod abr_tests {
             .saved_record
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(saved.clone());
-        client.shared.manual_disconnect.store(true, Ordering::Release);
+        client
+            .shared
+            .manual_disconnect
+            .store(true, Ordering::Release);
 
         // 1. handle_incoming_ctrl must immediately reject and close when manual_disconnect=true.
         let accept_task = tokio::spawn({
@@ -3953,7 +4057,11 @@ mod abr_tests {
             device_model: "TestPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
-            secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
+            secret_path: dir
+                .path()
+                .join("iroh_secret")
+                .to_string_lossy()
+                .into_owned(),
             paired_host_path: paired_path.to_string_lossy().into_owned(),
             ram_budget_bytes: 16 * 1024 * 1024,
             iroh_relay_url: "disabled".to_string(),
@@ -3997,18 +4105,27 @@ mod abr_tests {
         };
 
         // 1. BindRequest persistence must refuse without writing paired.json or saved_record while disconnected.
-        client.shared.manual_disconnect.store(true, Ordering::Release);
+        client
+            .shared
+            .manual_disconnect
+            .store(true, Ordering::Release);
         let persisted = client
             .shared
             .persist_pairing_record_async(saved.clone(), false)
             .await
             .expect("persist check");
-        assert!(!persisted, "BindRequest persist must reject when manual_disconnect=true");
+        assert!(
+            !persisted,
+            "BindRequest persist must reject when manual_disconnect=true"
+        );
         assert!(!client.is_paired());
         assert!(!paired_path.exists());
 
         // 2. Normal bind persists both memory and disk; unpair clears both.
-        client.shared.manual_disconnect.store(false, Ordering::Release);
+        client
+            .shared
+            .manual_disconnect
+            .store(false, Ordering::Release);
         assert!(
             client
                 .shared
@@ -4072,8 +4189,16 @@ mod abr_tests {
             device_model: "EmptyRelayPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
-            secret_path: dir.path().join("iroh_secret_empty").to_string_lossy().into_owned(),
-            paired_host_path: dir.path().join("paired_empty.json").to_string_lossy().into_owned(),
+            secret_path: dir
+                .path()
+                .join("iroh_secret_empty")
+                .to_string_lossy()
+                .into_owned(),
+            paired_host_path: dir
+                .path()
+                .join("paired_empty.json")
+                .to_string_lossy()
+                .into_owned(),
             ram_budget_bytes: 16 * 1024 * 1024,
             iroh_relay_url: String::new(),
             iroh_relay_token: String::new(),
@@ -4130,8 +4255,16 @@ mod abr_tests {
             device_model: "LoopbackPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
-            secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
-            paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
+            secret_path: dir
+                .path()
+                .join("iroh_secret")
+                .to_string_lossy()
+                .into_owned(),
+            paired_host_path: dir
+                .path()
+                .join("paired.json")
+                .to_string_lossy()
+                .into_owned(),
             ram_budget_bytes: 16 * 1024 * 1024,
             iroh_relay_url: "disabled".to_string(),
             iroh_relay_token: String::new(),
@@ -4165,7 +4298,9 @@ mod abr_tests {
             },
         };
 
-        client.start(caps).expect("start with disabled relay config must succeed");
+        client
+            .start(caps)
+            .expect("start with disabled relay config must succeed");
         let addr = client.endpoint_addr().expect("endpoint_addr present");
         assert!(addr.ip_addrs().all(|sa| sa.ip().is_loopback()));
         assert_eq!(addr.relay_urls().count(), 0);

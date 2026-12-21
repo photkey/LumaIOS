@@ -153,7 +153,11 @@ impl PollSession for IrohSession {
         let start = self.start(|conn| async move { conn.open_uni().await });
         poll_op(&self.open_uni, waiter, start)
             .map_ok(|send| {
-                IrohSendStream::new(send, options, Some(Arc::clone(&self.rate.stale_group_resets)))
+                IrohSendStream::new(
+                    send,
+                    options,
+                    Some(Arc::clone(&self.rate.stale_group_resets)),
+                )
             })
             .map_err(|e| IrohTransportError::from_connection_error(&e))
     }

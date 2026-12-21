@@ -697,12 +697,10 @@ impl RateController {
                 )
             })
             .or_else(|| {
-                samples.iter().copied().max_by_key(|s| {
-                    (
-                        u8::from(!s.relayed),
-                        s.estimate.map_or(0, Rate::as_bps),
-                    )
-                })
+                samples
+                    .iter()
+                    .copied()
+                    .max_by_key(|s| (u8::from(!s.relayed), s.estimate.map_or(0, Rate::as_bps)))
             });
         let est = primary.and_then(|s| s.estimate);
         let _ = self.uplink.set(est);
@@ -722,8 +720,14 @@ mod tests {
         let lan_v4: IpAddr = "192.168.50.117".parse().unwrap();
 
         assert!(is_lan_ip_with_local_prefixes(lan_v4, &[home_prefix]));
-        assert!(is_lan_ip_with_local_prefixes(same_lan_phone, &[home_prefix]));
-        assert!(!is_lan_ip_with_local_prefixes(cellular_5g_phone, &[home_prefix]));
+        assert!(is_lan_ip_with_local_prefixes(
+            same_lan_phone,
+            &[home_prefix]
+        ));
+        assert!(!is_lan_ip_with_local_prefixes(
+            cellular_5g_phone,
+            &[home_prefix]
+        ));
     }
 
     #[test]
@@ -888,7 +892,10 @@ mod tests {
             Rate::from_bps(4_000_000),
             t0 + Duration::from_millis(1400),
         );
-        assert!(!wifi_sample.capped, "Wi-Fi path switch must immediately clear old 5G cap");
+        assert!(
+            !wifi_sample.capped,
+            "Wi-Fi path switch must immediately clear old 5G cap"
+        );
         assert_eq!(wifi_sample.estimate, Some(Rate::from_bps(80_000_000)));
         assert_eq!(wifi_sample.path_generation, 1);
     }

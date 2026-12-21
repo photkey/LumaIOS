@@ -48,7 +48,12 @@ pub fn clock_mono_us() -> i64 {
         }
     }
 
-    #[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_os = "macos")))]
+    #[cfg(all(
+        unix,
+        not(target_os = "android"),
+        not(target_os = "ios"),
+        not(target_os = "macos")
+    ))]
     {
         let mut ts = libc::timespec {
             tv_sec: 0,
@@ -229,8 +234,8 @@ impl MasterClock {
         let t3 = i128::from(pong.t3_host_utc_us);
         let t4 = i128::from(t4_mono_us);
         let rtt_us = ((t4 - t1) - (t3 - t2)).clamp(0, i128::from(i64::MAX)) as i64;
-        let offset_us = (((t2 - t1) + (t3 - t4)) / 2)
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        let offset_us =
+            (((t2 - t1) + (t3 - t4)) / 2).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
 
         let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         if samples.len() >= Self::WINDOW_SIZE {

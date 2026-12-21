@@ -11,7 +11,9 @@ use iroh::tls::CaTlsConfig;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 
-use crate::protocol::{LMF1_HEADER_LEN, LMF1_MAGIC};
+use crate::protocol::{
+    ColorSpec, FLAG_KEYFRAME, FLAG_MIRROR_H, LMF1_HEADER_LEN, LMF1_MAGIC, Rotation90,
+};
 
 /// Compile-time default self-hosted relay settings (override via `LUMA_DEFAULT_*` at build time
 /// or `LUMA_*` environment variables at runtime; empty when unconfigured).
@@ -263,12 +265,34 @@ pub struct Lmf1Header {
     pub frame_id: u32,
     pub gop_idr_frame_id: u32,
     pub capture_utc_us: i64,
-    pub rotation_90: u8,
+    pub rotation_90: Rotation90,
     pub flags: u8,
     pub nominal_fps: u16,
 }
 
 impl Lmf1Header {
+    #[inline]
+    pub fn color_spec(&self) -> Result<ColorSpec, String> {
+        ColorSpec::from_lmf1_flags(self.flags)
+    }
+
+    #[inline]
+    pub fn with_color_spec(mut self, spec: ColorSpec) -> Self {
+        self.flags = (self.flags & !(crate::protocol::FLAG_COLOR_SPEC_MASK as u8))
+            | spec.to_lmf1_flags_bits();
+        self
+    }
+
+    #[inline]
+    pub const fn is_keyframe(&self) -> bool {
+        (self.flags & (FLAG_KEYFRAME as u8)) != 0
+    }
+
+    #[inline]
+    pub const fn is_mirror_h(&self) -> bool {
+        (self.flags & (FLAG_MIRROR_H as u8)) != 0
+    }
+
     #[inline]
     pub fn encode(&self) -> [u8; LMF1_HEADER_LEN] {
         let mut buf = [0u8; LMF1_HEADER_LEN];
@@ -276,7 +300,7 @@ impl Lmf1Header {
         buf[4..8].copy_from_slice(&self.frame_id.to_le_bytes());
         buf[8..12].copy_from_slice(&self.gop_idr_frame_id.to_le_bytes());
         buf[12..20].copy_from_slice(&self.capture_utc_us.to_le_bytes());
-        buf[20] = self.rotation_90;
+        buf[20] = self.rotation_90.as_u8();
         buf[21] = self.flags;
         buf[22..24].copy_from_slice(&self.nominal_fps.to_le_bytes());
         buf
@@ -290,6 +314,9 @@ impl Lmf1Header {
         if bytes[0..4] != LMF1_MAGIC {
             return Err("invalid LMF1 magic".to_string());
         }
+        let rotation_90 = Rotation90::try_from(bytes[20])?;
+        let flags = bytes[21];
+        let _ = ColorSpec::from_lmf1_flags(flags)?;
         Ok(Self {
             frame_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
             gop_idr_frame_id: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
@@ -297,8 +324,8 @@ impl Lmf1Header {
                 bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18],
                 bytes[19],
             ]),
-            rotation_90: bytes[20],
-            flags: bytes[21],
+            rotation_90,
+            flags,
             nominal_fps: u16::from_le_bytes([bytes[22], bytes[23]]),
         })
     }

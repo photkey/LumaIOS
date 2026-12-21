@@ -41,8 +41,8 @@ pub(crate) use android_jni_bridge::{
 };
 
 use crate::protocol::{
-    ClientConfig, ClientError, DeviceCapabilities, MobileEventListener, TelemetrySnapshot,
-    ThermalState, TrackBeginParams,
+    ClientConfig, ClientError, ColorSpec, DeviceCapabilities, MobileEventListener,
+    TelemetrySnapshot, ThermalState, TrackBeginParams,
 };
 use session::MobileSessionRunner;
 
@@ -94,6 +94,10 @@ impl LumaMobileClient {
 
     pub fn begin_track(&self, params: TrackBeginParams) -> Result<(), ClientError> {
         self.runner.begin_track(params)
+    }
+
+    pub fn update_track_color_spec(&self, color_spec: ColorSpec) {
+        self.runner.update_track_color_spec(color_spec);
     }
 
     pub fn push_annexb_frame(

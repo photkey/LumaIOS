@@ -16,9 +16,9 @@ use tokio::sync::Notify;
 use crate::clock::{MasterClock, clock_mono_us};
 use crate::crypto::Lmf1Header;
 use crate::protocol::{
-    ClientError, DEFAULT_MOBILE_RAM_BUDGET_BYTES, FLAG_KEYFRAME, FLAG_MIRROR_H,
-    LIVE_GROUP_MAX_AGE, LIVE_MOBILE_RAM_BUDGET_BYTES, MODE_LIVE, MODE_RECORD, TrackBeginParams,
-    TrackSpec, moq_broadcast_path, validate_hvcc,
+    ClientError, ColorSpec, DEFAULT_MOBILE_RAM_BUDGET_BYTES, FLAG_KEYFRAME, FLAG_MIRROR_H,
+    LIVE_GROUP_MAX_AGE, LIVE_MOBILE_RAM_BUDGET_BYTES, MODE_LIVE, MODE_RECORD, Rotation90,
+    TrackBeginParams, TrackSpec, moq_broadcast_path, validate_hvcc,
 };
 
 /// Dynamic two-tier pure in-memory MoQ group cache pool:
@@ -102,6 +102,8 @@ impl MobileRamPool {
 
 struct ActiveTrackState {
     params: TrackBeginParams,
+    rotation_90: Rotation90,
+    color_spec: ColorSpec,
     track_producer: track::Producer,
     current_group: Option<group::Producer>,
     has_group: bool,
@@ -248,18 +250,17 @@ impl MediaIngestEngine {
     pub fn release_retired_record(&self, epoch: u64) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let retired_ep = guard.retired_record_epoch;
-        let released = if guard.retired_record_track.is_some()
-            && (epoch == 0 || retired_ep <= epoch)
-        {
-            guard.retired_record_track = None;
-            guard.retired_record_epoch = 0;
-            guard.retired_record_spec = None;
-            guard.last_record_groups = 0;
-            Self::reclaim_closed_track_locked(&guard, retired_ep);
-            true
-        } else {
-            false
-        };
+        let released =
+            if guard.retired_record_track.is_some() && (epoch == 0 || retired_ep <= epoch) {
+                guard.retired_record_track = None;
+                guard.retired_record_epoch = 0;
+                guard.retired_record_spec = None;
+                guard.last_record_groups = 0;
+                Self::reclaim_closed_track_locked(&guard, retired_ep);
+                true
+            } else {
+                false
+            };
         Self::prune_epoch_floors_locked(&mut guard);
         let keep_hold = guard.current_mode == MODE_RECORD || guard.retired_record_track.is_some();
         drop(guard);
@@ -333,11 +334,34 @@ impl MediaIngestEngine {
                     width: t.params.width,
                     height: t.params.height,
                     nominal_fps: t.params.nominal_fps,
-                    rotation_90: t.params.rotation_90,
+                    rotation_90: t.rotation_90,
                     mirror_h: t.params.mirror_h,
+                    color_spec: t.color_spec,
                 },
             )
         })
+    }
+
+    /// Updates the active track's authoritative `ColorSpec` once the hardware encoder reports
+    /// its negotiated output colorimetry/range (before frame 0 is pushed).
+    pub fn update_track_color_spec(&self, color_spec: ColorSpec) -> Option<(u64, TrackSpec)> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.active_track.as_mut()?;
+        if active.color_spec == color_spec {
+            return None;
+        }
+        active.color_spec = color_spec;
+        Some((
+            active.params.epoch,
+            TrackSpec {
+                width: active.params.width,
+                height: active.params.height,
+                nominal_fps: active.params.nominal_fps,
+                rotation_90: active.rotation_90,
+                mirror_h: active.params.mirror_h,
+                color_spec,
+            },
+        ))
     }
 
     pub fn set_mode_epoch(&self, mode: u8, epoch: u64) {
@@ -345,7 +369,11 @@ impl MediaIngestEngine {
         let mode_changed = guard.current_mode != mode;
         guard.current_mode = mode;
         guard.current_epoch = epoch;
-        if mode == MODE_RECORD && guard.active_track.as_ref().is_none_or(|t| t.params.epoch != epoch)
+        if mode == MODE_RECORD
+            && guard
+                .active_track
+                .as_ref()
+                .is_none_or(|t| t.params.epoch != epoch)
         {
             let retired_ep = guard.retired_record_epoch;
             guard.retired_record_track = None;
@@ -368,6 +396,8 @@ impl MediaIngestEngine {
     /// Returns `Ok(Some((retired_epoch, total_groups)))` when retiring a prior `MODE_RECORD` track
     /// for background tail-drain so the caller can immediately emit `ClientMsg::TrackFinish`.
     pub fn begin_track(&self, params: TrackBeginParams) -> Result<Option<(u64, u32)>, ClientError> {
+        let rotation_90 =
+            Rotation90::try_from(params.rotation_90).map_err(ClientError::InvalidConfig)?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
         // Same-epoch, same-mode reconfiguration:
@@ -380,12 +410,13 @@ impl MediaIngestEngine {
             let geom_changed = active.params.width != params.width
                 || active.params.height != params.height
                 || active.params.nominal_fps != params.nominal_fps
-                || active.params.rotation_90 != params.rotation_90
+                || active.rotation_90 != rotation_90
                 || active.params.mirror_h != params.mirror_h;
             if geom_changed && let Some(prev_group) = active.current_group.take() {
                 let _ = prev_group.finish();
             }
             active.params = params;
+            active.rotation_90 = rotation_90;
             if params.mode == MODE_LIVE {
                 guard.configured_live_bitrate_bps = params.bitrate_bps;
             }
@@ -434,9 +465,9 @@ impl MediaIngestEngine {
             let route = origin
                 .route(route_path.as_str(), origin::RouteOptions::default())
                 .map_err(|e| ClientError::Transport(format!("route create '{route_path}': {e}")))?;
-            route
-                .announce()
-                .map_err(|e| ClientError::Transport(format!("route announce '{route_path}': {e}")))?;
+            route.announce().map_err(|e| {
+                ClientError::Transport(format!("route announce '{route_path}': {e}"))
+            })?;
             guard.route_holder = Some(route);
         }
 
@@ -468,6 +499,8 @@ impl MediaIngestEngine {
 
         guard.active_track = Some(ActiveTrackState {
             params,
+            rotation_90,
+            color_spec: ColorSpec::default(),
             track_producer,
             current_group: None,
             has_group: floor_ms > 0,
@@ -585,11 +618,12 @@ impl MediaIngestEngine {
         if track.params.mirror_h {
             flags |= FLAG_MIRROR_H as u8;
         }
+        flags |= track.color_spec.to_lmf1_flags_bits();
         let hdr = Lmf1Header {
             frame_id,
             gop_idr_frame_id: track.current_gop_idr_frame_id,
             capture_utc_us,
-            rotation_90: track.params.rotation_90,
+            rotation_90: track.rotation_90,
             flags,
             nominal_fps: track.params.nominal_fps,
         };
@@ -694,7 +728,10 @@ impl MediaIngestEngine {
         if epoch > 0
             && let Some(ref route) = guard.route_holder
         {
-            let _ = route.broadcast().consume().track(&format!("video_e{epoch}"));
+            let _ = route
+                .broadcast()
+                .consume()
+                .track(&format!("video_e{epoch}"));
         }
     }
 
@@ -715,8 +752,9 @@ impl MediaIngestEngine {
                     width: active.params.width,
                     height: active.params.height,
                     nominal_fps: active.params.nominal_fps,
-                    rotation_90: active.params.rotation_90,
+                    rotation_90: active.rotation_90,
                     mirror_h: active.params.mirror_h,
+                    color_spec: active.color_spec,
                 });
                 guard.last_record_groups = active.group_count;
                 if prev_retired_ep != active.params.epoch {
@@ -744,6 +782,7 @@ impl MediaIngestEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{ChromaSiting, ColorMatrix, ColorRange};
 
     #[test]
     fn epoch_floors_prune_obsolete_entries_while_keeping_retired_epoch() {
@@ -767,8 +806,14 @@ mod tests {
 
         g.retired_record_epoch = 0;
         MediaIngestEngine::prune_epoch_floors_locked(&mut g);
-        assert_eq!(g.epoch_ts_floor.keys().copied().collect::<Vec<_>>(), vec![5]);
-        assert_eq!(g.epoch_frame_floor.keys().copied().collect::<Vec<_>>(), vec![5]);
+        assert_eq!(
+            g.epoch_ts_floor.keys().copied().collect::<Vec<_>>(),
+            vec![5]
+        );
+        assert_eq!(
+            g.epoch_frame_floor.keys().copied().collect::<Vec<_>>(),
+            vec![5]
+        );
     }
 
     #[test]
@@ -802,7 +847,9 @@ mod tests {
         };
         assert_eq!(engine.begin_track(rec_params).unwrap(), None);
         let idr = [0u8, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB];
-        engine.push_annexb(&idr, &[], clock_mono_us(), true).unwrap();
+        engine
+            .push_annexb(&idr, &[], clock_mono_us(), true)
+            .unwrap();
         engine
             .push_annexb(&idr, &[], clock_mono_us() + 20_000, true)
             .unwrap();
@@ -818,8 +865,9 @@ mod tests {
             width: 1920,
             height: 1080,
             nominal_fps: 240,
-            rotation_90: 0,
+            rotation_90: Rotation90::Deg0,
             mirror_h: false,
+            color_spec: ColorSpec::default(),
         };
         assert_eq!(
             engine.retired_record_summary(),
@@ -833,7 +881,9 @@ mod tests {
         let mut rec4 = rec_params;
         rec4.epoch = 4;
         assert_eq!(engine.begin_track(rec4).unwrap(), None);
-        engine.push_annexb(&idr, &[], clock_mono_us() + 40_000, true).unwrap();
+        engine
+            .push_annexb(&idr, &[], clock_mono_us() + 40_000, true)
+            .unwrap();
         engine.set_mode_epoch(MODE_LIVE, 5);
         let live5 = TrackBeginParams {
             mode: MODE_LIVE,
@@ -883,7 +933,9 @@ mod tests {
         let idr_frame = [0u8, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB];
         let t0 = clock_mono_us();
         engine.push_annexb(&p_frame, &[], t0, false).unwrap();
-        engine.push_annexb(&p_frame, &[], t0 + 16_666, false).unwrap();
+        engine
+            .push_annexb(&p_frame, &[], t0 + 16_666, false)
+            .unwrap();
         {
             let g = engine.state.lock().unwrap();
             let tr = g.active_track.as_ref().expect("active track");
@@ -894,8 +946,12 @@ mod tests {
         }
 
         // First IDR cleanly starts group 0 with frame_id 0, followed by P-frame frame_id 1.
-        engine.push_annexb(&idr_frame, &[], t0 + 33_333, true).unwrap();
-        engine.push_annexb(&p_frame, &[], t0 + 50_000, false).unwrap();
+        engine
+            .push_annexb(&idr_frame, &[], t0 + 33_333, true)
+            .unwrap();
+        engine
+            .push_annexb(&p_frame, &[], t0 + 50_000, false)
+            .unwrap();
         {
             let g = engine.state.lock().unwrap();
             let tr = g.active_track.as_ref().expect("active track");
@@ -961,5 +1017,107 @@ mod tests {
             0,
             "retired RECORD track groups must be freed from MobileRamPool immediately in STANDBY"
         );
+    }
+
+    #[test]
+    fn begin_track_rejects_invalid_rotation_and_update_track_color_spec_packs_lmf1() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+
+        let ram_pool = Arc::new(MobileRamPool::new(4 << 20));
+        let mut cfg = origin::Config::default();
+        cfg.pool = ram_pool.pool().clone();
+        let (origin_prod, driver) = origin::Producer::new(cfg);
+        let driver_task = rt.spawn(async move {
+            let _ = moq_net::clock::run(driver).await;
+        });
+
+        let engine = MediaIngestEngine::new(Arc::new(MasterClock::new()), Arc::clone(&ram_pool));
+        let host_id = iroh::SecretKey::from_bytes(&[11u8; 32]).public();
+        let origin_sub = origin_prod.consume();
+        engine
+            .attach_session(host_id, "cam_1".to_string(), origin_prod, MODE_RECORD, 1)
+            .unwrap();
+
+        let bad_params = TrackBeginParams {
+            mode: MODE_RECORD,
+            epoch: 1,
+            width: 1920,
+            height: 1080,
+            nominal_fps: 60,
+            bitrate_bps: 10_000_000,
+            rotation_90: 4,
+            mirror_h: false,
+        };
+        assert!(matches!(
+            engine.begin_track(bad_params),
+            Err(ClientError::InvalidConfig(_))
+        ));
+
+        let good_params = TrackBeginParams {
+            rotation_90: 2,
+            ..bad_params
+        };
+        engine.begin_track(good_params).unwrap();
+        assert_eq!(
+            engine.active_track_spec().unwrap().1.color_spec,
+            ColorSpec::default()
+        );
+
+        let updated_color = ColorSpec {
+            matrix: ColorMatrix::Bt601,
+            range: ColorRange::Full,
+            siting: ChromaSiting::TopLeft,
+        };
+        let updated = engine
+            .update_track_color_spec(updated_color)
+            .expect("color spec update returns TrackStarted spec");
+        assert_eq!(updated.0, 1);
+        assert_eq!(updated.1.color_spec, updated_color);
+        assert_eq!(updated.1.rotation_90, Rotation90::Deg180);
+        // Idempotent second call returns None
+        assert!(engine.update_track_color_spec(updated_color).is_none());
+
+        // Frame 0 pushed after pre-frame-0 update carries updated ColorSpec and Rotation90 in LMF1.
+        let idr = [0u8, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB];
+        engine
+            .push_annexb(&idr, &[], clock_mono_us(), true)
+            .unwrap();
+        let route_path = moq_broadcast_path(&host_id, "cam_1");
+        let (hdr, _) = rt.block_on(async {
+            let timeout = std::time::Duration::from_secs(2);
+            let broadcast = tokio::time::timeout(timeout, origin_sub.request(&route_path, None))
+                .await
+                .expect("request timeout")
+                .expect("request broadcast");
+            let track = broadcast.track("video_e1").expect("video_e1");
+            let mut sub = tokio::time::timeout(
+                timeout,
+                track.subscribe(moq_net::track::Subscription::default()),
+            )
+            .await
+            .expect("subscribe timeout")
+            .expect("subscribe");
+            let mut group = tokio::time::timeout(timeout, kio::wait(|w| sub.poll_recv_group(w)))
+                .await
+                .expect("group timeout")
+                .expect("poll")
+                .expect("group 0");
+            let frame = tokio::time::timeout(timeout, group.read_frame())
+                .await
+                .expect("frame timeout")
+                .expect("read ok")
+                .expect("frame 0");
+            Lmf1Header::unpack_frame(&frame.payload).expect("decode LMF1")
+        });
+        assert_eq!(hdr.rotation_90, Rotation90::Deg180);
+        assert_eq!(hdr.color_spec().expect("color spec"), updated_color);
+        for invalid in 12..=15u8 {
+            assert!(ColorSpec::try_from(invalid).is_err());
+        }
+        driver_task.abort();
     }
 }

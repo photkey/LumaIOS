@@ -214,7 +214,9 @@ pub fn resolve_relay_map(
                 configs.push(cfg);
             }
             if configs.is_empty() {
-                return Err("custom iroh_relay_mode requires at least one non-empty URL".to_string());
+                return Err(
+                    "custom iroh_relay_mode requires at least one non-empty URL".to_string()
+                );
             }
             Ok(RelayMap::from_iter(configs))
         }
@@ -309,10 +311,7 @@ async fn bind_endpoint_with_ips(
         let b = make_v4_builder()?;
         if let Some(v6) = v6_ip {
             // Bind matching IPv6 port opportunistically so dual-stack hole-punching stays symmetric.
-            match b.bind_addr_with_opts(
-                (v6, port),
-                BindOpts::default().set_is_required(false),
-            ) {
+            match b.bind_addr_with_opts((v6, port), BindOpts::default().set_is_required(false)) {
                 Ok(dual) => dual,
                 Err(err) => {
                     tracing::warn!(
@@ -401,9 +400,14 @@ pub async fn bind_endpoint(
     let ip_bind = if loopback_only {
         Some((Ipv4Addr::LOCALHOST, None, bind_port.unwrap_or(0), true))
     } else {
-        bind_port
-            .filter(|&p| p > 0)
-            .map(|port| (Ipv4Addr::UNSPECIFIED, Some(Ipv6Addr::UNSPECIFIED), port, false))
+        bind_port.filter(|&p| p > 0).map(|port| {
+            (
+                Ipv4Addr::UNSPECIFIED,
+                Some(Ipv6Addr::UNSPECIFIED),
+                port,
+                false,
+            )
+        })
     };
     bind_endpoint_with_ips(
         secret_key,
@@ -452,10 +456,16 @@ mod tests {
 
     #[test]
     fn candidate_filter_strips_tun_apipa_vgate_and_dedups_dual_global_ipv6() {
-        let dual_v6_a: TransportAddr =
-            TransportAddr::Ip("[2408:8215:2710:6291:ec2f:ff37:18d3:3ad0]:39410".parse().unwrap());
-        let dual_v6_b: TransportAddr =
-            TransportAddr::Ip("[2408:8215:2710:6291:660a:7b63:be0c:310d]:39410".parse().unwrap());
+        let dual_v6_a: TransportAddr = TransportAddr::Ip(
+            "[2408:8215:2710:6291:ec2f:ff37:18d3:3ad0]:39410"
+                .parse()
+                .unwrap(),
+        );
+        let dual_v6_b: TransportAddr = TransportAddr::Ip(
+            "[2408:8215:2710:6291:660a:7b63:be0c:310d]:39410"
+                .parse()
+                .unwrap(),
+        );
         let other_prefix_v6: TransportAddr =
             TransportAddr::Ip("[2408:8418:27d1:4548::1]:39410".parse().unwrap());
         let lan_v4: TransportAddr = TransportAddr::Ip("192.168.50.2:39410".parse().unwrap());
@@ -463,8 +473,7 @@ mod tests {
         let fake_v4: TransportAddr = TransportAddr::Ip("198.18.0.2:39410".parse().unwrap());
         let apipa_v4: TransportAddr = TransportAddr::Ip("169.254.12.34:39410".parse().unwrap());
         let vgate_v4: TransportAddr = TransportAddr::Ip("172.30.244.33:39410".parse().unwrap());
-        let tun_v6: TransportAddr =
-            TransportAddr::Ip("[fdfe:dcba:9876::1]:39410".parse().unwrap());
+        let tun_v6: TransportAddr = TransportAddr::Ip("[fdfe:dcba:9876::1]:39410".parse().unwrap());
         let ll_v6: TransportAddr = TransportAddr::Ip("[fe80::1234]:39410".parse().unwrap());
 
         let order1 = vec![
@@ -490,7 +499,10 @@ mod tests {
         let res2 = filter_candidate_addrs(&order2).into_owned();
 
         assert_eq!(res1, vec![dual_v6_b.clone(), other_prefix_v6, lan_v4]);
-        assert_eq!(res1, res2, "same-/64 IPv6 selection must be order-independent");
+        assert_eq!(
+            res1, res2,
+            "same-/64 IPv6 selection must be order-independent"
+        );
     }
 
     #[test]
@@ -537,7 +549,12 @@ mod tests {
             None,
             vec![b"luma-v6-fallback-test".to_vec()],
             RelayMode::Disabled,
-            Some((Ipv4Addr::LOCALHOST, Some(Ipv6Addr::LOCALHOST), chosen_port, true)),
+            Some((
+                Ipv4Addr::LOCALHOST,
+                Some(Ipv6Addr::LOCALHOST),
+                chosen_port,
+                true,
+            )),
             #[cfg(feature = "host")]
             None,
         )
@@ -547,12 +564,18 @@ mod tests {
         let addr = ep.addr();
         let bound_ips: Vec<std::net::SocketAddr> = addr.ip_addrs().copied().collect();
         assert!(
-            bound_ips.contains(&std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), chosen_port)),
+            bound_ips.contains(&std::net::SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                chosen_port
+            )),
             "expected IPv4 loopback :{chosen_port} in {bound_ips:?}"
         );
         if occupied_v6.is_some() {
             assert!(
-                !bound_ips.contains(&std::net::SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), chosen_port)),
+                !bound_ips.contains(&std::net::SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    chosen_port
+                )),
                 "occupied IPv6 loopback :{chosen_port} must not appear in {bound_ips:?}"
             );
         }

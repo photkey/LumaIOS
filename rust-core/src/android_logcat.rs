@@ -7,7 +7,11 @@ use tracing::field::{Field, Visit};
 use tracing::{Event, Id, Level, Metadata, Subscriber};
 
 unsafe extern "C" {
-    fn __android_log_write(prio: i32, tag: *const core::ffi::c_char, text: *const core::ffi::c_char) -> i32;
+    fn __android_log_write(
+        prio: i32,
+        tag: *const core::ffi::c_char,
+        text: *const core::ffi::c_char,
+    ) -> i32;
 }
 
 const TAG: &[u8] = b"luma_net\0";

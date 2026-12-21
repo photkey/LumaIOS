@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,9 @@ use crate::protocol::{
 pub const DEFAULT_HOT_RAM_LIMIT_BYTES: usize = DEFAULT_HOST_RAM_BUDGET_BYTES;
 /// 8 MiB slabs reduce slab allocation & overflow page-out syscalls by 8x at 1080p@240fps.
 pub const DEFAULT_SLAB_SIZE_BYTES: usize = 8 * 1024 * 1024;
+/// Bounded pre-`TrackStarted` per-device pending queue limits (`<= 512 frames` and `<= 2s` span).
+pub const PENDING_QUEUE_MAX_FRAMES: usize = 512;
+pub const PENDING_QUEUE_MAX_SPAN_US: i64 = 2_000_000;
 
 #[derive(Debug, Clone)]
 pub struct IngestFrame<'a> {
@@ -43,7 +47,7 @@ enum FrameStorage {
         len: usize,
     },
     MmapMp4 {
-        container_index: usize,
+        sample_index: usize,
     },
 }
 
@@ -59,105 +63,108 @@ struct RamSlab {
     frame_ids: Vec<u32>,
 }
 
-const CHUNK_CAP: usize = 512;
-
-/// Two-level chunked sorted vector of `frame_id`s avoiding `O(N^2)` shifts during
-/// concurrent live + ascending outage backfill (`<= CHUNK_CAP`-element local memmove per insert).
-#[derive(Default)]
-struct ChunkedFrameIds {
-    chunks: Vec<Vec<u32>>,
-    total_len: usize,
+struct PendingFrame {
+    group_key: u64,
+    frame_id: u32,
+    gop_idr_frame_id: u32,
+    pts_us: i64,
+    capture_utc_us: i64,
+    flags: u32,
+    annexb_bytes: Vec<u8>,
 }
 
-impl ChunkedFrameIds {
-    #[inline]
-    fn len(&self) -> usize {
-        self.total_len
-    }
+struct PendingTrackQueue {
+    frames: VecDeque<PendingFrame>,
+    frame_ids: HashSet<u32>,
+    expected_total_groups: Option<u32>,
+    track_finished: bool,
+    last_progress_mono_ms: u64,
+}
 
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.total_len == 0
+impl Default for PendingTrackQueue {
+    fn default() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            frame_ids: HashSet::new(),
+            expected_total_groups: None,
+            track_finished: false,
+            last_progress_mono_ms: (clock_mono_us() / 1000).max(0) as u64,
+        }
     }
+}
 
-    fn insert(&mut self, frame_id: u32) -> usize {
-        if let Some(last_chunk) = self.chunks.last_mut() {
-            let last_id = *last_chunk.last().expect("chunk is never empty");
-            if frame_id > last_id {
-                if last_chunk.len() < CHUNK_CAP {
-                    last_chunk.push(frame_id);
-                } else {
-                    self.chunks.push(vec![frame_id]);
-                }
-                let idx = self.total_len;
-                self.total_len += 1;
-                return idx;
-            }
-        } else {
-            self.chunks.push(vec![frame_id]);
-            self.total_len = 1;
+impl PendingTrackQueue {
+    fn span_us(&self) -> i64 {
+        let Some(first) = self.frames.front() else {
             return 0;
+        };
+        let mut min_utc = first.capture_utc_us;
+        let mut max_utc = first.capture_utc_us;
+        for f in &self.frames {
+            min_utc = min_utc.min(f.capture_utc_us);
+            max_utc = max_utc.max(f.capture_utc_us);
         }
+        max_utc.saturating_sub(min_utc)
+    }
 
-        let c = self
-            .chunks
-            .partition_point(|ch| *ch.last().expect("chunk is never empty") < frame_id);
-        let base: usize = self.chunks[..c].iter().map(Vec::len).sum();
-        match self.chunks[c].binary_search(&frame_id) {
-            Ok(pos) => base + pos,
-            Err(pos) => {
-                if self.chunks[c].len() >= CHUNK_CAP {
-                    let mid = CHUNK_CAP / 2;
-                    let right = self.chunks[c].split_off(mid);
-                    self.chunks.insert(c + 1, right);
-                    if pos <= mid {
-                        self.chunks[c].insert(pos, frame_id);
-                    } else {
-                        self.chunks[c + 1].insert(pos - mid, frame_id);
-                    }
-                } else {
-                    self.chunks[c].insert(pos, frame_id);
-                }
-                self.total_len += 1;
-                base + pos
-            }
+    fn evict_oldest_frame(&mut self) {
+        let Some((oldest_idx, _)) = self
+            .frames
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, f)| (f.capture_utc_us, f.frame_id))
+        else {
+            return;
+        };
+        if let Some(evicted) = self.frames.remove(oldest_idx) {
+            self.frame_ids.remove(&evicted.frame_id);
         }
     }
 
-    fn rank(&self, frame_id: u32) -> Option<usize> {
-        let c = self
-            .chunks
-            .partition_point(|ch| *ch.last().expect("chunk is never empty") < frame_id);
-        let chunk = self.chunks.get(c)?;
-        let pos = chunk.binary_search(&frame_id).ok()?;
-        let base: usize = self.chunks[..c].iter().map(Vec::len).sum();
-        Some(base + pos)
+    fn push_frame(&mut self, frame: IngestFrame<'_>) -> (FrameMeta, bool, TrackDrainProgress) {
+        self.last_progress_mono_ms = (clock_mono_us() / 1000).max(0) as u64;
+        let meta = FrameMeta {
+            frame_id: frame.frame_id,
+            gop_idr_frame_id: frame.gop_idr_frame_id,
+            capture_utc_us: frame.capture_utc_us,
+            flags: frame.flags,
+        };
+        if !self.frame_ids.insert(frame.frame_id) {
+            return (meta, false, self.drain_progress_snapshot());
+        }
+        self.frames.push_back(PendingFrame {
+            group_key: frame.group_key,
+            frame_id: frame.frame_id,
+            gop_idr_frame_id: frame.gop_idr_frame_id,
+            pts_us: frame.pts_us,
+            capture_utc_us: frame.capture_utc_us,
+            flags: frame.flags,
+            annexb_bytes: frame.annexb_bytes.to_vec(),
+        });
+        while self.frames.len() > PENDING_QUEUE_MAX_FRAMES
+            || (self.frames.len() > 1 && self.span_us() > PENDING_QUEUE_MAX_SPAN_US)
+        {
+            self.evict_oldest_frame();
+        }
+        (meta, true, self.drain_progress_snapshot())
     }
 
-    fn get(&self, mut idx: usize) -> Option<u32> {
-        if idx >= self.total_len {
-            return None;
+    fn drain_progress_snapshot(&self) -> TrackDrainProgress {
+        let groups: HashSet<u64> = self.frames.iter().map(|f| f.group_key).collect();
+        TrackDrainProgress {
+            received_groups: groups.len() as u32,
+            expected_total_groups: self.expected_total_groups,
+            contiguous_frames: 0,
+            total_received_frames: self.frames.len() as u32,
+            last_progress_mono_ms: self.last_progress_mono_ms,
+            track_finished: self.track_finished,
         }
-        for chunk in &self.chunks {
-            if idx < chunk.len() {
-                return Some(chunk[idx]);
-            }
-            idx -= chunk.len();
-        }
-        None
-    }
-
-    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.chunks.iter().flat_map(|ch| ch.iter().copied())
     }
 }
 
 struct DeviceTrack {
     spec: TrackSpec,
-    spec_confirmed: bool,
     frames: BTreeMap<u32, StoredFrame>,
-    /// Two-level chunked sorted `frame_id`s for O(1) tail / bounded-shift backfill & container_index lookup.
-    sorted_frame_ids: ChunkedFrameIds,
     /// Maintained sorted by `(capture_utc_us, frame_id)` for O(log N) backfill & timestamp queries.
     sorted_by_utc: BTreeSet<(i64, u32)>,
     contiguous_next_id: u32,
@@ -176,9 +183,7 @@ impl DeviceTrack {
     fn new(spec: TrackSpec) -> Self {
         Self {
             spec,
-            spec_confirmed: true,
             frames: BTreeMap::new(),
-            sorted_frame_ids: ChunkedFrameIds::default(),
             sorted_by_utc: BTreeSet::new(),
             contiguous_next_id: 0,
             received_groups: HashSet::new(),
@@ -294,15 +299,45 @@ impl DeviceTrack {
                 read_exact_at(tf, file_offset, &mut buf)?;
                 Ok(Cow::Owned(buf))
             }
-            FrameStorage::MmapMp4 { container_index } => {
+            FrameStorage::MmapMp4 { sample_index } => {
                 let mmap = self
                     .mmap_track
                     .as_ref()
                     .ok_or_else(|| "mmap mp4 track missing".to_string())?;
-                let annexb = mmap.read_frame_annexb(container_index, stored.meta.is_idr())?;
+                let annexb = mmap.read_frame_annexb(sample_index, stored.meta.is_idr())?;
                 Ok(Cow::Owned(annexb))
             }
         }
+    }
+
+    fn insert_frame(&mut self, frame: &IngestFrame<'_>, slab_size: usize) -> (FrameMeta, bool) {
+        self.received_groups.insert(frame.group_key);
+        self.last_progress_mono_ms = (clock_mono_us() / 1000).max(0) as u64;
+
+        if let Some(existing) = self.frames.get(&frame.frame_id) {
+            return (existing.meta, false);
+        }
+
+        let storage = self.alloc_in_slab(frame.frame_id, frame.annexb_bytes, slab_size);
+        self.sorted_by_utc
+            .insert((frame.capture_utc_us, frame.frame_id));
+
+        let meta = FrameMeta {
+            frame_id: frame.frame_id,
+            gop_idr_frame_id: frame.gop_idr_frame_id,
+            capture_utc_us: frame.capture_utc_us,
+            flags: frame.flags,
+        };
+        self.frames.insert(
+            frame.frame_id,
+            StoredFrame {
+                meta,
+                pts_us: frame.pts_us,
+                storage,
+            },
+        );
+        self.recompute_contiguous_head();
+        (meta, true)
     }
 
     fn recompute_contiguous_head(&mut self) {
@@ -314,27 +349,17 @@ impl DeviceTrack {
         }
     }
 
-    fn meta_with_index(&self, stored: &StoredFrame) -> FrameMeta {
-        let mut meta = stored.meta;
-        if let Some(idx) = self.sorted_frame_ids.rank(meta.frame_id) {
-            meta.container_index = idx as u32;
-        }
-        meta
-    }
-
     fn contiguous_head_meta(&self) -> Option<FrameMeta> {
         if self.contiguous_next_id == 0 {
             return None;
         }
         self.frames
             .get(&(self.contiguous_next_id - 1))
-            .map(|f| self.meta_with_index(f))
+            .map(|f| f.meta)
     }
 
     fn live_edge_meta(&self) -> Option<FrameMeta> {
-        self.frames
-            .last_key_value()
-            .map(|(_, f)| self.meta_with_index(f))
+        self.frames.last_key_value().map(|(_, f)| f.meta)
     }
 
     fn drain_progress_snapshot(&self) -> TrackDrainProgress {
@@ -364,11 +389,46 @@ struct StoreInner {
     hot_ram_limit_bytes: usize,
     slab_size_bytes: usize,
     tracks: HashMap<String, DeviceTrack>,
+    pending: HashMap<String, PendingTrackQueue>,
 }
 
 impl StoreInner {
     fn total_hot_ram_bytes(&self) -> usize {
         self.tracks.values().map(|t| t.hot_ram_bytes()).sum()
+    }
+
+    fn ensure_track_and_flush(&mut self, device_id: &str, spec: TrackSpec) -> &mut DeviceTrack {
+        let slab_size = self.slab_size_bytes;
+        if let Some(track) = self.tracks.get_mut(device_id) {
+            track.spec = spec;
+        } else {
+            let mut track = DeviceTrack::new(spec);
+            if let Some(pending) = self.pending.remove(device_id) {
+                if let Some(exp) = pending.expected_total_groups {
+                    track.expected_total_groups = Some(exp);
+                }
+                if pending.track_finished {
+                    track.track_finished = true;
+                }
+                let mut sorted_pending: Vec<PendingFrame> = pending.frames.into_iter().collect();
+                sorted_pending.sort_by_key(|f| f.frame_id);
+                for pf in sorted_pending {
+                    let frame = IngestFrame {
+                        device_id,
+                        group_key: pf.group_key,
+                        frame_id: pf.frame_id,
+                        gop_idr_frame_id: pf.gop_idr_frame_id,
+                        pts_us: pf.pts_us,
+                        capture_utc_us: pf.capture_utc_us,
+                        flags: pf.flags,
+                        annexb_bytes: &pf.annexb_bytes,
+                    };
+                    let _ = track.insert_frame(&frame, slab_size);
+                }
+            }
+            self.tracks.insert(device_id.to_string(), track);
+        }
+        self.tracks.get_mut(device_id).expect("track inserted")
     }
 
     fn enforce_ram_budget(&mut self, prefer_device: &str) -> Result<(), String> {
@@ -426,6 +486,7 @@ impl UnifiedSessionStore {
                 hot_ram_limit_bytes: hot_ram_limit_bytes.max(1024),
                 slab_size_bytes: slab_size_bytes.max(1024),
                 tracks: HashMap::new(),
+                pending: HashMap::new(),
             }),
         }
     }
@@ -434,16 +495,15 @@ impl UnifiedSessionStore {
     pub fn reset_device_track(&self, device_id: &str) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.tracks.remove(device_id);
+        guard.pending.remove(device_id);
     }
 
     pub fn ensure_track(&self, device_id: &str, spec: TrackSpec) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let track = guard
-            .tracks
-            .entry(device_id.to_string())
-            .or_insert_with(|| DeviceTrack::new(spec));
-        track.spec = spec;
-        track.spec_confirmed = true;
+        guard.ensure_track_and_flush(device_id, spec);
+        if let Err(err) = guard.enforce_ram_budget(device_id) {
+            tracing::warn!(%device_id, %err, "enforce_ram_budget failed during ensure_track flush");
+        }
     }
 
     pub fn set_track_progress_hint(
@@ -453,40 +513,41 @@ impl UnifiedSessionStore {
         track_finished: Option<bool>,
     ) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let track = if let Some(existing) = guard.tracks.get_mut(device_id) {
-            existing
-        } else if expected_total_groups.is_some_and(|n| n > 0) {
-            // Preserve non-zero TrackFinish group expectations even if the control TLV arrives
-            // before the offline camera's first MoQ backfill frame lands in this store.
-            guard.tracks.entry(device_id.to_string()).or_insert_with(|| {
-                let mut placeholder = DeviceTrack::new(TrackSpec {
-                    width: 1920,
-                    height: 1080,
-                    nominal_fps: 60,
-                    rotation_90: 0,
-                    mirror_h: false,
-                });
-                placeholder.spec_confirmed = false;
-                placeholder
-            })
-        } else {
+        if let Some(track) = guard.tracks.get_mut(device_id) {
+            if let Some(v) = expected_total_groups {
+                track.expected_total_groups = Some(v);
+            }
+            if let Some(v) = track_finished {
+                track.track_finished = v;
+            }
+            track.last_progress_mono_ms = (clock_mono_us() / 1000) as u64;
             return;
-        };
-        if let Some(v) = expected_total_groups {
-            track.expected_total_groups = Some(v);
         }
-        if let Some(v) = track_finished {
-            track.track_finished = v;
+        if expected_total_groups.is_some_and(|n| n > 0) || guard.pending.contains_key(device_id) {
+            let pending = guard.pending.entry(device_id.to_string()).or_default();
+            if let Some(v) = expected_total_groups {
+                pending.expected_total_groups = Some(v);
+            }
+            if let Some(v) = track_finished {
+                pending.track_finished = v;
+            }
+            pending.last_progress_mono_ms = (clock_mono_us() / 1000) as u64;
         }
-        track.last_progress_mono_ms = (clock_mono_us() / 1000) as u64;
     }
 
-    pub fn append_frame(&self, frame: IngestFrame<'_>, spec: Option<TrackSpec>) -> Result<FrameMeta, String> {
-        self.append_frame_with_status(frame, spec).map(|(meta, _, _)| meta)
+    pub fn append_frame(
+        &self,
+        frame: IngestFrame<'_>,
+        spec: Option<TrackSpec>,
+    ) -> Result<FrameMeta, String> {
+        self.append_frame_with_status(frame, spec)
+            .map(|(meta, _, _)| meta)
     }
 
     /// Appends a frame to the store and returns `(meta, inserted, drain_progress)` in a single
     /// write-lock acquisition (`inserted` is `false` on duplicate backfill replay).
+    /// When `TrackStarted` (`spec`) has not arrived yet for `device_id`, frames are buffered
+    /// in a per-device bounded pending queue (`<= 512 frames` and `<= 2s` span) until `ensure_track`.
     pub fn append_frame_with_status(
         &self,
         frame: IngestFrame<'_>,
@@ -495,62 +556,25 @@ impl UnifiedSessionStore {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let slab_size = guard.slab_size_bytes;
 
-        let default_spec = spec.unwrap_or(TrackSpec {
-            width: 1920,
-            height: 1080,
-            nominal_fps: 60,
-            rotation_90: 0,
-            mirror_h: false,
-        });
-        let track = guard
-            .tracks
-            .entry(frame.device_id.to_string())
-            .or_insert_with(|| {
-                let mut t = DeviceTrack::new(default_spec);
-                t.spec_confirmed = spec.is_some();
-                t
-            });
-        if let Some(s) = spec {
-            track.spec = s;
-            track.spec_confirmed = true;
-        }
-
-        track.received_groups.insert(frame.group_key);
-        track.last_progress_mono_ms = (clock_mono_us() / 1000) as u64;
-
-        if let Some(existing) = track.frames.get(&frame.frame_id) {
-            let meta = track.meta_with_index(existing);
-            let progress = track.drain_progress_snapshot();
-            return Ok((meta, false, progress));
-        }
-
-        let storage = track.alloc_in_slab(frame.frame_id, frame.annexb_bytes, slab_size);
-
-        // Insert into sorted_frame_ids and sorted_by_utc without O(N^2) vector shifts
-        let container_index = track.sorted_frame_ids.insert(frame.frame_id);
-        track.sorted_by_utc.insert((frame.capture_utc_us, frame.frame_id));
-
-        let meta = FrameMeta {
-            frame_id: frame.frame_id,
-            gop_idr_frame_id: frame.gop_idr_frame_id,
-            container_index: container_index as u32,
-            capture_utc_us: frame.capture_utc_us,
-            flags: frame.flags,
-            decodable: true,
+        let (meta, inserted, progress) = if let Some(s) = spec {
+            let track = guard.ensure_track_and_flush(frame.device_id, s);
+            let (meta, inserted) = track.insert_frame(&frame, slab_size);
+            (meta, inserted, track.drain_progress_snapshot())
+        } else if let Some(track) = guard.tracks.get_mut(frame.device_id) {
+            let (meta, inserted) = track.insert_frame(&frame, slab_size);
+            (meta, inserted, track.drain_progress_snapshot())
+        } else {
+            let pending = guard
+                .pending
+                .entry(frame.device_id.to_string())
+                .or_default();
+            return Ok(pending.push_frame(frame));
         };
-        track.frames.insert(
-            frame.frame_id,
-            StoredFrame {
-                meta,
-                pts_us: frame.pts_us,
-                storage,
-            },
-        );
-        track.recompute_contiguous_head();
-        let progress = track.drain_progress_snapshot();
 
-        guard.enforce_ram_budget(frame.device_id)?;
-        Ok((meta, true, progress))
+        if inserted {
+            guard.enforce_ram_budget(frame.device_id)?;
+        }
+        Ok((meta, inserted, progress))
     }
 
     pub fn tempfile_bytes(&self, device_id: &str) -> u64 {
@@ -590,7 +614,7 @@ impl UnifiedSessionStore {
             Cow::Borrowed(slice) => bytes::Bytes::copy_from_slice(slice),
             Cow::Owned(vec) => bytes::Bytes::from(vec),
         };
-        Ok((track.meta_with_index(stored), track.spec, bytes))
+        Ok((stored.meta, track.spec, bytes))
     }
 }
 
@@ -612,11 +636,7 @@ impl SessionStoreReader for UnifiedSessionStore {
 
     fn track_spec(&self, device_id: &str) -> Option<TrackSpec> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .tracks
-            .get(device_id)
-            .filter(|t| t.spec_confirmed || !t.frames.is_empty())
-            .map(|t| t.spec)
+        guard.tracks.get(device_id).map(|t| t.spec)
     }
 
     fn frame_count(&self, device_id: &str) -> usize {
@@ -654,18 +674,7 @@ impl SessionStoreReader for UnifiedSessionStore {
         guard
             .tracks
             .get(device_id)
-            .and_then(|t| t.frames.get(&frame_id).map(|f| t.meta_with_index(f)))
-    }
-
-    fn by_container_index(&self, device_id: &str, idx: u32) -> Option<FrameMeta> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let track = guard.tracks.get(device_id)?;
-        let frame_id = track.sorted_frame_ids.get(idx as usize)?;
-        track.frames.get(&frame_id).map(|f| {
-            let mut meta = f.meta;
-            meta.container_index = idx;
-            meta
-        })
+            .and_then(|t| t.frames.get(&frame_id).map(|f| f.meta))
     }
 
     fn nearest_utc(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
@@ -674,7 +683,11 @@ impl SessionStoreReader for UnifiedSessionStore {
         if track.sorted_by_utc.is_empty() {
             return None;
         }
-        let before = track.sorted_by_utc.range(..(utc_us, 0)).next_back().copied();
+        let before = track
+            .sorted_by_utc
+            .range(..(utc_us, 0))
+            .next_back()
+            .copied();
         let after = track.sorted_by_utc.range((utc_us, 0)..).next().copied();
         let candidate_id = match (before, after) {
             (None, Some((_, id_after))) => id_after,
@@ -688,40 +701,49 @@ impl SessionStoreReader for UnifiedSessionStore {
             }
             (None, None) => return None,
         };
-        track
-            .frames
-            .get(&candidate_id)
-            .map(|f| track.meta_with_index(f))
+        track.frames.get(&candidate_id).map(|f| f.meta)
     }
 
     fn at_or_before(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let track = guard.tracks.get(device_id)?;
-        let &(_, id) = track.sorted_by_utc.range(..=(utc_us, u32::MAX)).next_back()?;
-        track.frames.get(&id).map(|f| track.meta_with_index(f))
+        let &(_, id) = track
+            .sorted_by_utc
+            .range(..=(utc_us, u32::MAX))
+            .next_back()?;
+        track.frames.get(&id).map(|f| f.meta)
     }
 
     fn at_or_after(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let track = guard.tracks.get(device_id)?;
         let &(_, id) = track.sorted_by_utc.range((utc_us, 0)..).next()?;
-        track.frames.get(&id).map(|f| track.meta_with_index(f))
+        track.frames.get(&id).map(|f| f.meta)
     }
 
     fn neighbor(&self, device_id: &str, frame_id: u32, delta: i32) -> Option<FrameMeta> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let track = guard.tracks.get(device_id)?;
-        let idx = track.sorted_frame_ids.rank(frame_id)?;
-        let target_idx = idx as isize + delta as isize;
-        if target_idx < 0 || target_idx >= track.sorted_frame_ids.len() as isize {
-            return None;
+        let cur = track.frames.get(&frame_id)?;
+        if delta == 0 {
+            return Some(cur.meta);
         }
-        let target_id = track.sorted_frame_ids.get(target_idx as usize)?;
-        track.frames.get(&target_id).map(|f| {
-            let mut meta = f.meta;
-            meta.container_index = target_idx as u32;
-            meta
-        })
+        if delta > 0 {
+            let steps = (delta - 1) as usize;
+            track
+                .frames
+                .range((Bound::Excluded(frame_id), Bound::Unbounded))
+                .nth(steps)
+                .map(|(_, f)| f.meta)
+        } else {
+            let steps = delta.unsigned_abs() as usize - 1;
+            track
+                .frames
+                .range(..frame_id)
+                .rev()
+                .nth(steps)
+                .map(|(_, f)| f.meta)
+        }
     }
 
     fn timeline_pixel_columns(
@@ -765,10 +787,13 @@ impl SessionStoreReader for UnifiedSessionStore {
 
     fn drain_progress(&self, device_id: &str) -> TrackDrainProgress {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(track) = guard.tracks.get(device_id) {
+            return track.drain_progress_snapshot();
+        }
         guard
-            .tracks
+            .pending
             .get(device_id)
-            .map(DeviceTrack::drain_progress_snapshot)
+            .map(PendingTrackQueue::drain_progress_snapshot)
             .unwrap_or_default()
     }
 
@@ -796,7 +821,7 @@ impl SessionStoreReader for UnifiedSessionStore {
             .ok_or_else(|| format!("unknown frame_id {frame_id} for '{device_id}'"))?;
         let annexb_bytes = track.read_frame_bytes(stored)?;
         let pkt = EncodedFramePacket {
-            meta: track.meta_with_index(stored),
+            meta: stored.meta,
             spec: track.spec,
             annexb_bytes,
         };
@@ -820,13 +845,12 @@ impl SessionStoreReader for UnifiedSessionStore {
                 .tracks
                 .get(device_id)
                 .ok_or_else(|| format!("unknown device '{device_id}'"))?;
-            if track.sorted_frame_ids.is_empty() {
+            if track.frames.is_empty() {
                 return Err(format!("track '{device_id}' has 0 frames to archive"));
             }
             let spec = track.spec;
-            let mut sample_metas = Vec::with_capacity(track.sorted_frame_ids.len());
-            for id in track.sorted_frame_ids.iter() {
-                let stored = &track.frames[&id];
+            let mut sample_metas = Vec::with_capacity(track.frames.len());
+            for stored in track.frames.values() {
                 sample_metas.push(ArchiveSampleMeta {
                     frame_id: stored.meta.frame_id,
                     gop_idr_frame_id: stored.meta.gop_idr_frame_id,
@@ -897,14 +921,10 @@ impl SessionStoreReader for UnifiedSessionStore {
             archived.csd_annexb,
         )?;
         let mapped_bytes = mmap_track.byte_len();
-        if !track.spec_confirmed {
-            track.spec = spec;
-        }
-        for (container_idx, meta) in sample_metas.iter().enumerate() {
+        for (sample_idx, meta) in sample_metas.iter().enumerate() {
             if let Some(stored) = track.frames.get_mut(&meta.frame_id) {
-                stored.meta.container_index = container_idx as u32;
                 stored.storage = FrameStorage::MmapMp4 {
-                    container_index: container_idx,
+                    sample_index: sample_idx,
                 };
             }
         }
@@ -970,50 +990,110 @@ fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{ColorSpec, Rotation90};
+
+    fn test_spec() -> TrackSpec {
+        TrackSpec {
+            width: 4032,
+            height: 3024,
+            nominal_fps: 60,
+            rotation_90: Rotation90::Deg90,
+            mirror_h: false,
+            color_spec: ColorSpec::default(),
+        }
+    }
 
     #[test]
-    fn out_of_order_backfill_reports_current_container_index() {
-        let store = UnifiedSessionStore::new("s1", 1);
-        let push = |fid: u32, utc: i64| {
-            store
+    fn pending_queue_bounds_frames_and_span_without_fake_spec_and_flushes_on_track_started() {
+        let store = UnifiedSessionStore::new("s-pending", 1);
+        store.set_track_progress_hint("cam1", Some(20), Some(false));
+        assert_eq!(store.track_spec("cam1"), None);
+
+        // Push 600 frames spanning 1.2s (2ms spacing) -> bounded to <= 512 newest frames.
+        for fid in 0..600u32 {
+            let (meta, inserted, _) = store
                 .append_frame_with_status(
                     IngestFrame {
                         device_id: "cam1",
                         frame_id: fid,
                         gop_idr_frame_id: 0,
-                        group_key: fid as u64,
-                        capture_utc_us: utc,
-                        pts_us: utc,
+                        group_key: u64::from(fid / 30),
+                        capture_utc_us: i64::from(fid) * 2_000,
+                        pts_us: i64::from(fid) * 2_000,
                         flags: 0,
-                        annexb_bytes: &[0, 0, 0, 1, fid as u8],
+                        annexb_bytes: &[0, 0, 0, 1, (fid & 0xff) as u8],
                     },
                     None,
                 )
-                .unwrap()
-        };
-        let (m2_initial, _, _) = push(2, 3000);
-        assert_eq!(m2_initial.container_index, 0);
-        push(0, 1000);
-        push(1, 2000);
-
-        for (fid, expected_idx) in [(0, 0), (1, 1), (2, 2)] {
-            assert_eq!(
-                store.by_frame_id("cam1", fid).unwrap().container_index,
-                expected_idx
-            );
-            let by_idx = store.by_container_index("cam1", expected_idx).unwrap();
-            assert_eq!(by_idx.frame_id, fid);
-            assert_eq!(by_idx.container_index, expected_idx);
+                .expect("queue pending frame");
+            assert_eq!(meta.frame_id, fid);
+            assert!(inserted);
         }
-        assert_eq!(store.nearest_utc("cam1", 3000).unwrap().container_index, 2);
-        assert_eq!(store.live_edge_head("cam1").unwrap().container_index, 2);
-        assert_eq!(store.neighbor("cam1", 1, 1).unwrap().container_index, 2);
-        assert_eq!(push(2, 3000).0.container_index, 2);
+        assert_eq!(store.track_spec("cam1"), None);
+        assert_eq!(store.frame_count("cam1"), 0);
+        assert_eq!(store.drain_progress("cam1").total_received_frames, 512);
+        assert_eq!(store.drain_progress("cam1").expected_total_groups, Some(20));
+
+        // Now push a frame at 4.0s -> 2s span limit must evict frames older than 2.0s.
+        store
+            .append_frame_with_status(
+                IngestFrame {
+                    device_id: "cam1",
+                    frame_id: 600,
+                    gop_idr_frame_id: 600,
+                    group_key: 20,
+                    capture_utc_us: 4_000_000,
+                    pts_us: 4_000_000,
+                    flags: 1,
+                    annexb_bytes: &[0, 0, 0, 1, 0x26],
+                },
+                None,
+            )
+            .expect("queue 4s frame");
+        // Only frame 600 fits within <= 2_000_000 us of 4_000_000 (previous newest was 599 * 2000 = 1_198_000).
+        assert_eq!(store.drain_progress("cam1").total_received_frames, 1);
+
+        // Push a second frame within 2s (3_000_000 us) and then confirm TrackStarted via ensure_track.
+        store
+            .append_frame_with_status(
+                IngestFrame {
+                    device_id: "cam1",
+                    frame_id: 599,
+                    gop_idr_frame_id: 570,
+                    group_key: 19,
+                    capture_utc_us: 3_000_000,
+                    pts_us: 3_000_000,
+                    flags: 0,
+                    annexb_bytes: &[0, 0, 0, 1, 0x02],
+                },
+                None,
+            )
+            .expect("queue 3s frame");
+
+        let spec = test_spec();
+        store.ensure_track("cam1", spec);
+        assert_eq!(store.track_spec("cam1"), Some(spec));
+        assert_eq!(store.frame_count("cam1"), 2);
+        assert_eq!(store.drain_progress("cam1").expected_total_groups, Some(20));
+        assert_eq!(
+            store
+                .with_encoded_frame("cam1", 599, |p| p.annexb_bytes.to_vec())
+                .unwrap(),
+            vec![0, 0, 0, 1, 0x02]
+        );
+        assert_eq!(
+            store
+                .with_encoded_frame("cam1", 600, |p| p.annexb_bytes.to_vec())
+                .unwrap(),
+            vec![0, 0, 0, 1, 0x26]
+        );
     }
 
     #[test]
     fn slab_page_out_preserves_all_frame_bytes_across_slabs() {
         let store = UnifiedSessionStore::with_limits("s2", 1, 2048, 1024);
+        let spec = test_spec();
+        store.ensure_track("cam1", spec);
         for fid in 0..20u32 {
             let payload = vec![fid as u8; 400];
             store
@@ -1028,11 +1108,14 @@ mod tests {
                         flags: 0,
                         annexb_bytes: &payload,
                     },
-                    None,
+                    Some(spec),
                 )
                 .expect("append");
         }
-        assert!(store.tempfile_bytes("cam1") > 0, "oldest slabs must page out to tempfile");
+        assert!(
+            store.tempfile_bytes("cam1") > 0,
+            "oldest slabs must page out to tempfile"
+        );
         assert!(store.hot_ram_bytes() <= 2048);
         for fid in 0..20u32 {
             let bytes = store
@@ -1043,8 +1126,10 @@ mod tests {
     }
 
     #[test]
-    fn chunked_backfill_across_multiple_splits_preserves_order_and_queries() {
+    fn out_of_order_backfill_preserves_order_and_queries() {
         let store = UnifiedSessionStore::new("s-backfill", 1);
+        let spec = test_spec();
+        store.ensure_track("cam1", spec);
         let push = |fid: u32, utc: i64| {
             store
                 .append_frame_with_status(
@@ -1058,7 +1143,7 @@ mod tests {
                         flags: u32::from(fid.is_multiple_of(30)),
                         annexb_bytes: &[0, 0, 0, 1, (fid & 0xff) as u8],
                     },
-                    None,
+                    Some(spec),
                 )
                 .unwrap()
         };
@@ -1069,16 +1154,18 @@ mod tests {
             assert!(inserted);
         }
 
-        // 2. Outage backfill arrives in ascending chunks in the middle (0..3000),
-        // triggering multiple ChunkedFrameIds splits (> 512 per chunk) + duplicate replays.
+        // 2. Outage backfill arrives in ascending chunks in the middle (0..3000) + duplicate replays.
         for fid in 0..3000u32 {
             let (_, inserted, _) = push(fid, i64::from(fid) * 1000);
             assert!(inserted);
         }
         for dup in [0u32, 511, 512, 1500, 2999, 3050] {
             let (meta, inserted, _) = push(dup, i64::from(dup) * 1000);
-            assert!(!inserted, "duplicate replay of frame {dup} must not re-insert");
-            assert_eq!(meta.container_index, dup);
+            assert!(
+                !inserted,
+                "duplicate replay of frame {dup} must not re-insert"
+            );
+            assert_eq!(meta.frame_id, dup);
         }
 
         assert_eq!(store.frame_count("cam1"), 3150);
@@ -1087,16 +1174,14 @@ mod tests {
         assert_eq!(store.live_edge_head("cam1").unwrap().frame_id, 3149);
 
         for probe in [0u32, 255, 256, 511, 512, 1024, 2048, 2999, 3000, 3149] {
-            let by_idx = store.by_container_index("cam1", probe).unwrap();
-            assert_eq!(by_idx.frame_id, probe);
-            assert_eq!(by_idx.container_index, probe);
-            assert_eq!(store.by_frame_id("cam1", probe).unwrap().container_index, probe);
+            assert_eq!(store.by_frame_id("cam1", probe).unwrap().frame_id, probe);
         }
-        assert!(store.by_container_index("cam1", 3150).is_none());
 
         assert_eq!(store.neighbor("cam1", 0, -1), None);
+        assert_eq!(store.neighbor("cam1", 0, 0).unwrap().frame_id, 0);
         assert_eq!(store.neighbor("cam1", 511, 1).unwrap().frame_id, 512);
         assert_eq!(store.neighbor("cam1", 512, -1).unwrap().frame_id, 511);
+        assert_eq!(store.neighbor("cam1", 512, -512).unwrap().frame_id, 0);
         assert_eq!(store.neighbor("cam1", 2999, 1).unwrap().frame_id, 3000);
         assert_eq!(store.neighbor("cam1", 3149, 1), None);
 

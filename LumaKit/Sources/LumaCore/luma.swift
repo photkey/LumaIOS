@@ -727,6 +727,8 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     
     func updateHealth(batteryPercent: UInt8, thermalState: ThermalState, bluetoothAudio: Bool, cameraHealthCode: String) 
     
+    func updateTrackColorSpec(colorSpec: ColorSpec) 
+    
 }
 open class LumaMobileClient: LumaMobileClientProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -975,6 +977,15 @@ open func updateHealth(batteryPercent: UInt8, thermalState: ThermalState, blueto
 }
 }
     
+open func updateTrackColorSpec(colorSpec: ColorSpec)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_method_lumamobileclient_update_track_color_spec(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeColorSpec_lower(colorSpec),uniffiCallStatus
+    )
+}
+}
+    
 
     
 }
@@ -1130,6 +1141,68 @@ public func FfiConverterTypeClientConfig_lift(_ buf: RustBuffer) throws -> Clien
 #endif
 @Sendable public func FfiConverterTypeClientConfig_lower(_ value: ClientConfig) -> RustBuffer {
     return FfiConverterTypeClientConfig.lower(value)
+}
+
+
+/**
+ * Authoritative video colorimetry, range, and 4:2:0 chroma siting packed into
+ * `Lmf1Header.flags` bits `2..=5` and written to ISO BMFF `colr` (`nclx`) boxes.
+ */
+public struct ColorSpec: Equatable, Hashable {
+    public var matrix: ColorMatrix
+    public var range: ColorRange
+    public var siting: ChromaSiting
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(matrix: ColorMatrix, range: ColorRange, siting: ChromaSiting) {
+        self.matrix = matrix
+        self.range = range
+        self.siting = siting
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ColorSpec: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeColorSpec: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ColorSpec {
+        return
+            try ColorSpec(
+                matrix: FfiConverterTypeColorMatrix.read(from: &buf), 
+                range: FfiConverterTypeColorRange.read(from: &buf), 
+                siting: FfiConverterTypeChromaSiting.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ColorSpec, into buf: inout [UInt8]) {
+        FfiConverterTypeColorMatrix.write(value.matrix, into: &buf)
+        FfiConverterTypeColorRange.write(value.range, into: &buf)
+        FfiConverterTypeChromaSiting.write(value.siting, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeColorSpec_lift(_ buf: RustBuffer) throws -> ColorSpec {
+    return try FfiConverterTypeColorSpec.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeColorSpec_lower(_ value: ColorSpec) -> RustBuffer {
+    return FfiConverterTypeColorSpec.lower(value)
 }
 
 
@@ -1753,6 +1826,83 @@ public func FfiConverterTypeAntibandingMode_lift(_ buf: RustBuffer) throws -> An
 
 
 
+/**
+ * HEVC VUI `chroma_sample_loc_type` siting for 4:2:0 chroma samples:
+ * `Left` (0) = (2i, 2j+0.5), `Center` (1) = (2i+0.5, 2j+0.5), `TopLeft` (2) = (2i, 2j).
+ */
+
+public enum ChromaSiting: UInt8, Equatable, Hashable {
+    
+    case left = 0
+    case center = 1
+    case topLeft = 2
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ChromaSiting: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeChromaSiting: FfiConverterRustBuffer {
+    typealias SwiftType = ChromaSiting
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChromaSiting {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .left
+        
+        case 2: return .center
+        
+        case 3: return .topLeft
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ChromaSiting, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .left:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .center:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .topLeft:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChromaSiting_lift(_ buf: RustBuffer) throws -> ChromaSiting {
+    return try FfiConverterTypeChromaSiting.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeChromaSiting_lower(_ value: ChromaSiting) -> RustBuffer {
+    return FfiConverterTypeChromaSiting.lower(value)
+}
+
+
+
 public 
 enum ClientError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
@@ -1890,6 +2040,138 @@ public func FfiConverterTypeClientError_lift(_ buf: RustBuffer) throws -> Client
 @Sendable public func FfiConverterTypeClientError_lower(_ value: ClientError) -> RustBuffer {
     return FfiConverterTypeClientError.lower(value)
 }
+
+
+
+public enum ColorMatrix: UInt8, Equatable, Hashable {
+    
+    case bt709 = 0
+    case bt601 = 1
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ColorMatrix: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeColorMatrix: FfiConverterRustBuffer {
+    typealias SwiftType = ColorMatrix
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ColorMatrix {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .bt709
+        
+        case 2: return .bt601
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ColorMatrix, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .bt709:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .bt601:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeColorMatrix_lift(_ buf: RustBuffer) throws -> ColorMatrix {
+    return try FfiConverterTypeColorMatrix.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeColorMatrix_lower(_ value: ColorMatrix) -> RustBuffer {
+    return FfiConverterTypeColorMatrix.lower(value)
+}
+
+
+
+
+public enum ColorRange: UInt8, Equatable, Hashable {
+    
+    case limited = 0
+    case full = 1
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ColorRange: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeColorRange: FfiConverterRustBuffer {
+    typealias SwiftType = ColorRange
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ColorRange {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .limited
+        
+        case 2: return .full
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ColorRange, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .limited:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .full:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeColorRange_lift(_ buf: RustBuffer) throws -> ColorRange {
+    return try FfiConverterTypeColorRange.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeColorRange_lower(_ value: ColorRange) -> RustBuffer {
+    return FfiConverterTypeColorRange.lower(value)
+}
+
 
 
 
@@ -2368,6 +2650,86 @@ public func FfiConverterTypeMobileEvent_lift(_ buf: RustBuffer) throws -> Mobile
 
 
 
+public enum Rotation90: UInt8, Equatable, Hashable {
+    
+    case deg0 = 0
+    case deg90 = 1
+    case deg180 = 2
+    case deg270 = 3
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension Rotation90: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRotation90: FfiConverterRustBuffer {
+    typealias SwiftType = Rotation90
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Rotation90 {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .deg0
+        
+        case 2: return .deg90
+        
+        case 3: return .deg180
+        
+        case 4: return .deg270
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: Rotation90, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .deg0:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .deg90:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .deg180:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .deg270:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRotation90_lift(_ buf: RustBuffer) throws -> Rotation90 {
+    return try FfiConverterTypeRotation90.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRotation90_lower(_ value: Rotation90) -> RustBuffer {
+    return FfiConverterTypeRotation90.lower(value)
+}
+
+
+
+
 public enum ThermalState: Equatable, Hashable {
     
     case nominal
@@ -2794,6 +3156,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_update_health() != 29175) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_method_lumamobileclient_update_track_color_spec() != 15838) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_constructor_lumamobileclient_new() != 52447) {

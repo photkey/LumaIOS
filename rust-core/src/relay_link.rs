@@ -20,9 +20,7 @@ use tracing::{debug, info};
 use url::Url;
 
 use crate::crypto::jitter_duration;
-use crate::protocol::{
-    ALPN_MOQ, ClientError, MOQ_HANDSHAKE_TIMEOUT, moq_versions, peer_node_id,
-};
+use crate::protocol::{ALPN_MOQ, ClientError, MOQ_HANDSHAKE_TIMEOUT, moq_versions, peer_node_id};
 use crate::transport_iroh::{
     IrohSession, RateController, RateRegistration, inspect_connection_path,
 };
@@ -110,7 +108,11 @@ pub fn parse_iroh_relay_addr(raw: &str) -> Result<EndpointAddr, ClientError> {
         Some((a, b)) => (a, Some(b)),
         None => (without_frag, None),
     };
-    let host_part = before_query.split('/').next().unwrap_or(before_query).trim();
+    let host_part = before_query
+        .split('/')
+        .next()
+        .unwrap_or(before_query)
+        .trim();
     let relay_id = host_part
         .parse::<EndpointId>()
         .map_err(|e| ClientError::InvalidConfig(format!("invalid iroh relay endpoint id: {e}")))?;
@@ -180,7 +182,10 @@ impl From<Url> for IrohRelayTarget {
         let addr = if url.scheme() == "iroh" {
             parse_iroh_relay_addr(url.as_str()).map_err(|e| e.to_string())
         } else {
-            Err(format!("unsupported GOAWAY redirect scheme '{}'", url.scheme()))
+            Err(format!(
+                "unsupported GOAWAY redirect scheme '{}'",
+                url.scheme()
+            ))
         };
         url.set_query(None);
         url.set_fragment(None);
@@ -427,27 +432,29 @@ impl IrohUplinkRunner {
         let mut dial: Option<DialingFuture> = None;
         let mut timer: Option<kio::clock::Sleep> = None;
         loop {
-            let action = kio::wait(|waiter| loop {
-                if let Some(pending) = dial.as_mut()
-                    && let Poll::Ready(result) = waiter.poll_future(pending.as_mut())
-                {
-                    dial = None;
-                    match result {
-                        Ok(dialed) => self.on_connected(policy, dialed),
-                        Err((err, verdict)) => policy.failed(kio::clock::now(), err, verdict),
+            let action = kio::wait(|waiter| {
+                loop {
+                    if let Some(pending) = dial.as_mut()
+                        && let Poll::Ready(result) = waiter.poll_future(pending.as_mut())
+                    {
+                        dial = None;
+                        match result {
+                            Ok(dialed) => self.on_connected(policy, dialed),
+                            Err((err, verdict)) => policy.failed(kio::clock::now(), err, verdict),
+                        }
                     }
-                }
-                let at = match policy.poll(kio::clock::now(), waiter) {
-                    Action::Wait(Some(at)) => at,
-                    Action::Wait(None) => return Poll::Pending,
-                    action => return Poll::Ready(action),
-                };
-                let sleep = timer.get_or_insert_with(|| kio::clock::sleep_until(at));
-                if sleep.deadline() != at {
-                    sleep.reset(at);
-                }
-                if waiter.poll_future(Pin::new(sleep)).is_pending() {
-                    return Poll::Pending;
+                    let at = match policy.poll(kio::clock::now(), waiter) {
+                        Action::Wait(Some(at)) => at,
+                        Action::Wait(None) => return Poll::Pending,
+                        action => return Poll::Ready(action),
+                    };
+                    let sleep = timer.get_or_insert_with(|| kio::clock::sleep_until(at));
+                    if sleep.deadline() != at {
+                        sleep.reset(at);
+                    }
+                    if waiter.poll_future(Pin::new(sleep)).is_pending() {
+                        return Poll::Pending;
+                    }
                 }
             })
             .await;
@@ -504,11 +511,8 @@ async fn dial_relay_attempt(
         .map_err(|msg| (RelayLinkFailure::Dial(msg), Verdict::Unusable))?;
     let relay_id = relay_addr.id;
 
-    let conn = match tokio::time::timeout(
-        IROH_DIAL_TIMEOUT,
-        endpoint.connect(relay_addr, ALPN_MOQ),
-    )
-    .await
+    let conn = match tokio::time::timeout(IROH_DIAL_TIMEOUT, endpoint.connect(relay_addr, ALPN_MOQ))
+        .await
     {
         Ok(Ok(c)) => c,
         Ok(Err(err)) => {
