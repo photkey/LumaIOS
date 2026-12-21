@@ -15,23 +15,40 @@ use crate::protocol::{
     ColorSpec, FLAG_KEYFRAME, FLAG_MIRROR_H, LMF1_HEADER_LEN, LMF1_MAGIC, Rotation90,
 };
 
-/// Compile-time default self-hosted relay settings (override via `LUMA_DEFAULT_*` at build time
-/// or `LUMA_*` environment variables at runtime; empty when unconfigured).
+/// Built-in domestic self-hosted relay defaults (`101.132.79.194`), overridable via
+/// `LUMA_DEFAULT_*` at compile time or `LUMA_*` environment variables at runtime.
 pub const DEFAULT_IROH_RELAY_URL: &str = match option_env!("LUMA_DEFAULT_IROH_RELAY_URL") {
     Some(v) => v,
-    None => "",
+    None => "https://101.132.79.194:3340",
 };
 pub const DEFAULT_MOQ_RELAY_IROH_URL: &str = match option_env!("LUMA_DEFAULT_MOQ_RELAY_URL") {
     Some(v) => v,
-    None => "",
+    None => {
+        "iroh://cc6ec275ea2219296dc5fcce9b9ad3b03d50ae3894839005176be7cea843f52c?addr=101.132.79.194:39411&relay=https://101.132.79.194:3340"
+    }
 };
 pub const DEFAULT_RELAY_TOKEN: &str = match option_env!("LUMA_DEFAULT_RELAY_TOKEN") {
     Some(v) => v,
-    None => "",
+    None => "6fee7ba8e591cb099feb2747d6b532364d2f4b6487415276c0608ced0d103a31",
 };
 pub const DEFAULT_RELAY_CA_PEM: &str = match option_env!("LUMA_DEFAULT_RELAY_CA_PEM") {
     Some(v) => v,
-    None => "",
+    None => {
+        "\
+-----BEGIN CERTIFICATE-----
+MIIBwTCCAWagAwIBAgIUW/wNzXYYgciXFapHfiqw+uIpy/wwCgYIKoZIzj0EAwIw
+LDEbMBkGA1UEAwwSTHVtYSBSZWxheSBSb290IENBMQ0wCwYDVQQKDARMdW1hMB4X
+DTI2MTIxMTIwMDMwOVoXDTM2MTIwODIwMDMwOVowLDEbMBkGA1UEAwwSTHVtYSBS
+ZWxheSBSb290IENBMQ0wCwYDVQQKDARMdW1hMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEZ8c9DSapxyRuxoL0REF2IaiHkx/xNLIUYgpjaimSKE9pTjGUOrkdiRci
+2ztT0gf7rI1TkwEndROhnhWzrlA5G6NmMGQwHQYDVR0OBBYEFAryZ5EYnGKE/qk9
+B7W1BPZD+YJCMB8GA1UdIwQYMBaAFAryZ5EYnGKE/qk9B7W1BPZD+YJCMBIGA1Ud
+EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0kAMEYC
+IQD+y8aPSWO4XWVJkqLXmOEr0w27JyrGkht5QbVDamK4QgIhAJuhCKRg7WFmZNrA
+PkMKZh4Xsqx4iHAxYWySLa4nQcKW
+-----END CERTIFICATE-----
+"
+    }
 };
 
 fn env_or_default(var_name: &str, compile_default: &str) -> String {
@@ -444,6 +461,21 @@ mod tests {
     #[test]
     fn default_relay_ca_tls_config_does_not_panic_when_unconfigured() {
         ensure_rustls_crypto_provider();
+        let _cfg = default_relay_ca_tls_config();
+    }
+
+    #[test]
+    fn built_in_relay_defaults_and_root_ca_are_valid() {
+        ensure_rustls_crypto_provider();
+        assert!(!DEFAULT_IROH_RELAY_URL.is_empty());
+        assert!(DEFAULT_IROH_RELAY_URL.parse::<iroh::RelayUrl>().is_ok());
+        assert!(!DEFAULT_MOQ_RELAY_IROH_URL.is_empty());
+        assert!(crate::relay_link::validate_relay_url(DEFAULT_MOQ_RELAY_IROH_URL).is_ok());
+        assert!(!DEFAULT_RELAY_TOKEN.is_empty());
+        let certs = CertificateDer::pem_slice_iter(DEFAULT_RELAY_CA_PEM.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("valid DEFAULT_RELAY_CA_PEM");
+        assert_eq!(certs.len(), 1);
         let _cfg = default_relay_ca_tls_config();
     }
 }
