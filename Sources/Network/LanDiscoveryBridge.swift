@@ -1,3 +1,6 @@
+#if canImport(CoreTelephony)
+import CoreTelephony
+#endif
 import Foundation
 import LumaCore
 import Network
@@ -13,25 +16,44 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     private let client: LumaMobileClient
+    private let onNetworkKindChanged: (@Sendable (MobileNetworkKind) -> Void)?
     private let queue = DispatchQueue(label: "com.luma.network.discovery", qos: .utility)
 
     private var pathMonitor: NWPathMonitor?
+    #if canImport(CoreTelephony)
+    private var telephonyInfo: CTTelephonyNetworkInfo?
+    private var radioObserver: NSObjectProtocol?
+    #endif
     private var browser: NWBrowser?
     private var browserGeneration: UInt64 = 0
     private var browserRetryWorkItem: DispatchWorkItem?
     private var activeProbes: [NWEndpoint: NWConnection] = [:]
     private var resolvedEndpoints: Set<NWEndpoint> = []
     private var lastPathFingerprint: PathFingerprint?
+    private var lastPathSatisfied: Bool = false
+    private var lastUsesWiredEthernet: Bool = false
+    private var lastUsesWifi: Bool = false
+    private var lastUsesCellular: Bool = false
+    private var lastReportedNetworkKind: MobileNetworkKind = .unknown
     private var hasLanPath: Bool = false
     private var isStarted: Bool = false
     private var isConnected: Bool = false
 
-    init(client: LumaMobileClient) {
+    init(
+        client: LumaMobileClient,
+        onNetworkKindChanged: (@Sendable (MobileNetworkKind) -> Void)? = nil
+    ) {
         self.client = client
+        self.onNetworkKindChanged = onNetworkKindChanged
     }
 
     deinit {
         pathMonitor?.cancel()
+        #if canImport(CoreTelephony)
+        if let radioObserver {
+            NotificationCenter.default.removeObserver(radioObserver)
+        }
+        #endif
         browserRetryWorkItem?.cancel()
         browser?.cancel()
         for (_, conn) in activeProbes {
@@ -43,6 +65,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.isStarted else { return }
             self.isStarted = true
+            self.startRadioMonitor()
             self.startPathMonitor()
         }
     }
@@ -53,9 +76,21 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.isStarted = false
             self.isConnected = false
             self.lastPathFingerprint = nil
+            self.lastPathSatisfied = false
+            self.lastUsesWiredEthernet = false
+            self.lastUsesWifi = false
+            self.lastUsesCellular = false
+            self.lastReportedNetworkKind = .unknown
             self.hasLanPath = false
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
+            #if canImport(CoreTelephony)
+            if let radioObserver = self.radioObserver {
+                NotificationCenter.default.removeObserver(radioObserver)
+                self.radioObserver = nil
+            }
+            self.telephonyInfo = nil
+            #endif
             self.stopBonjourBrowser()
         }
     }
@@ -100,14 +135,75 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 3.0, execute: item)
     }
 
+    private func startRadioMonitor() {
+        #if canImport(CoreTelephony)
+        let info = CTTelephonyNetworkInfo()
+        self.telephonyInfo = info
+        let observer = NotificationCenter.default.addObserver(
+            forName: .CTServiceRadioAccessTechnologyDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                self?.refreshNetworkKindFromCurrentPath()
+            }
+        }
+        self.radioObserver = observer
+        #endif
+    }
+
+    private func currentRadioAccessTechnology() -> String? {
+        #if canImport(CoreTelephony)
+        guard let info = telephonyInfo,
+              let dict = info.serviceCurrentRadioAccessTechnology,
+              !dict.isEmpty
+        else {
+            return nil
+        }
+        if let dataId = info.dataServiceIdentifier, let rat = dict[dataId] {
+            return rat
+        }
+        return dict.values.first
+        #else
+        return nil
+        #endif
+    }
+
+    private func refreshNetworkKindFromCurrentPath(forceReport: Bool = false) {
+        let resolved = resolveNetworkAccess(
+            satisfied: lastPathSatisfied,
+            usesWiredEthernet: lastUsesWiredEthernet,
+            usesWifi: lastUsesWifi,
+            usesCellular: lastUsesCellular,
+            radioAccessTechnology: currentRadioAccessTechnology()
+        )
+        let nextKind: MobileNetworkKind = switch resolved {
+        case .unknown: .unknown
+        case .wifi: .wifi
+        case .ethernet: .ethernet
+        case .cellular5g: .cellular5g
+        case .cellular4g: .cellular4g
+        case .cellular3g: .cellular3g
+        }
+        guard forceReport || nextKind != lastReportedNetworkKind else { return }
+        lastReportedNetworkKind = nextKind
+        client.setNetworkKind(networkKind: nextKind)
+        onNetworkKindChanged?(nextKind)
+    }
+
     private func startPathMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let satisfied = (path.status == .satisfied)
-            let lanUp = satisfied
-                && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+            let usesEth = satisfied && path.usesInterfaceType(.wiredEthernet)
+            let usesWifi = satisfied && path.usesInterfaceType(.wifi)
+            let lanUp = usesWifi || usesEth
             let cellularUp = satisfied && path.usesInterfaceType(.cellular)
+            self.lastPathSatisfied = satisfied
+            self.lastUsesWiredEthernet = usesEth
+            self.lastUsesWifi = usesWifi
+            self.lastUsesCellular = cellularUp
             let interfaces = Set(path.availableInterfaces.map(\.name))
             let lanInterfaces = Set(
                 path.availableInterfaces
@@ -125,6 +221,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             )
             let prevFp = self.lastPathFingerprint
             let isInitial = (prevFp == nil)
+            self.refreshNetworkKindFromCurrentPath(forceReport: isInitial)
             guard prevFp != nextFp else { return }
             let lanRouteChanged = (lanUp != self.hasLanPath)
                 || (prevFp?.lanInterfaces != lanInterfaces)

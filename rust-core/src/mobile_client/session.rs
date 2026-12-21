@@ -28,8 +28,8 @@ use crate::protocol::{
     ALPN_CTRL, ALPN_MOQ, BIND_CONFIRM_TIMEOUT_SECS, ClientConfig, ClientError, ClientMsg,
     ColorSpec, DeviceCapabilities, HostMsg, IrohRelayMode, LinkPathKind, MIN_LIVE_ABR_BITRATE_BPS,
     MODE_LIVE, MODE_RECORD, MODE_STANDBY, MOQ_HANDSHAKE_TIMEOUT, MobileConnState, MobileEvent,
-    MobileEventListener, MobileIdentity, MoqRouting, TelemetrySnapshot, ThermalState,
-    TrackBeginParams, encode_device_code, format_device_code_short, moq_namespace_prefix,
+    MobileEventListener, MobileIdentity, MobileNetworkKind, MoqRouting, TelemetrySnapshot,
+    ThermalState, TrackBeginParams, encode_device_code, format_device_code_short, moq_namespace_prefix,
     moq_versions, next_conn_gen, parse_device_code, peer_node_id, read_ctrl_msg, write_ctrl_msg,
 };
 use crate::relay_link::{RelayLinkConfig, RelayLinkHandle, spawn_relay_link};
@@ -184,6 +184,7 @@ struct SessionShared {
     pending_bind: Mutex<Option<PendingBindPrompt>>,
     srtt_us: AtomicU64,
     path_kind: AtomicU8,
+    network_kind: AtomicU8,
     connected: AtomicBool,
     manual_disconnect: AtomicBool,
     reconnect_seq: AtomicU64,
@@ -1003,6 +1004,7 @@ impl MobileSessionRunner {
             pending_bind: Mutex::new(None),
             srtt_us: AtomicU64::new(0),
             path_kind: AtomicU8::new(LinkPathKind::Disconnected.to_u8()),
+            network_kind: AtomicU8::new(MobileNetworkKind::Unknown.to_u8()),
             connected: AtomicBool::new(false),
             manual_disconnect: AtomicBool::new(false),
             reconnect_seq: AtomicU64::new(0),
@@ -1327,6 +1329,25 @@ impl MobileSessionRunner {
         self.shared.ram_pool.set_memory_pressure(under_pressure);
     }
 
+    pub fn set_network_kind(&self, network_kind: MobileNetworkKind) {
+        let prev = self
+            .shared
+            .network_kind
+            .swap(network_kind.to_u8(), Ordering::AcqRel);
+        if prev == network_kind.to_u8() {
+            return;
+        }
+        let snap = self.get_telemetry();
+        if let Some(ref conn) = *self
+            .shared
+            .active_conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            let _ = conn.ctrl_tx.send(ClientMsg::Telemetry(snap));
+        }
+    }
+
     pub fn add_lan_addr(&self, host_endpoint_id: String, socket_addrs_csv: String) {
         let mut parsed = Vec::new();
         for part in socket_addrs_csv.split(',') {
@@ -1410,6 +1431,8 @@ impl MobileSessionRunner {
             .clone();
         let srtt_us = self.shared.srtt_us.load(Ordering::Acquire);
         let path_kind = LinkPathKind::from_u8(self.shared.path_kind.load(Ordering::Acquire));
+        let network_kind =
+            MobileNetworkKind::from_u8(self.shared.network_kind.load(Ordering::Acquire));
 
         TelemetrySnapshot {
             mode,
@@ -1421,6 +1444,7 @@ impl MobileSessionRunner {
             unacked_groups: cached_groups,
             srtt_us,
             path_kind,
+            network_kind,
             battery_percent: health.battery_percent,
             bluetooth_audio: health.bluetooth_audio,
             thermal_state: health.thermal_state,
@@ -2631,6 +2655,9 @@ fn activate_control_session(
                         unacked_groups: cached_groups,
                         srtt_us: srtt,
                         path_kind: pk,
+                        network_kind: MobileNetworkKind::from_u8(
+                            telem_shared.network_kind.load(Ordering::Acquire),
+                        ),
                         battery_percent: health.battery_percent,
                         bluetooth_audio: health.bluetooth_audio,
                         thermal_state: health.thermal_state,

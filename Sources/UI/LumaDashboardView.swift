@@ -429,16 +429,14 @@ struct LumaDashboardView: View {
     }
 
     private var linkLabelText: String {
+        if controller.pathKind == .disconnected {
+            return "未连接"
+        }
         let rttPart = controller.srttUs > 0
             ? String(format: " · %.1f ms", Double(controller.srttUs) / 1000.0)
             : ""
-        switch controller.pathKind {
-        case .lan: return "局域网直连\(rttPart)"
-        case .directP2p: return "P2P 直连\(rttPart)"
-        case .irohRelay: return "Iroh 中继\(rttPart)"
-        case .moqRelay: return "MoQ 中继\(rttPart)"
-        case .disconnected: return "未连接"
-        }
+        let label = formatLinkLabel(networkKind: controller.networkKind, pathKind: controller.pathKind)
+        return "\(label)\(rttPart)"
     }
 
     private var encoderLabelText: String {

@@ -30,6 +30,7 @@ final class LumaController {
     var assignedDeviceId: String = ""
     var alias: String = ""
     var pathKind: LinkPathKind = .disconnected
+    var networkKind: MobileNetworkKind = .unknown
     var srttUs: UInt64 = 0
 
     var activeCaptureMode: CaptureMode = .standby
@@ -124,7 +125,13 @@ final class LumaController {
             self.currentCapabilities = caps
             self.updateResolutionSummary(mode: resolutionSummaryMode, caps: caps)
 
-            let discovery = LanDiscoveryBridge(client: mobileClient)
+            let discovery = LanDiscoveryBridge(client: mobileClient) { [weak self] nextKind in
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.networkKind = nextKind
+                    }
+                }
+            }
             self.lanBridge = discovery
             discovery.start()
 
@@ -543,6 +550,7 @@ final class LumaController {
             srttUs = snap.srttUs
         }
         pathKind = snap.pathKind
+        networkKind = snap.networkKind
     }
 
     private func pollTelemetryAndHealth() {

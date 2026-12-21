@@ -42,7 +42,7 @@ pub(crate) use android_jni_bridge::{
 
 use crate::protocol::{
     ClientConfig, ClientError, ColorSpec, DeviceCapabilities, MobileEventListener,
-    TelemetrySnapshot, ThermalState, TrackBeginParams,
+    MobileNetworkKind, TelemetrySnapshot, ThermalState, TrackBeginParams,
 };
 use session::MobileSessionRunner;
 
@@ -153,6 +153,10 @@ impl LumaMobileClient {
 
     pub fn set_memory_pressure(&self, under_pressure: bool) {
         self.runner.set_memory_pressure(under_pressure);
+    }
+
+    pub fn set_network_kind(&self, network_kind: MobileNetworkKind) {
+        self.runner.set_network_kind(network_kind);
     }
 
     pub fn add_lan_addr(&self, host_endpoint_id: String, socket_addrs_csv: String) {

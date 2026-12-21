@@ -715,6 +715,8 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     
     func setMemoryPressure(underPressure: Bool) 
     
+    func setNetworkKind(networkKind: MobileNetworkKind) 
+    
     /**
      * Starts the persistent dual-stack `iroh::Endpoint` + `Router`, registers on the domestic `iroh-relay`
      * to accept incoming PC bind requests or reconnects, and arms active redial if already paired.
@@ -931,6 +933,15 @@ open func setMemoryPressure(underPressure: Bool)  {try! rustCall() {
     uniffi_luma_fn_method_lumamobileclient_set_memory_pressure(
             self.uniffiCloneHandle(),
         FfiConverterBool.lower(underPressure),uniffiCallStatus
+    )
+}
+}
+    
+open func setNetworkKind(networkKind: MobileNetworkKind)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_method_lumamobileclient_set_network_kind(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeMobileNetworkKind_lower(networkKind),uniffiCallStatus
     )
 }
 }
@@ -1580,6 +1591,7 @@ public struct TelemetrySnapshot: Equatable, Hashable {
     public var unackedGroups: UInt32
     public var srttUs: UInt64
     public var pathKind: LinkPathKind
+    public var networkKind: MobileNetworkKind
     public var batteryPercent: UInt8
     public var bluetoothAudio: Bool
     public var thermalState: ThermalState
@@ -1587,7 +1599,7 @@ public struct TelemetrySnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(mode: UInt8, epoch: UInt64, actualFpsX10: UInt16, encodedFrames: UInt64, bitrateBps: UInt32, ramBufferBytes: UInt64, unackedGroups: UInt32, srttUs: UInt64, pathKind: LinkPathKind, batteryPercent: UInt8, bluetoothAudio: Bool, thermalState: ThermalState, cameraHealthCode: String) {
+    public init(mode: UInt8, epoch: UInt64, actualFpsX10: UInt16, encodedFrames: UInt64, bitrateBps: UInt32, ramBufferBytes: UInt64, unackedGroups: UInt32, srttUs: UInt64, pathKind: LinkPathKind, networkKind: MobileNetworkKind, batteryPercent: UInt8, bluetoothAudio: Bool, thermalState: ThermalState, cameraHealthCode: String) {
         self.mode = mode
         self.epoch = epoch
         self.actualFpsX10 = actualFpsX10
@@ -1597,6 +1609,7 @@ public struct TelemetrySnapshot: Equatable, Hashable {
         self.unackedGroups = unackedGroups
         self.srttUs = srttUs
         self.pathKind = pathKind
+        self.networkKind = networkKind
         self.batteryPercent = batteryPercent
         self.bluetoothAudio = bluetoothAudio
         self.thermalState = thermalState
@@ -1628,6 +1641,7 @@ public struct FfiConverterTypeTelemetrySnapshot: FfiConverterRustBuffer {
                 unackedGroups: FfiConverterUInt32.read(from: &buf), 
                 srttUs: FfiConverterUInt64.read(from: &buf), 
                 pathKind: FfiConverterTypeLinkPathKind.read(from: &buf), 
+                networkKind: FfiConverterTypeMobileNetworkKind.read(from: &buf), 
                 batteryPercent: FfiConverterUInt8.read(from: &buf), 
                 bluetoothAudio: FfiConverterBool.read(from: &buf), 
                 thermalState: FfiConverterTypeThermalState.read(from: &buf), 
@@ -1645,6 +1659,7 @@ public struct FfiConverterTypeTelemetrySnapshot: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.unackedGroups, into: &buf)
         FfiConverterUInt64.write(value.srttUs, into: &buf)
         FfiConverterTypeLinkPathKind.write(value.pathKind, into: &buf)
+        FfiConverterTypeMobileNetworkKind.write(value.networkKind, into: &buf)
         FfiConverterUInt8.write(value.batteryPercent, into: &buf)
         FfiConverterBool.write(value.bluetoothAudio, into: &buf)
         FfiConverterTypeThermalState.write(value.thermalState, into: &buf)
@@ -2650,6 +2665,100 @@ public func FfiConverterTypeMobileEvent_lift(_ buf: RustBuffer) throws -> Mobile
 
 
 
+public enum MobileNetworkKind: UInt8, Equatable, Hashable {
+    
+    case unknown = 0
+    case wifi = 1
+    case ethernet = 2
+    case cellular5g = 3
+    case cellular4g = 4
+    case cellular3g = 5
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MobileNetworkKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileNetworkKind: FfiConverterRustBuffer {
+    typealias SwiftType = MobileNetworkKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileNetworkKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unknown
+        
+        case 2: return .wifi
+        
+        case 3: return .ethernet
+        
+        case 4: return .cellular5g
+        
+        case 5: return .cellular4g
+        
+        case 6: return .cellular3g
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileNetworkKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .wifi:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .ethernet:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .cellular5g:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .cellular4g:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .cellular3g:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileNetworkKind_lift(_ buf: RustBuffer) throws -> MobileNetworkKind {
+    return try FfiConverterTypeMobileNetworkKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileNetworkKind_lower(_ value: MobileNetworkKind) -> RustBuffer {
+    return FfiConverterTypeMobileNetworkKind.lower(value)
+}
+
+
+
+
 public enum Rotation90: UInt8, Equatable, Hashable {
     
     case deg0 = 0
@@ -3048,6 +3157,19 @@ public func formatDeviceCodeShort(code: String) -> String  {
 })
 }
 /**
+ * Formats the canonical cross-platform link label (e.g. `WiFi LAN`, `5G P2P`, `5G Relay`, `ETH LAN`).
+ * Normalizes cellular+LAN (e.g. offline local router Wi-Fi with 5G default data) to `WiFi LAN`.
+ */
+public func formatLinkLabel(networkKind: MobileNetworkKind, pathKind: LinkPathKind) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_func_format_link_label(
+        FfiConverterTypeMobileNetworkKind_lower(networkKind),
+        FfiConverterTypeLinkPathKind_lower(pathKind),uniffiCallStatus
+    )
+})
+}
+/**
  * Returns `true` when `(width, height)` matches the physical sensor's native aspect ratio
  * within 3% tolerance (covering even/macroblock alignment while rejecting `16:9`/`3:2`/`1:1`
  * crops on a `4:3` sensor).
@@ -3101,6 +3223,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_func_format_device_code_short() != 34066) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_luma_checksum_func_format_link_label() != 57924) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_luma_checksum_func_is_full_frame_aspect() != 10422) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3144,6 +3269,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_set_memory_pressure() != 56493) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_method_lumamobileclient_set_network_kind() != 20928) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_start() != 31107) {

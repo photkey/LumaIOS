@@ -543,4 +543,70 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(selectBestLensId(candidates: [], preferredWideLensId: "wide"), "wide")
         XCTAssertEqual(selectBestLensId(candidates: [], preferredWideLensId: nil), "")
     }
+
+    func testResolveNetworkAccessCoversEthernetWifi5g4g3gAndUnknown() {
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: false, usesWiredEthernet: true, usesWifi: true, usesCellular: true,
+                radioAccessTechnology: "CTRadioAccessTechnologyNR"
+            ),
+            .unknown
+        )
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: true, usesWifi: true, usesCellular: false,
+                radioAccessTechnology: nil
+            ),
+            .ethernet
+        )
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: false, usesWifi: true, usesCellular: true,
+                radioAccessTechnology: "CTRadioAccessTechnologyNR"
+            ),
+            .wifi
+        )
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: false, usesWifi: false, usesCellular: true,
+                radioAccessTechnology: "CTRadioAccessTechnologyNR"
+            ),
+            .cellular5g
+        )
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: false, usesWifi: false, usesCellular: true,
+                radioAccessTechnology: "CTRadioAccessTechnologyNRNSA"
+            ),
+            .cellular5g
+        )
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: false, usesWifi: false, usesCellular: true,
+                radioAccessTechnology: "CTRadioAccessTechnologyLTE"
+            ),
+            .cellular4g
+        )
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: false, usesWifi: false, usesCellular: true,
+                radioAccessTechnology: "CTRadioAccessTechnologyHSDPA"
+            ),
+            .cellular3g
+        )
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: false, usesWifi: false, usesCellular: true,
+                radioAccessTechnology: nil
+            ),
+            .unknown
+        )
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: false, usesWifi: false, usesCellular: false,
+                radioAccessTechnology: "CTRadioAccessTechnologyLTE"
+            ),
+            .unknown
+        )
+    }
 }

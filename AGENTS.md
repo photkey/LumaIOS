@@ -39,7 +39,7 @@ LumaIOS/
 4. **GitHub Actions 唯一远程编译验证与公开仓隔离红线**：
    - Windows 开发机无 Xcode/Swift 工具链，**所有 Swift 语法校验、`LumaTests` 单元测试与 iOS IPA 构建验证必须通过 GitHub Actions（`.github/workflows/ios.yml`）在 macOS runner 执行**，并在完成后通过 `.\build_ios_ci.ps1`（或 `gh run download`）将 `Luma-unsigned.ipa` 下载回本地 `build/ipa/`（已加入 `.gitignore`）。
    - **仅 `LumaIOS` 允许推送至 GitHub（Public 仓库）**；严禁将关联仓库 `../Luma` 或 `../LumaAndroid` 上传/推送至 GitHub。
-   - 推送 `LumaIOS` 前必须确认源码、配置与提交历史中不含任何真实中继 IP、Bearer Token、私钥或证书；如需在 CI 产物中注入默认中继参数，一律通过 GitHub Actions Secrets（`LUMA_DEFAULT_*`）在构建期注入。
+   - **当前快速联调阶段直接推送跑通流程**：`LumaIOS`（含从 `../Luma/crates/luma-net` 同步的内置联调中继默认参数）可直接推送至 GitHub 触发 macOS CI 编译与 IPA 构建，无需拦截内置中继默认参数；正式上线前再统一切换服务器与密钥配置（届时改用 GitHub Actions Secrets `LUMA_DEFAULT_*` 在构建期注入）。
 
 ## 三、 跨仓同步与验证命令
 

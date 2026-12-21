@@ -193,6 +193,84 @@ mod tests {
     }
 
     #[test]
+    fn mobile_network_kind_and_link_label_formatting() {
+        use crate::protocol::{LinkPathKind, MobileNetworkKind, format_link_label};
+
+        for kind in [
+            MobileNetworkKind::Unknown,
+            MobileNetworkKind::Wifi,
+            MobileNetworkKind::Ethernet,
+            MobileNetworkKind::Cellular5g,
+            MobileNetworkKind::Cellular4g,
+            MobileNetworkKind::Cellular3g,
+        ] {
+            assert_eq!(MobileNetworkKind::from_u8(kind.to_u8()), kind);
+        }
+        assert_eq!(MobileNetworkKind::from_u8(99), MobileNetworkKind::Unknown);
+
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Wifi, LinkPathKind::Lan),
+            "WiFi LAN"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Wifi, LinkPathKind::DirectP2p),
+            "WiFi P2P"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Wifi, LinkPathKind::IrohRelay),
+            "WiFi Relay"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Cellular5g, LinkPathKind::Lan),
+            "WiFi LAN"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Cellular4g, LinkPathKind::Lan),
+            "WiFi LAN"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Cellular3g, LinkPathKind::Lan),
+            "WiFi LAN"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Cellular5g, LinkPathKind::DirectP2p),
+            "5G P2P"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Cellular5g, LinkPathKind::MoqRelay),
+            "5G Relay"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Cellular4g, LinkPathKind::DirectP2p),
+            "4G P2P"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Cellular3g, LinkPathKind::IrohRelay),
+            "3G Relay"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Ethernet, LinkPathKind::Lan),
+            "ETH LAN"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Ethernet, LinkPathKind::DirectP2p),
+            "ETH P2P"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Unknown, LinkPathKind::Lan),
+            "LAN"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Unknown, LinkPathKind::DirectP2p),
+            "P2P"
+        );
+        assert_eq!(
+            format_link_label(MobileNetworkKind::Cellular5g, LinkPathKind::Disconnected),
+            "断开"
+        );
+    }
+
+    #[test]
     fn compute_gop_frames() {
         assert_eq!(compute_gop(MODE_LIVE, 10), 30);
         assert_eq!(compute_gop(MODE_LIVE, 15), 30);

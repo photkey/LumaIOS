@@ -325,6 +325,73 @@ impl LinkPathKind {
 }
 
 #[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileNetworkKind {
+    #[default]
+    Unknown = 0,
+    Wifi = 1,
+    Ethernet = 2,
+    Cellular5g = 3,
+    Cellular4g = 4,
+    Cellular3g = 5,
+}
+
+impl MobileNetworkKind {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Wifi,
+            2 => Self::Ethernet,
+            3 => Self::Cellular5g,
+            4 => Self::Cellular4g,
+            5 => Self::Cellular3g,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Formats the canonical cross-platform link label (e.g. `WiFi LAN`, `5G P2P`, `5G Relay`, `ETH LAN`).
+/// Normalizes cellular+LAN (e.g. offline local router Wi-Fi with 5G default data) to `WiFi LAN`.
+#[cfg_attr(feature = "mobile", uniffi::export)]
+#[must_use]
+pub fn format_link_label(network_kind: MobileNetworkKind, path_kind: LinkPathKind) -> String {
+    let path_str = match path_kind {
+        LinkPathKind::Lan => "LAN",
+        LinkPathKind::DirectP2p => "P2P",
+        LinkPathKind::IrohRelay | LinkPathKind::MoqRelay => "Relay",
+        LinkPathKind::Disconnected => return "断开".to_string(),
+    };
+    let effective_net = match (path_kind, network_kind) {
+        (
+            LinkPathKind::Lan,
+            MobileNetworkKind::Cellular5g
+            | MobileNetworkKind::Cellular4g
+            | MobileNetworkKind::Cellular3g,
+        ) => MobileNetworkKind::Wifi,
+        _ => network_kind,
+    };
+    let prefix = match effective_net {
+        MobileNetworkKind::Unknown => None,
+        MobileNetworkKind::Wifi => Some("WiFi"),
+        MobileNetworkKind::Ethernet => Some("ETH"),
+        MobileNetworkKind::Cellular5g => Some("5G"),
+        MobileNetworkKind::Cellular4g => Some("4G"),
+        MobileNetworkKind::Cellular3g => Some("3G"),
+    };
+    match prefix {
+        Some(p) => format!("{p} {path_str}"),
+        None => path_str.to_string(),
+    }
+}
+
+#[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MobileConnState {
@@ -620,6 +687,7 @@ pub struct TelemetrySnapshot {
     pub unacked_groups: u32,
     pub srtt_us: u64,
     pub path_kind: LinkPathKind,
+    pub network_kind: MobileNetworkKind,
     pub battery_percent: u8,
     pub bluetooth_audio: bool,
     pub thermal_state: ThermalState,
