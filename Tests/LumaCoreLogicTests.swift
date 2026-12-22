@@ -223,8 +223,8 @@ final class LumaCoreLogicTests: XCTestCase {
             full4x3_1080_60,
             full4x3_1440_60,
             full4x3_1080_30,
-            cropped4k60,
             full12Mp30,
+            cropped4k60,
             full4x3_1440_120,
             cropped1080p240,
         ])
