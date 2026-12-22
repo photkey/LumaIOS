@@ -127,7 +127,9 @@ final class LumaController {
             self.currentCapabilities = caps
             self.updateResolutionSummary(mode: resolutionSummaryMode, caps: caps)
 
-            let discovery = LanDiscoveryBridge(client: mobileClient) { [weak self] nextKind in
+            let discovery = LanDiscoveryBridge(
+                client: mobileClient
+            ) { [weak self] nextKind in
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
                         self?.networkKind = nextKind
@@ -222,14 +224,17 @@ final class LumaController {
 
     func connectSavedHost() {
         guard let client, let engine = captureEngine, client.isPaired() else { return }
-        connState = .connecting
-        statusMessage = "正在重连已绑定电脑..."
+        if connState != .connected {
+            connState = .connecting
+            statusMessage = "正在重连已绑定电脑..."
+        }
         let caps = engine.capabilities(bluetoothAudio: bluetoothAudio)
         currentCapabilities = caps
 
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                try client.start(capabilities: caps)
+                client.updateCapabilities(caps: caps)
+                try client.connectSavedHost()
                 client.notifyNetworkChange(clearLanAddrs: false)
                 await MainActor.run {
                     guard let self else { return }
@@ -724,7 +729,7 @@ final class LumaController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isInBackground = false
                 self.endDrainBackgroundTask()
@@ -742,7 +747,7 @@ final class LumaController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.isBlackoutActive {
                     self.exitBlackout()
@@ -755,7 +760,7 @@ final class LumaController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.refreshLocalHealthMetrics()
             }
         }
@@ -765,7 +770,7 @@ final class LumaController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.refreshLocalHealthMetrics()
             }
         }
@@ -775,7 +780,7 @@ final class LumaController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.refreshLocalHealthMetrics()
             }
         }

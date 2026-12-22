@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +11,8 @@ use crate::protocol::{
     EpochSpoolSummary, LTP_FRAME_HEADER_LEN, LtpFrameHeader, MIN_SPOOL_FREE_BYTES,
     MOBILE_HOT_TAIL_RING_BYTES, TrackStopReason,
 };
+
+static SPOOL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct SpooledFrame {
@@ -28,7 +29,7 @@ struct DiskFrameEntry {
 struct EpochSpool {
     epoch: u64,
     path: PathBuf,
-    file: File,
+    file: Arc<File>,
     file_len: u64,
     entries: Vec<DiskFrameEntry>,
     hot_tail: VecDeque<SpooledFrame>,
@@ -45,7 +46,8 @@ impl EpochSpool {
     fn open(spool_dir: &Path, epoch: u64) -> Result<Self, String> {
         std::fs::create_dir_all(spool_dir)
             .map_err(|e| format!("create spool dir '{}': {e}", spool_dir.display()))?;
-        let path = spool_dir.join(format!("epoch_{epoch}.bin"));
+        let seq = SPOOL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = spool_dir.join(format!("epoch_{epoch}_{seq}.bin"));
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -56,7 +58,7 @@ impl EpochSpool {
         Ok(Self {
             epoch,
             path,
-            file,
+            file: Arc::new(file),
             file_len: 0,
             entries: Vec::new(),
             hot_tail: VecDeque::new(),
@@ -89,12 +91,12 @@ impl EpochSpool {
     ) -> Result<(), String> {
         let hdr_bytes = header.encode();
         let file_offset = self.file_len;
-        self.file
-            .write_all(&hdr_bytes)
-            .map_err(|e| format!("spool write header: {e}"))?;
-        self.file
-            .write_all(&annexb)
-            .map_err(|e| format!("spool write payload: {e}"))?;
+        write_all_at(&self.file, file_offset, &hdr_bytes)?;
+        write_all_at(
+            &self.file,
+            file_offset + LTP_FRAME_HEADER_LEN as u64,
+            &annexb,
+        )?;
         let total_rec_len = (LTP_FRAME_HEADER_LEN + annexb.len()) as u64;
         self.file_len += total_rec_len;
         self.entries.push(DiskFrameEntry {
@@ -120,7 +122,7 @@ impl EpochSpool {
         Ok(())
     }
 
-    fn read_frame(&self, frame_id: u32) -> Result<Option<SpooledFrame>, String> {
+    fn plan_read(&self, frame_id: u32) -> Option<FrameReadPlan> {
         if let Some(first_hot) = self.hot_tail.front()
             && frame_id >= first_hot.header.frame_id
         {
@@ -128,18 +130,14 @@ impl EpochSpool {
             if let Some(hit) = self.hot_tail.get(idx)
                 && hit.header.frame_id == frame_id
             {
-                return Ok(Some(hit.clone()));
+                return Some(FrameReadPlan::Hot(hit.clone()));
             }
         }
-        let Some(&entry) = self.entries.get(frame_id as usize) else {
-            return Ok(None);
-        };
-        let total_len = LTP_FRAME_HEADER_LEN + entry.payload_len as usize;
-        let mut buf = vec![0u8; total_len];
-        read_exact_at(&self.file, entry.file_offset, &mut buf)?;
-        let header = LtpFrameHeader::decode(&buf[..LTP_FRAME_HEADER_LEN])?;
-        let annexb = Bytes::copy_from_slice(&buf[LTP_FRAME_HEADER_LEN..]);
-        Ok(Some(SpooledFrame { header, annexb }))
+        let &entry = self.entries.get(frame_id as usize)?;
+        Some(FrameReadPlan::Disk {
+            file: Arc::clone(&self.file),
+            entry,
+        })
     }
 
     fn unacked_count(&self) -> u32 {
@@ -341,28 +339,37 @@ impl MobileEpochSpool {
 
     /// Reads the next pending backfill frame (`frame_id >= acked_contiguous`) for the earliest
     /// incomplete epoch, advancing its backfill cursor (`next_backfill_id`).
+    /// Positional disk reads run outside the mutex so 240fps capture appends never block on flash I/O.
     pub fn next_backfill_frame(&self) -> Result<Option<(u64, SpooledFrame)>, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut epochs: Vec<u64> = guard.keys().copied().collect();
-        epochs.sort_unstable();
-        for ep in epochs {
-            let Some(sp) = guard.get_mut(&ep) else {
-                continue;
-            };
-            if sp.complete {
-                continue;
-            }
-            let start_id = sp.next_backfill_id.max(sp.acked_contiguous);
-            let total = sp.entries.len() as u32;
-            if start_id < total {
-                let frame = sp.read_frame(start_id)?;
-                sp.next_backfill_id = start_id + 1;
-                if let Some(f) = frame {
-                    return Ok(Some((ep, f)));
+        let planned = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut epochs: Vec<u64> = guard.keys().copied().collect();
+            epochs.sort_unstable();
+            let mut found = None;
+            for ep in epochs {
+                let Some(sp) = guard.get_mut(&ep) else {
+                    continue;
+                };
+                if sp.complete {
+                    continue;
+                }
+                let start_id = sp.next_backfill_id.max(sp.acked_contiguous);
+                let total = sp.entries.len() as u32;
+                if start_id < total {
+                    let plan = sp.plan_read(start_id);
+                    sp.next_backfill_id = start_id + 1;
+                    if let Some(p) = plan {
+                        found = Some((ep, p));
+                        break;
+                    }
                 }
             }
+            found
+        };
+        match planned {
+            Some((ep, plan)) => Ok(Some((ep, execute_read_plan(plan)?))),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     /// Rewinds the backfill send cursor of incomplete epochs back to `acked_contiguous`
@@ -375,11 +382,14 @@ impl MobileEpochSpool {
     }
 
     pub fn read_frame(&self, epoch: u64, frame_id: u32) -> Result<Option<SpooledFrame>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sp) = guard.get(&epoch) else {
-            return Ok(None);
+        let plan = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&epoch).and_then(|sp| sp.plan_read(frame_id))
         };
-        sp.read_frame(frame_id)
+        match plan {
+            Some(p) => Ok(Some(execute_read_plan(p)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn unacked_frames(&self) -> u32 {
@@ -416,7 +426,15 @@ impl MobileEpochSpool {
     }
 
     pub fn spool_file_exists(&self, epoch: u64) -> bool {
-        self.spool_dir.join(format!("epoch_{epoch}.bin")).exists()
+        let prefix = format!("epoch_{epoch}_");
+        let Ok(entries) = std::fs::read_dir(&self.spool_dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with(&prefix) && s.ends_with(".bin")
+        })
     }
 }
 
@@ -470,6 +488,60 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
         )
     };
     (ok != 0).then_some(free_avail)
+}
+
+enum FrameReadPlan {
+    Hot(SpooledFrame),
+    Disk {
+        file: Arc<File>,
+        entry: DiskFrameEntry,
+    },
+}
+
+fn execute_read_plan(plan: FrameReadPlan) -> Result<SpooledFrame, String> {
+    match plan {
+        FrameReadPlan::Hot(frame) => Ok(frame),
+        FrameReadPlan::Disk { file, entry } => {
+            let total_len = LTP_FRAME_HEADER_LEN + entry.payload_len as usize;
+            let mut buf = vec![0u8; total_len];
+            read_exact_at(&file, entry.file_offset, &mut buf)?;
+            let header = LtpFrameHeader::decode(&buf[..LTP_FRAME_HEADER_LEN])?;
+            let annexb = Bytes::from(buf).slice(LTP_FRAME_HEADER_LEN..);
+            Ok(SpooledFrame { header, annexb })
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> Result<(), String> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file
+            .seek_write(buf, offset)
+            .map_err(|e| format!("spool seek_write at {offset}: {e}"))?;
+        if n == 0 {
+            return Err(format!("short write writing spool at {offset}"));
+        }
+        offset += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file
+            .write_at(buf, offset)
+            .map_err(|e| format!("spool write_at at {offset}: {e}"))?;
+        if n == 0 {
+            return Err(format!("short write writing spool at {offset}"));
+        }
+        offset += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -596,5 +668,35 @@ mod tests {
             spool.sealed_pending_stops(),
             vec![(10, 1, TrackStopReason::StorageFull)]
         );
+    }
+
+    #[test]
+    fn same_epoch_reentry_preserves_inflight_disk_read_handle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = MobileEpochSpool::new(dir.path().to_path_buf(), 1 << 20);
+        spool.set_free_space_override(Some(2 << 30));
+        assert!(spool.begin_epoch(42).expect("begin first"));
+        for fid in 0..16u32 {
+            let payload = Bytes::from(vec![(fid as u8).wrapping_add(1); 128 * 1024]);
+            assert_eq!(
+                spool
+                    .append_frame(42, mk_hdr(42, fid), payload)
+                    .expect("append"),
+                SpoolAppendOutcome::Appended
+            );
+        }
+        // Snapshot a Disk read plan for evicted frame 0 BEFORE re-entering same epoch 42.
+        let plan = {
+            let guard = spool.inner.lock().unwrap();
+            guard.get(&42).unwrap().plan_read(0).expect("plan")
+        };
+        assert!(matches!(plan, FrameReadPlan::Disk { .. }));
+
+        // Re-entering the same epoch uses a distinct sequence file and never truncates the old handle.
+        assert!(spool.begin_epoch(42).expect("begin second"));
+        let read_back = execute_read_plan(plan).expect("inflight disk read must succeed");
+        assert_eq!(read_back.header.frame_id, 0);
+        assert_eq!(read_back.annexb.len(), 128 * 1024);
+        assert_eq!(read_back.annexb[0], 1);
     }
 }

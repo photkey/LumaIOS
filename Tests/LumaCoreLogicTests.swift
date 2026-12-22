@@ -666,4 +666,24 @@ final class LumaCoreLogicTests: XCTestCase {
             .unknown
         )
     }
+
+    func testShouldBrowseLanServiceAndParseUdpRelayHostPort() {
+        // Stays active on non-LAN connected paths (DirectP2p, UdpRelay, IrohRelay) so LAN upgrades work.
+        XCTAssertTrue(shouldBrowseLanService(isStarted: true, hasLanPath: true, isConnected: false, isLanPath: false))
+        XCTAssertTrue(shouldBrowseLanService(isStarted: true, hasLanPath: true, isConnected: true, isLanPath: false))
+        XCTAssertFalse(shouldBrowseLanService(isStarted: true, hasLanPath: true, isConnected: true, isLanPath: true))
+        XCTAssertFalse(shouldBrowseLanService(isStarted: true, hasLanPath: false, isConnected: false, isLanPath: false))
+        XCTAssertFalse(shouldBrowseLanService(isStarted: false, hasLanPath: true, isConnected: false, isLanPath: false))
+
+        let v4 = parseUdpRelayHostPort("101.132.79.194:39411")
+        XCTAssertEqual(v4?.port.rawValue, 39411)
+        let v6 = parseUdpRelayHostPort("[2001:db8::1]:39411")
+        XCTAssertEqual(v6?.port.rawValue, 39411)
+        let domain = parseUdpRelayHostPort("relay.example.com:39411")
+        XCTAssertEqual(domain?.port.rawValue, 39411)
+        XCTAssertNil(parseUdpRelayHostPort(""))
+        XCTAssertNil(parseUdpRelayHostPort("disabled"))
+        XCTAssertNil(parseUdpRelayHostPort("101.132.79.194:0"))
+        XCTAssertNil(parseUdpRelayHostPort("2001:db8::1:39411"))
+    }
 }

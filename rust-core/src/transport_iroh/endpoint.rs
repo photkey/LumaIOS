@@ -321,6 +321,9 @@ pub async fn apply_endpoint_relay_map(
         endpoint.remove_relay(&url).await;
     }
     for cfg in target_map.relays::<Vec<Arc<RelayConfig>>>() {
+        if prev_map.get(&cfg.url).as_deref() == Some(cfg.as_ref()) {
+            continue;
+        }
         endpoint.insert_relay(cfg.url.clone(), cfg).await;
     }
 }

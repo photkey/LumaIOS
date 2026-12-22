@@ -48,11 +48,15 @@ jobs:
         working-directory: rust-core
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "17.5"
-          LUMA_DEFAULT_IROH_RELAY_URL: ${{ secrets.LUMA_DEFAULT_IROH_RELAY_URL }}
-          LUMA_DEFAULT_UDP_RELAY_ADDR: ${{ secrets.LUMA_DEFAULT_UDP_RELAY_ADDR }}
-          LUMA_DEFAULT_RELAY_TOKEN: ${{ secrets.LUMA_DEFAULT_RELAY_TOKEN }}
-          LUMA_DEFAULT_RELAY_CA_PEM: ${{ secrets.LUMA_DEFAULT_RELAY_CA_PEM }}
+          SECRET_LUMA_DEFAULT_IROH_RELAY_URL: ${{ secrets.LUMA_DEFAULT_IROH_RELAY_URL }}
+          SECRET_LUMA_DEFAULT_UDP_RELAY_ADDR: ${{ secrets.LUMA_DEFAULT_UDP_RELAY_ADDR }}
+          SECRET_LUMA_DEFAULT_RELAY_TOKEN: ${{ secrets.LUMA_DEFAULT_RELAY_TOKEN }}
+          SECRET_LUMA_DEFAULT_RELAY_CA_PEM: ${{ secrets.LUMA_DEFAULT_RELAY_CA_PEM }}
         run: |
+          if [ -n "${SECRET_LUMA_DEFAULT_IROH_RELAY_URL}" ]; then export LUMA_DEFAULT_IROH_RELAY_URL="${SECRET_LUMA_DEFAULT_IROH_RELAY_URL}"; fi
+          if [ -n "${SECRET_LUMA_DEFAULT_UDP_RELAY_ADDR}" ]; then export LUMA_DEFAULT_UDP_RELAY_ADDR="${SECRET_LUMA_DEFAULT_UDP_RELAY_ADDR}"; fi
+          if [ -n "${SECRET_LUMA_DEFAULT_RELAY_TOKEN}" ]; then export LUMA_DEFAULT_RELAY_TOKEN="${SECRET_LUMA_DEFAULT_RELAY_TOKEN}"; fi
+          if [ -n "${SECRET_LUMA_DEFAULT_RELAY_CA_PEM}" ]; then export LUMA_DEFAULT_RELAY_CA_PEM="${SECRET_LUMA_DEFAULT_RELAY_CA_PEM}"; fi
           cargo clippy --no-default-features --features mobile -- -D warnings
           cargo rustc --lib --release --target aarch64-apple-ios --crate-type staticlib --no-default-features --features mobile
           cargo rustc --lib --crate-type cdylib --no-default-features --features mobile

@@ -17,21 +17,21 @@ use tracing::{debug, warn};
 use crate::clock::{CLOCK_PING_LEN, ClockPing, ClockPong, clock_mono_us, clock_utc_us};
 use crate::crypto::{default_iroh_relay_url, default_relay_token, default_udp_relay_addr, write_file_atomic};
 use crate::protocol::{
-    ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, DEFAULT_HOST_RAM_BUDGET_BYTES,
-    FLAG_KEYFRAME, HostMsg, IrohRelayMode, LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME,
-    LtpFrameHeader, LumaRoutingMode, MODE_LIVE, MODE_RECORD, MODE_STANDBY,
-    MediaSelection, NetHostEvent, PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PRIO_CONTROL,
+    ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, FLAG_KEYFRAME, HostMsg,
+    IrohRelayMode, LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink,
+    LtpFrameHeader, LumaRoutingMode, MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection,
+    NetHostEvent, PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PRIO_CONTROL,
     PersistedPairedDevice, PersistedPairedStore, SessionStoreReader, TrackDrainProgress, TrackSpec,
-    TrackStopReason, UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, VideoPostParams,
-    encode_device_code, is_ctrl_wire_format_error, next_conn_gen, parse_device_code, read_ctrl_msg,
-    write_ctrl_msg,
+    TrackStopReason, UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME,
+    VideoPostParams, encode_device_code, is_ctrl_wire_format_error, next_conn_gen,
+    parse_device_code, read_ctrl_msg, write_ctrl_msg,
 };
 use crate::transport_iroh::{
-    EndpointBindOptions, LumaLanTransport, LumaPathSelector, LumaUdpRelayTransport, MdnsHandle,
+    EndpointBindOptions, LumaPathSelector, LumaUdpRelayTransport, MdnsHandle,
     apply_endpoint_relay_map, bind_endpoint_with_opts, canonical_socket_addr,
     encode_lumaudp2_addr, inspect_connection_path, peer_short_id, resolve_relay_map,
 };
-use crate::unified_store::{DEFAULT_SLAB_SIZE_BYTES, IngestFrame, UnifiedSessionStore};
+use crate::unified_store::{IngestFrame, UnifiedSessionStore};
 
 const INBOUND_SILENCE_WATCHDOG: Duration = Duration::from_secs(12);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
@@ -41,7 +41,6 @@ const EXTRA_EVENT_CONTROL_RESERVE: usize = 16;
 const EXTRA_EVENT_KEYFRAME_RESERVE: usize = EXTRA_EVENT_CONTROL_RESERVE / 2;
 const ARCHIVE_WATERMARK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_MEDIA_FRAME_BYTES: usize = 32 * 1024 * 1024;
-const HOST_PLI_COOLDOWN: Duration = Duration::from_millis(120);
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[inline]
@@ -86,7 +85,6 @@ pub struct LumaHostConfig {
     pub host_name: String,
     pub bind_port: u16,
     pub loopback_only: bool,
-    pub hot_ram_budget_bytes: usize,
     pub iroh_relay_mode: IrohRelayMode,
     pub custom_iroh_relay_urls: Vec<String>,
     pub iroh_relay_token: String,
@@ -123,7 +121,6 @@ impl Default for LumaHostConfig {
             host_name,
             bind_port: 0,
             loopback_only: false,
-            hot_ram_budget_bytes: DEFAULT_HOST_RAM_BUDGET_BYTES,
             iroh_relay_mode: IrohRelayMode::Default,
             custom_iroh_relay_urls: Vec::new(),
             iroh_relay_token: default_relay_token(),
@@ -174,8 +171,8 @@ struct HostShared {
     device_consumers: RwLock<HashMap<String, (bool, bool)>>,
     track_specs: RwLock<HashMap<String, TrackSpec>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
-    last_pli_sent: Mutex<HashMap<String, Instant>>,
     protocol_err_cooldown: Mutex<HashMap<String, Instant>>,
+    live_frame_sink: RwLock<Option<Arc<dyn LiveFrameSink>>>,
     event_tx: broadcast::Sender<NetHostEvent>,
     extra_event_tx: Option<mpsc::Sender<NetHostEvent>>,
     rt_handle: tokio::runtime::Handle,
@@ -218,13 +215,6 @@ impl HostShared {
             return Some(Arc::clone(ds));
         }
         None
-    }
-
-    fn hot_ram_budget_bytes(&self) -> usize {
-        self.config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .hot_ram_budget_bytes
     }
 
     fn full_transport_policy_snapshot(
@@ -588,16 +578,6 @@ impl HostShared {
     }
 
     fn request_keyframe_internal(&self, device_id: &str, epoch: u64) -> bool {
-        let now = Instant::now();
-        {
-            let mut map = self.last_pli_sent.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = map.get(device_id)
-                && now.saturating_duration_since(*prev) < HOST_PLI_COOLDOWN
-            {
-                return false;
-            }
-            map.insert(device_id.to_string(), now);
-        }
         let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(peer) = peers.get(device_id) else {
             return false;
@@ -657,16 +637,19 @@ impl LumaHost {
             .clone()
             .unwrap_or_else(iroh::SecretKey::generate);
         let init_udp_addr = resolve_udp_relay_socket_addr(config.iroh_relay_mode, &config.udp_relay_addr);
+        let init_udp_token = resolve_effective_relay_token(config.iroh_relay_mode, &config.iroh_relay_token);
         let udp_relay_transport = Arc::new(LumaUdpRelayTransport::new(
             sk.clone(),
             init_udp_addr,
+            init_udp_token,
             config.loopback_only,
         ));
         let path_selector = Arc::new(LumaPathSelector::new(config.routing_mode));
 
         let mut custom_transports: Vec<Arc<dyn CustomTransport>> = Vec::new();
         if !config.clear_ip_transports {
-            custom_transports.push(Arc::new(LumaLanTransport::new(config.loopback_only)));
+            // Desktop receives LUMALAN0 packets directly on its standard `:39410` IP UDP socket;
+            // only register LUMAUDP2 for stateless UDP relay forwarding.
             custom_transports.push(udp_relay_transport.clone());
         }
         for ct in &config.custom_transports {
@@ -690,12 +673,7 @@ impl LumaHost {
         .map_err(ClientError::Transport)?;
 
         let (event_tx, _) = broadcast::channel(512);
-        let store = Arc::new(UnifiedSessionStore::with_limits(
-            &config.session_id,
-            1,
-            config.hot_ram_budget_bytes,
-            DEFAULT_SLAB_SIZE_BYTES,
-        ));
+        let store = Arc::new(UnifiedSessionStore::new(&config.session_id, 1));
         let shutdown = CancellationToken::new();
 
         let (initial_seq, initial_paired, paired_reset_reason) =
@@ -723,8 +701,8 @@ impl LumaHost {
             device_consumers: RwLock::new(HashMap::new()),
             track_specs: RwLock::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
-            last_pli_sent: Mutex::new(HashMap::new()),
             protocol_err_cooldown: Mutex::new(HashMap::new()),
+            live_frame_sink: RwLock::new(None),
             event_tx,
             extra_event_tx,
             rt_handle: tokio::runtime::Handle::current(),
@@ -770,6 +748,15 @@ impl LumaHost {
 
     pub fn active_mode(&self) -> u8 {
         self.shared.active_mode.load(Ordering::Acquire)
+    }
+
+    /// Attaches a direct zero-hop live video frame sink bypassing `extra_event_tx` completely.
+    pub fn set_live_frame_sink(&self, sink: Option<Arc<dyn LiveFrameSink>>) {
+        *self
+            .shared
+            .live_frame_sink
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<NetHostEvent> {
@@ -1101,12 +1088,7 @@ impl LumaHost {
                 .unwrap_or_else(|e| e.into_inner()) = None;
         }
 
-        let new_store = Arc::new(UnifiedSessionStore::with_limits(
-            session_id,
-            new_epoch,
-            self.shared.hot_ram_budget_bytes(),
-            DEFAULT_SLAB_SIZE_BYTES,
-        ));
+        let new_store = Arc::new(UnifiedSessionStore::new(session_id, new_epoch));
         *self.shared.store.write().unwrap_or_else(|e| e.into_inner()) = new_store;
 
         self.shared.active_epoch.store(new_epoch, Ordering::Release);
@@ -1276,11 +1258,6 @@ impl LumaHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(device_id);
-        self.shared
-            .last_pli_sent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(device_id);
         if let Some(peer) = peer_opt {
             peer.alive.store(false, Ordering::Release);
             let _ = peer.ctrl_tx.send(HostMsg::Unpair {
@@ -1333,7 +1310,7 @@ impl LumaHost {
         self.shared.path_selector.set_routing_mode(routing_mode);
         self.shared
             .udp_relay_transport
-            .set_relay_addr(resolved_udp_sa);
+            .set_relay_config(resolved_udp_sa, eff_iroh_token.clone());
 
         let prev_relay_map = self
             .shared
@@ -1583,7 +1560,7 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
                     let progress = st.drain_progress(&device_id);
                     let complete = progress.track_finished
                         && progress
-                            .expected_total_groups
+                            .expected_total_frames
                             .is_some_and(|exp| progress.contiguous_frames >= exp);
                     let _ = write_ctrl_msg(
                         &mut ctrl_send,
@@ -1710,7 +1687,7 @@ async fn run_active_peer_session(
                                 }
                                 let complete = progress.track_finished
                                     && progress
-                                        .expected_total_groups
+                                        .expected_total_frames
                                         .is_some_and(|exp| progress.contiguous_frames >= exp);
                                 let state = (progress.contiguous_frames, complete);
                                 if last_wm_sent.get(&ep).copied() != Some(state) {
@@ -1962,28 +1939,91 @@ async fn handle_live_frame_stream(
     let Ok(payload) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
         return;
     };
-    let annexb = Bytes::from(payload);
+    let mut annexb = Some(Bytes::from(payload));
+    let active_epoch = shared.active_epoch.load(Ordering::Acquire);
+    let frame_epoch = u64::from(hdr.epoch);
+    let record_store = if hdr.is_mode_record() {
+        shared.store_for_epoch(frame_epoch)
+    } else {
+        None
+    };
+    let need_store = record_store.is_some();
 
-    shared
-        .track_specs
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(device_id.to_string(), spec);
+    // Gate live display strictly to the host's authoritative active_epoch so neither trailing
+    // old-epoch streams nor stale higher-epoch frames from a prior host session poison NVDEC.
+    if frame_epoch == active_epoch {
+        shared
+            .track_specs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(device_id.to_string(), spec);
 
-    shared.emit(NetHostEvent::LiveFrameArrived {
-        device_id: device_id.to_string(),
-        spec,
-        frame_id: hdr.frame_id,
-        gop_idr_frame_id: hdr.gop_idr_frame_id,
-        base_seq: hdr.base_seq,
-        tid: hdr.tid(),
-        is_keyframe: hdr.is_irap(),
-        capture_utc_us: hdr.capture_utc_us,
-        annexb: annexb.clone(),
-    });
+        let sink_opt = shared
+            .live_frame_sink
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sink) = sink_opt {
+            let has_ev = shared.event_tx.receiver_count() > 0;
+            let sink_bytes = if has_ev || need_store {
+                annexb.as_ref().expect("live payload").clone()
+            } else {
+                annexb.take().expect("live payload")
+            };
+            sink.on_live_frame(LiveFramePacket {
+                device_id: device_id.to_string(),
+                epoch: hdr.epoch,
+                spec,
+                frame_id: hdr.frame_id,
+                gop_idr_frame_id: hdr.gop_idr_frame_id,
+                base_seq: hdr.base_seq,
+                tid: hdr.tid(),
+                is_keyframe: hdr.is_irap(),
+                capture_utc_us: hdr.capture_utc_us,
+                annexb: sink_bytes,
+            });
+            if has_ev {
+                let ev_bytes = if need_store {
+                    annexb.as_ref().expect("live payload").clone()
+                } else {
+                    annexb.take().expect("live payload")
+                };
+                let _ = shared.event_tx.send(NetHostEvent::LiveFrameArrived {
+                    device_id: device_id.to_string(),
+                    epoch: hdr.epoch,
+                    spec,
+                    frame_id: hdr.frame_id,
+                    gop_idr_frame_id: hdr.gop_idr_frame_id,
+                    base_seq: hdr.base_seq,
+                    tid: hdr.tid(),
+                    is_keyframe: hdr.is_irap(),
+                    capture_utc_us: hdr.capture_utc_us,
+                    annexb: ev_bytes,
+                });
+            }
+        } else {
+            let ev_bytes = if need_store {
+                annexb.as_ref().expect("live payload").clone()
+            } else {
+                annexb.take().expect("live payload")
+            };
+            shared.emit(NetHostEvent::LiveFrameArrived {
+                device_id: device_id.to_string(),
+                epoch: hdr.epoch,
+                spec,
+                frame_id: hdr.frame_id,
+                gop_idr_frame_id: hdr.gop_idr_frame_id,
+                base_seq: hdr.base_seq,
+                tid: hdr.tid(),
+                is_keyframe: hdr.is_irap(),
+                capture_utc_us: hdr.capture_utc_us,
+                annexb: ev_bytes,
+            });
+        }
+    }
 
-    if hdr.is_mode_record()
-        && let Some(st) = shared.store_for_epoch(u64::from(hdr.epoch))
+    if let Some(st) = record_store
+        && let Some(store_bytes) = annexb.take()
     {
         let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
         if let Ok((_, inserted, progress)) = st.append_frame_with_status(
@@ -1995,14 +2035,14 @@ async fn handle_live_frame_stream(
                 pts_us: hdr.capture_utc_us,
                 capture_utc_us: hdr.capture_utc_us,
                 flags,
-                annexb_bytes: &annexb,
+                annexb_bytes: store_bytes,
             },
             Some(spec),
         ) && inserted
         {
             let complete = progress.track_finished
                 && progress
-                    .expected_total_groups
+                    .expected_total_frames
                     .is_some_and(|exp| progress.contiguous_frames >= exp);
             if complete {
                 let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
@@ -2071,13 +2111,13 @@ async fn handle_backfill_stream(
                 pts_us: hdr.capture_utc_us,
                 capture_utc_us: hdr.capture_utc_us,
                 flags,
-                annexb_bytes: &payload,
+                annexb_bytes: Bytes::from(payload),
             },
             Some(spec),
         ) {
             let complete = progress.track_finished
                 && progress
-                    .expected_total_groups
+                    .expected_total_frames
                     .is_some_and(|exp| progress.contiguous_frames >= exp);
             let now = Instant::now();
             let due = complete
@@ -2131,6 +2171,18 @@ fn spawn_relay_status_monitor(shared: Arc<HostShared>) -> tokio::task::JoinHandl
             }
         }
     })
+}
+
+fn resolve_effective_relay_token(iroh_relay_mode: IrohRelayMode, raw: &str) -> String {
+    if iroh_relay_mode == IrohRelayMode::Disabled {
+        return String::new();
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        default_relay_token()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn resolve_effective_udp_relay_str(iroh_relay_mode: IrohRelayMode, raw: &str) -> String {

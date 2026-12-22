@@ -39,6 +39,42 @@ func resolveNetworkAccess(
     }
 }
 
+func shouldBrowseLanService(
+    isStarted: Bool,
+    hasLanPath: Bool,
+    isConnected: Bool,
+    isLanPath: Bool
+) -> Bool {
+    isStarted && hasLanPath && (!isConnected || !isLanPath)
+}
+
+func parseUdpRelayHostPort(_ raw: String) -> (host: NWEndpoint.Host, port: NWEndpoint.Port)? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.lowercased() != "disabled" else {
+        return nil
+    }
+    let hostPart: Substring
+    let portPart: Substring
+    if trimmed.hasPrefix("[") {
+        guard let closeBracket = trimmed.range(of: "]:") else { return nil }
+        hostPart = trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket.lowerBound]
+        portPart = trimmed[closeBracket.upperBound...]
+    } else {
+        guard let colon = trimmed.lastIndex(of: ":") else { return nil }
+        hostPart = trimmed[..<colon]
+        portPart = trimmed[trimmed.index(after: colon)...]
+        if hostPart.contains(":") { return nil }
+    }
+    guard !hostPart.isEmpty,
+          let portNum = UInt16(portPart),
+          portNum > 0,
+          let port = NWEndpoint.Port(rawValue: portNum)
+    else {
+        return nil
+    }
+    return (NWEndpoint.Host(String(hostPart)), port)
+}
+
 func formatLanSocketAddress(_ endpoint: NWEndpoint) -> String? {
     guard case .hostPort(let host, let port) = endpoint, port.rawValue > 0 else {
         return nil

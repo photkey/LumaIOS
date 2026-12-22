@@ -1,12 +1,12 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use bytes::Bytes;
+pub use bytes::Bytes;
 
 use crate::clock::clock_mono_us;
 use crate::mp4_archive::{
@@ -32,7 +32,7 @@ pub struct IngestFrame<'a> {
     pub pts_us: i64,
     pub capture_utc_us: i64,
     pub flags: u32,
-    pub annexb_bytes: &'a [u8],
+    pub annexb_bytes: Bytes,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,7 +53,6 @@ struct TrackIndex {
     frames: BTreeMap<u32, StoredFrame>,
     sorted_by_utc: BTreeSet<(i64, u32)>,
     contiguous_next_id: u32,
-    received_groups: HashSet<u64>,
     expected_total_frames: Option<u32>,
     last_progress_mono_ms: u64,
     track_finished: bool,
@@ -70,7 +69,6 @@ impl TrackIndex {
             frames: BTreeMap::new(),
             sorted_by_utc: BTreeSet::new(),
             contiguous_next_id: 0,
-            received_groups: HashSet::new(),
             expected_total_frames: None,
             last_progress_mono_ms: (clock_mono_us() / 1000).max(0) as u64,
             track_finished: false,
@@ -92,12 +90,13 @@ impl TrackIndex {
         }
     }
 
-    fn push_hot_frame(&mut self, frame_id: u32, bytes: &[u8], hot_limit: usize) {
-        if hot_limit == 0 || bytes.len() > hot_limit {
+    fn push_hot_frame(&mut self, frame_id: u32, bytes: Bytes, hot_limit: usize) {
+        let byte_len = bytes.len();
+        if hot_limit == 0 || byte_len > hot_limit {
             self.trim_hot_to(hot_limit);
             return;
         }
-        while self.hot_bytes.saturating_add(bytes.len()) > hot_limit {
+        while self.hot_bytes.saturating_add(byte_len) > hot_limit {
             let Some(old_id) = self.hot_order.pop_front() else {
                 break;
             };
@@ -105,12 +104,12 @@ impl TrackIndex {
                 self.hot_bytes = self.hot_bytes.saturating_sub(removed.len());
             }
         }
-        if let Some(prev) = self.hot_frames.insert(frame_id, Bytes::copy_from_slice(bytes)) {
+        if let Some(prev) = self.hot_frames.insert(frame_id, bytes) {
             self.hot_bytes = self.hot_bytes.saturating_sub(prev.len());
         } else {
             self.hot_order.push_back(frame_id);
         }
-        self.hot_bytes = self.hot_bytes.saturating_add(bytes.len());
+        self.hot_bytes = self.hot_bytes.saturating_add(byte_len);
     }
 
     fn clear_hot_ram(&mut self) {
@@ -143,14 +142,8 @@ impl TrackIndex {
 
     fn drain_progress_snapshot(&self) -> TrackDrainProgress {
         let total_frames = self.frames.len() as u32;
-        let received_groups = if self.mmap_track.is_some() && self.track_finished {
-            self.expected_total_frames.unwrap_or(total_frames)
-        } else {
-            self.received_groups.len() as u32
-        };
         TrackDrainProgress {
-            received_groups,
-            expected_total_groups: self.expected_total_frames,
+            expected_total_frames: self.expected_total_frames,
             contiguous_frames: if self.mmap_track.is_some() && self.track_finished {
                 total_frames
             } else {
@@ -230,7 +223,7 @@ impl DeviceTrack {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct PendingTrackHint {
-    expected_total_groups: Option<u32>,
+    expected_total_frames: Option<u32>,
     track_finished: bool,
     last_progress_mono_ms: u64,
 }
@@ -308,7 +301,7 @@ impl UnifiedSessionStore {
             let mut idx = entry.index.write().unwrap_or_else(|e| e.into_inner());
             idx.spec = spec;
             if let Some(hint) = pending {
-                if let Some(v) = hint.expected_total_groups {
+                if let Some(v) = hint.expected_total_frames {
                     idx.expected_total_frames = Some(v);
                 }
                 if hint.track_finished {
@@ -360,7 +353,7 @@ impl UnifiedSessionStore {
                 .unwrap_or_else(|e| e.into_inner());
             let entry = hints.entry(device_id.to_string()).or_default();
             if expected_total_frames.is_some() {
-                entry.expected_total_groups = expected_total_frames;
+                entry.expected_total_frames = expected_total_frames;
             }
             if let Some(v) = track_finished {
                 entry.track_finished = v;
@@ -440,7 +433,7 @@ impl UnifiedSessionStore {
 
         let tf = track.ensure_temp_file()?;
         let file_offset = track.temp_file_len.load(Ordering::Acquire);
-        write_all_at(&tf, file_offset, frame.annexb_bytes)?;
+        write_all_at(&tf, file_offset, &frame.annexb_bytes)?;
         let len = frame.annexb_bytes.len();
         track
             .temp_file_len
@@ -448,7 +441,6 @@ impl UnifiedSessionStore {
 
         let per_track_limit = self.effective_per_track_hot_limit();
         let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
-        idx.received_groups.insert(frame.group_key);
         idx.last_progress_mono_ms = (clock_mono_us() / 1000).max(0) as u64;
         if let Some(existing) = idx.frames.get(&frame.frame_id) {
             return Ok((existing.meta, false, idx.drain_progress_snapshot()));
@@ -511,9 +503,15 @@ impl UnifiedSessionStore {
             .frames
             .get(&frame_id)
             .ok_or_else(|| format!("unknown frame_id {frame_id} for '{device_id}'"))?;
-        let bytes = match track.read_frame_cow(&idx, stored)? {
-            Cow::Borrowed(slice) => Bytes::copy_from_slice(slice),
-            Cow::Owned(vec) => Bytes::from(vec),
+        let bytes = if matches!(stored.storage, FrameStorage::TempFile { .. })
+            && let Some(hot) = idx.hot_frames.get(&stored.meta.frame_id)
+        {
+            hot.clone()
+        } else {
+            match track.read_frame_cow(&idx, stored)? {
+                Cow::Borrowed(slice) => Bytes::copy_from_slice(slice),
+                Cow::Owned(vec) => Bytes::from(vec),
+            }
         };
         let mut spec = idx.spec;
         spec.color_spec = stored.color_spec;
@@ -711,8 +709,7 @@ impl SessionStoreReader for UnifiedSessionStore {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(hint) = hints.get(device_id) {
             return TrackDrainProgress {
-                received_groups: 0,
-                expected_total_groups: hint.expected_total_groups,
+                expected_total_frames: hint.expected_total_frames,
                 contiguous_frames: 0,
                 total_received_frames: 0,
                 last_progress_mono_ms: hint.last_progress_mono_ms,
@@ -978,7 +975,7 @@ mod tests {
                         capture_utc_us: i64::from(fid) * 1000,
                         pts_us: i64::from(fid) * 1000,
                         flags: 0,
-                        annexb_bytes: &payload,
+                        annexb_bytes: Bytes::from(payload),
                     },
                     Some(spec),
                 )
@@ -1010,7 +1007,7 @@ mod tests {
                         capture_utc_us: utc,
                         pts_us: utc,
                         flags: u32::from(fid.is_multiple_of(30)),
-                        annexb_bytes: &[0, 0, 0, 1, (fid & 0xff) as u8],
+                        annexb_bytes: Bytes::from(vec![0, 0, 0, 1, (fid & 0xff) as u8]),
                     },
                     Some(spec),
                 )
@@ -1071,7 +1068,7 @@ mod tests {
                     pts_us: 7_000,
                     capture_utc_us: 7_000,
                     flags: FLAG_KEYFRAME,
-                    annexb_bytes: &[0, 0, 0, 1, 0x26],
+                    annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x26]),
                 },
                 Some(spec),
             )
@@ -1091,7 +1088,7 @@ mod tests {
 
         assert_eq!(store.device_ids(), vec!["cam-offline".to_string()]);
         let early = store.drain_progress("cam-offline");
-        assert_eq!(early.expected_total_groups, Some(1));
+        assert_eq!(early.expected_total_frames, Some(1));
         assert!(early.track_finished);
         assert_eq!(early.contiguous_frames, 0);
         assert!(early.last_progress_mono_ms > 0);
@@ -1107,14 +1104,14 @@ mod tests {
                     pts_us: 0,
                     capture_utc_us: 1_000,
                     flags: FLAG_KEYFRAME,
-                    annexb_bytes: &[0, 0, 0, 1, 0x26],
+                    annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x26]),
                 },
                 Some(test_spec()),
             )
             .expect("append frame 0");
         assert_eq!(store.device_ids(), vec!["cam-offline".to_string()]);
         let after = store.drain_progress("cam-offline");
-        assert_eq!(after.expected_total_groups, Some(1));
+        assert_eq!(after.expected_total_frames, Some(1));
         assert!(after.track_finished);
         assert_eq!(after.contiguous_frames, 1);
         assert_eq!(after.total_received_frames, 1);

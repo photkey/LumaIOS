@@ -270,6 +270,45 @@ pub fn extract_hevc_tid(annexb: &[u8]) -> u8 {
     0
 }
 
+/// Extracts `sps_max_sub_layers_minus1` (ISO/IEC 23008-2 §7.3.2.2.1: bits 3..1 of SPS RBSP byte 0)
+/// from the first SPS NALU (NAL type 33) in an HEVC Annex-B buffer.
+/// Returns `Some(0)` for single-layer bitstreams where non-zero VCL `tid` must be clamped to `0`.
+#[inline]
+pub fn extract_hevc_sps_max_sub_layers_minus1(annexb: &[u8]) -> Option<u8> {
+    let mut i = 0usize;
+    let len = annexb.len();
+    while i + 3 < len {
+        let sc_len = if annexb[i] == 0 && annexb[i + 1] == 0 {
+            if annexb[i + 2] == 1 {
+                3
+            } else if i + 4 < len && annexb[i + 2] == 0 && annexb[i + 3] == 1 {
+                4
+            } else {
+                i += 1;
+                continue;
+            }
+        } else {
+            i += 1;
+            continue;
+        };
+        let hdr_pos = i + sc_len;
+        if hdr_pos + 2 >= len {
+            break;
+        }
+        let nal_type = (annexb[hdr_pos] >> 1) & 0x3f;
+        if nal_type == 33 {
+            // SPS RBSP byte 0 cannot contain an emulation-prevention byte:
+            // [7..4] sps_video_parameter_set_id, [3..1] sps_max_sub_layers_minus1, [0] nesting_flag.
+            return Some((annexb[hdr_pos + 2] >> 1) & 0x07);
+        }
+        if nal_type <= 31 {
+            break;
+        }
+        i = hdr_pos + 2;
+    }
+    None
+}
+
 #[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -1227,12 +1266,33 @@ pub struct EncodedFramePacket<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TrackDrainProgress {
-    pub received_groups: u32,
-    pub expected_total_groups: Option<u32>,
+    pub expected_total_frames: Option<u32>,
     pub contiguous_frames: u32,
     pub total_received_frames: u32,
     pub last_progress_mono_ms: u64,
     pub track_finished: bool,
+}
+
+/// Zero-hop live video frame payload pushed directly from `LumaHost` to `LiveFrameSink`
+/// without traversing any shared event `mpsc` queue.
+#[derive(Debug, Clone)]
+pub struct LiveFramePacket {
+    pub device_id: String,
+    pub epoch: u32,
+    pub spec: TrackSpec,
+    pub frame_id: u32,
+    pub gop_idr_frame_id: u32,
+    pub base_seq: u32,
+    pub tid: u8,
+    pub is_keyframe: bool,
+    pub capture_utc_us: i64,
+    pub annexb: Bytes,
+}
+
+/// Direct non-blocking callback invoked by `LumaHost` on every live frame so each camera feeds
+/// its dedicated GPU decode actor without a shared video bottleneck.
+pub trait LiveFrameSink: Send + Sync + 'static {
+    fn on_live_frame(&self, frame: LiveFramePacket);
 }
 
 /// Canonical sanitized MP4 filename (`"{sanitized_device_id}.mp4"`) for an archived camera track.
@@ -1362,6 +1422,7 @@ pub enum NetHostEvent {
     },
     LiveFrameArrived {
         device_id: String,
+        epoch: u32,
         spec: TrackSpec,
         frame_id: u32,
         gop_idr_frame_id: u32,

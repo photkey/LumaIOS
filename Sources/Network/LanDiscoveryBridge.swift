@@ -1,6 +1,7 @@
 #if canImport(CoreTelephony)
 import CoreTelephony
 #endif
+import Darwin
 import Foundation
 import LumaCore
 import Network
@@ -21,8 +22,10 @@ final class LanDiscoveryBridge: @unchecked Sendable {
 
     private var pathMonitor: NWPathMonitor?
     private var cellularStandbyMonitor: NWPathMonitor?
+    private var cellularStandbyConn: NWConnection?
     private var cellularStandbyEnabled: Bool = false
     private var lastCellularStandbySatisfied: Bool?
+    private var boundCellularIfIndex: Int64 = 0
     #if canImport(CoreTelephony)
     private var telephonyInfo: CTTelephonyNetworkInfo?
     private var radioObserver: NSObjectProtocol?
@@ -44,7 +47,12 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     private var pathKind: LinkPathKind = .disconnected
 
     private var shouldBrowseLan: Bool {
-        isStarted && hasLanPath && (!isConnected || pathKind == .irohRelay || pathKind == .udpRelay || pathKind == .disconnected)
+        shouldBrowseLanService(
+            isStarted: isStarted,
+            hasLanPath: hasLanPath,
+            isConnected: isConnected,
+            isLanPath: pathKind == .lan
+        )
     }
 
     init(
@@ -58,6 +66,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     deinit {
         pathMonitor?.cancel()
         cellularStandbyMonitor?.cancel()
+        cellularStandbyConn?.cancel()
         #if canImport(CoreTelephony)
         if let radioObserver {
             NotificationCenter.default.removeObserver(radioObserver)
@@ -143,26 +152,71 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     private func startCellularStandbyMonitor() {
-        guard cellularStandbyMonitor == nil else { return }
-        let monitor = NWPathMonitor(requiredInterfaceType: .cellular)
-        monitor.pathUpdateHandler = { [weak self] path in
-            guard let self, self.cellularStandbyEnabled else { return }
-            let satisfied = (path.status == .satisfied)
-            let prev = self.lastCellularStandbySatisfied
-            self.lastCellularStandbySatisfied = satisfied
-            self.refreshNetworkKindFromCurrentPath()
-            if let prev, prev != satisfied {
-                self.client.notifyNetworkChange(clearLanAddrs: false)
+        if cellularStandbyMonitor == nil {
+            let monitor = NWPathMonitor(requiredInterfaceType: .cellular)
+            monitor.pathUpdateHandler = { [weak self] path in
+                guard let self, self.cellularStandbyEnabled else { return }
+                let satisfied = (path.status == .satisfied)
+                let prev = self.lastCellularStandbySatisfied
+                self.lastCellularStandbySatisfied = satisfied
+                self.updateCellularInterface(from: path)
+                self.refreshNetworkKindFromCurrentPath()
+                if let prev, prev != satisfied {
+                    self.client.notifyNetworkChange(clearLanAddrs: false)
+                }
             }
+            monitor.start(queue: queue)
+            cellularStandbyMonitor = monitor
         }
-        monitor.start(queue: queue)
-        cellularStandbyMonitor = monitor
+        if cellularStandbyConn == nil,
+           let target = parseUdpRelayHostPort(client.effectiveUdpRelayAddr())
+        {
+            // Bring up the cellular PDP interface (`pdp_ip0`) alongside Wi-Fi so `IP_BOUND_IF` /
+            // `IPV6_BOUND_IF` on the LUMAUDP2 socket has an active routed cellular interface.
+            let params = NWParameters.udp
+            params.requiredInterfaceType = .cellular
+            let conn = NWConnection(host: target.host, port: target.port, using: params)
+            conn.pathUpdateHandler = { [weak self] path in
+                guard let self, self.cellularStandbyEnabled else { return }
+                self.updateCellularInterface(from: path)
+            }
+            conn.stateUpdateHandler = { [weak self, weak conn] state in
+                guard let self, let conn, self.cellularStandbyEnabled else { return }
+                if case .ready = state, let path = conn.currentPath {
+                    self.updateCellularInterface(from: path)
+                }
+            }
+            conn.start(queue: queue)
+            cellularStandbyConn = conn
+        }
+    }
+
+    private func updateCellularInterface(from path: NWPath) {
+        if path.status == .satisfied,
+           let iface = path.availableInterfaces.first(where: { $0.type == .cellular })
+        {
+            let idx = Int64(if_nametoindex(iface.name))
+            if idx > 0 {
+                syncCellularBackupInterface(idx)
+            }
+        } else if path.status != .satisfied {
+            syncCellularBackupInterface(0)
+        }
+    }
+
+    private func syncCellularBackupInterface(_ nextIdx: Int64) {
+        guard nextIdx != boundCellularIfIndex else { return }
+        boundCellularIfIndex = nextIdx
+        client.setCellularBackupInterface(target: nextIdx)
     }
 
     private func stopCellularStandbyMonitor() {
+        cellularStandbyConn?.cancel()
+        cellularStandbyConn = nil
         cellularStandbyMonitor?.cancel()
         cellularStandbyMonitor = nil
         lastCellularStandbySatisfied = nil
+        syncCellularBackupInterface(0)
     }
 
     private func stopBonjourBrowser() {

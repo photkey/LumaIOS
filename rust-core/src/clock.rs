@@ -298,12 +298,15 @@ const LATENCY_BUCKET_UPPER_MS: [u32; LATENCY_BUCKET_COUNT] = [
     160, 192, 256, 384, 512, u32::MAX,
 ];
 
-/// Lock-free 32-bucket atomic end-to-end latency histogram (`display_utc_us - capture_utc_us`).
+/// Lock-free 32-bucket atomic end-to-end latency histogram (`display_utc_us - capture_utc_us`)
+/// with periodic exponential halving every 256 samples so P50/P95 track recent conditions.
 pub struct LatencyHistogram {
     buckets: [AtomicU64; LATENCY_BUCKET_COUNT],
     count: AtomicU64,
     latest_us: AtomicU64,
 }
+
+const LATENCY_DECAY_STRIDE: u64 = 256;
 
 impl Default for LatencyHistogram {
     fn default() -> Self {
@@ -330,7 +333,23 @@ impl LatencyHistogram {
             .unwrap_or(LATENCY_BUCKET_COUNT - 1);
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         self.latest_us.store(latency_us, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Release);
+        let prev = self.count.fetch_add(1, Ordering::Release);
+        if (prev.wrapping_add(1) & (LATENCY_DECAY_STRIDE - 1)) == 0 {
+            for b in &self.buckets {
+                let mut cur = b.load(Ordering::Relaxed);
+                while cur > 0 {
+                    match b.compare_exchange_weak(
+                        cur,
+                        cur >> 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -480,5 +499,17 @@ mod tests {
 
         hist.reset();
         assert_eq!(hist.snapshot().count, 0);
+
+        // Periodic exponential halving every 256 samples decays historical spikes cleanly.
+        for _ in 0..200 {
+            hist.record_us(200_000);
+        }
+        assert!(hist.snapshot().p95_ms >= 192);
+        for _ in 0..1024 {
+            hist.record_us(10_000);
+        }
+        let decayed = hist.snapshot();
+        assert!(decayed.p50_ms <= 12, "p50 should recover: {decayed:?}");
+        assert!(decayed.p95_ms <= 16, "p95 should decay after sustained low latency: {decayed:?}");
     }
 }

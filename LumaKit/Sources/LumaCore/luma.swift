@@ -697,6 +697,12 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     
     func disconnect() 
     
+    /**
+     * Returns the currently effective `LUMAUDP2` UDP relay socket address (`host:port`),
+     * or empty string when UDP relay is disabled or unconfigured.
+     */
+    func effectiveUdpRelayAddr()  -> String
+    
     func endTrack() throws 
     
     func getTelemetry()  -> TelemetrySnapshot
@@ -710,6 +716,12 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     func pushHvccFrame(hvccData: Data, csdAnnexb: Data, nalLenSize: UInt8, captureMonoUs: Int64, isKeyframe: Bool) throws 
     
     func respondBindRequest(requestId: UInt64, accept: Bool) throws 
+    
+    /**
+     * Binds (or unbinds when `target <= 0`) the `LUMAUDP2` UDP relay socket onto the cellular
+     * hot-standby interface (Android `Network.networkHandle` / iOS `if_nametoindex`).
+     */
+    func setCellularBackupInterface(target: Int64) 
     
     /**
      * Sets the Android `Network.networkHandle` (`TRANSPORT_WIFI` / `TRANSPORT_ETHERNET`) used
@@ -854,6 +866,19 @@ open func disconnect()  {try! rustCall() {
 }
 }
     
+    /**
+     * Returns the currently effective `LUMAUDP2` UDP relay socket address (`host:port`),
+     * or empty string when UDP relay is disabled or unconfigured.
+     */
+open func effectiveUdpRelayAddr() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_method_lumamobileclient_effective_udp_relay_addr(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 open func endTrack()throws   {try rustCallWithError(FfiConverterTypeClientError_lift) {
         uniffiCallStatus in
     uniffi_luma_fn_method_lumamobileclient_end_track(
@@ -928,6 +953,19 @@ open func respondBindRequest(requestId: UInt64, accept: Bool)throws   {try rustC
             self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(requestId),
         FfiConverterBool.lower(accept),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Binds (or unbinds when `target <= 0`) the `LUMAUDP2` UDP relay socket onto the cellular
+     * hot-standby interface (Android `Network.networkHandle` / iOS `if_nametoindex`).
+     */
+open func setCellularBackupInterface(target: Int64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_method_lumamobileclient_set_cellular_backup_interface(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(target),uniffiCallStatus
     )
 }
 }
@@ -3393,6 +3431,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_method_lumamobileclient_disconnect() != 59253) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_luma_checksum_method_lumamobileclient_effective_udp_relay_addr() != 30175) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_luma_checksum_method_lumamobileclient_end_track() != 27131) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3412,6 +3453,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_respond_bind_request() != 41581) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_method_lumamobileclient_set_cellular_backup_interface() != 5253) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_set_lan_network_handle() != 1178) {

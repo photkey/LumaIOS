@@ -52,16 +52,6 @@ pub extern "system" fn Java_com_luma_app_LumaApp_nativeInitContext<'local>(
         .into_outcome();
 }
 
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_luma_app_LumaApp_nativeSetLanNetworkHandle<'local>(
-    _env: jni::EnvUnowned<'local>,
-    _cls: jni::objects::JClass<'local>,
-    handle: jni::sys::jlong,
-) {
-    crate::transport_iroh::set_lan_network_handle(handle);
-}
-
 /// Zero-JNA, zero-ByteBuffer-slice direct JNI entry point for Android `MediaCodec` 240fps hot path.
 #[cfg(all(target_os = "android", feature = "mobile-core"))]
 #[unsafe(no_mangle)]
@@ -575,7 +565,7 @@ mod tests {
                         pts_us: (idx as i64) * 16_666,
                         capture_utc_us: 1_700_000_000_000_000 + (idx as i64) * 16_666,
                         flags,
-                        annexb_bytes: bytes,
+                        annexb_bytes: bytes::Bytes::copy_from_slice(bytes),
                     },
                     Some(spec),
                 )

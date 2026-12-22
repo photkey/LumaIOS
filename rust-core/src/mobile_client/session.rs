@@ -1,8 +1,11 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -25,26 +28,43 @@ use crate::mobile_client::spool::{MobileEpochSpool, SpoolAppendOutcome};
 use crate::protocol::{
     ALPN_LTP_V2, BACKFILL_INFLIGHT_DRAIN_MAX_BYTES, BACKFILL_INFLIGHT_STREAMING_MAX_BYTES,
     BIND_CONFIRM_TIMEOUT_SECS, ClientConfig, ClientError, ClientMsg, ColorSpec, DeviceCapabilities,
-    HostMsg, IrohRelayMode, LIVE_MOBILE_RAM_BUDGET_BYTES, LTP_PROTOCOL_VERSION,
-    LinkPathKind, LtpFrameHeader, LumaRoutingMode, MIN_LIVE_ABR_BITRATE_BPS, MODE_LIVE,
-    MODE_RECORD, MODE_STANDBY, MobileConnState, MobileEvent, MobileEventListener, MobileIdentity,
-    MobileNetworkKind, PRIO_BACKFILL, PRIO_CONTROL, PRIO_LIVE_BASE, PRIO_LIVE_ENH, Rotation90,
-    TelemetrySnapshot, ThermalState, TrackBeginParams, TrackStopReason, UNI_STREAM_BACKFILL,
-    UNI_STREAM_CONTROL, annexb_has_parameter_sets, encode_device_code,
-    extract_hevc_tid, format_device_code_short, hvcc_to_annexb_into, is_ctrl_wire_format_error,
-    next_conn_gen, parse_device_code, read_ctrl_msg, validate_hvcc, write_ctrl_msg,
+    HostMsg, IrohRelayMode, LIVE_MOBILE_RAM_BUDGET_BYTES, LTP_FRAME_HEADER_LEN,
+    LTP_PROTOCOL_VERSION, LinkPathKind, LtpFrameHeader, LumaRoutingMode, MIN_LIVE_ABR_BITRATE_BPS,
+    MODE_LIVE, MODE_RECORD, MODE_STANDBY, MobileConnState, MobileEvent, MobileEventListener,
+    MobileIdentity, MobileNetworkKind, PRIO_BACKFILL, PRIO_CONTROL, PRIO_LIVE_BASE, PRIO_LIVE_ENH,
+    Rotation90, TelemetrySnapshot, ThermalState, TrackBeginParams, TrackStopReason,
+    UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, annexb_has_parameter_sets,
+    encode_device_code, extract_hevc_sps_max_sub_layers_minus1, extract_hevc_tid,
+    format_device_code_short, hvcc_to_annexb_into, is_ctrl_wire_format_error, next_conn_gen,
+    parse_device_code, read_ctrl_msg, validate_hvcc, write_ctrl_msg,
 };
 use crate::transport_iroh::{
     EndpointBindOptions, LumaLanTransport, LumaPathSelector, LumaUdpRelayTransport,
     apply_endpoint_relay_map, bind_client_endpoint_with_opts, canonical_socket_addr,
-    encode_lumalan0_addr, encode_lumaudp2_addr, inspect_connection_path, peer_short_id,
-    resolve_relay_map, set_lan_network_handle as set_global_lan_network_handle,
+    current_lan_network_handle, encode_lumalan0_addr, encode_lumaudp2_addr,
+    inspect_connection_path, peer_short_id, resolve_relay_map,
+    set_lan_network_handle as set_global_lan_network_handle,
 };
 
 const INBOUND_SILENCE_WATCHDOG: Duration = Duration::from_secs(12);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
-const PLI_DEBOUNCE: Duration = Duration::from_millis(120);
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const LIVE_SEND_STALL_TIMEOUT: Duration = Duration::from_millis(250);
+const LIVE_IRAP_HARD_STALL_TIMEOUT: Duration = Duration::from_millis(1200);
+const LIVE_ABR_CONGESTION_COOLDOWN: Duration = Duration::from_millis(800);
+const LIVE_ABR_STALL_COOLDOWN: Duration = Duration::from_millis(300);
+const CELLULAR_FAILOVER_STALL_TIMEOUT: Duration = Duration::from_millis(600);
+const CELLULAR_BACKFILL_STALL_TIMEOUT: Duration = Duration::from_millis(800);
+const CELLULAR_FAILOVER_COOLDOWN_US: u64 = 2_000_000;
+const BACKFILL_DRAIN_STREAMS: usize = 4;
+
+#[inline]
+fn compute_live_stall_timeouts(srtt_us: u64) -> (Duration, Duration) {
+    let srtt = Duration::from_micros(srtt_us);
+    let non_irap = LIVE_SEND_STALL_TIMEOUT.max(srtt.saturating_mul(3));
+    let irap = LIVE_IRAP_HARD_STALL_TIMEOUT.max(srtt.saturating_mul(4));
+    (non_irap, irap)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +103,7 @@ struct ActiveTrackState {
     params: TrackBeginParams,
     rotation_90: Rotation90,
     color_spec: ColorSpec,
+    sps_has_sublayers: Option<bool>,
     next_frame_id: u32,
     gop_idr_frame_id: u32,
     base_seq: u32,
@@ -104,7 +125,6 @@ struct IngestInner {
     current_epoch: u64,
     configured_live_bitrate_bps: u32,
     current_bitrate_bps: u32,
-    last_pli_at: Option<Instant>,
     hvcc_scratch: Vec<u8>,
 }
 
@@ -148,7 +168,6 @@ impl MediaIngest {
                 current_epoch: 0,
                 configured_live_bitrate_bps: 0,
                 current_bitrate_bps: 0,
-                last_pli_at: None,
                 hvcc_scratch: Vec::new(),
             }),
         }
@@ -262,6 +281,7 @@ impl MediaIngest {
             params,
             rotation_90,
             color_spec: ColorSpec::default(),
+            sps_has_sublayers: None,
             next_frame_id: 0,
             gop_idr_frame_id: 0,
             base_seq: 0,
@@ -334,7 +354,12 @@ impl MediaIngest {
         capture_mono_us: i64,
         is_keyframe: bool,
     ) -> Result<(), ClientError> {
-        let tid = if is_keyframe {
+        let sps_sublayers_seen = if is_keyframe {
+            extract_hevc_sps_max_sub_layers_minus1(&annexb).map(|m| m > 0)
+        } else {
+            None
+        };
+        let raw_tid = if is_keyframe {
             0
         } else {
             extract_hevc_tid(&annexb)
@@ -347,6 +372,16 @@ impl MediaIngest {
             let (epoch, is_record, header) = {
                 let Some(ref mut tr) = g.active_track else {
                     return Err(ClientError::InvalidState("no active track".into()));
+                };
+                if let Some(has_sublayers) = sps_sublayers_seen {
+                    tr.sps_has_sublayers = Some(has_sublayers);
+                }
+                // Guard against hardware encoders that ignore KEY_TEMPORAL_LAYERING and emit
+                // sps_max_sub_layers_minus1 == 0: force tid = 0 so every P-frame is base_seq checked.
+                let tid = if tr.sps_has_sublayers == Some(false) {
+                    0
+                } else {
+                    raw_tid
                 };
                 let frame_id = tr.next_frame_id;
                 tr.next_frame_id = tr.next_frame_id.wrapping_add(1);
@@ -507,19 +542,8 @@ impl MediaIngest {
         g.live_queue_bytes = kept_bytes;
     }
 
-    fn try_request_keyframe_debounced(&self, epoch: u64) -> bool {
-        let now = Instant::now();
-        {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = g.last_pli_at
-                && now.saturating_duration_since(prev) < PLI_DEBOUNCE
-            {
-                return false;
-            }
-            g.last_pli_at = Some(now);
-        }
+    fn request_keyframe(&self, epoch: u64) {
         self.listener.on_event(MobileEvent::RequestKeyframe { epoch });
-        true
     }
 
     fn apply_abr_bitrate_step(&self, next_bps: u32) -> bool {
@@ -664,6 +688,8 @@ struct SessionShared {
     reconnect_task: Mutex<Option<(u64, JoinHandle<()>)>>,
     presence_task: Mutex<Option<JoinHandle<()>>>,
     mbb_requested: AtomicBool,
+    prefer_udp_relay_once: AtomicBool,
+    last_cellular_failover_mono_us: AtomicU64,
     rt_handle: tokio::runtime::Handle,
 }
 
@@ -757,6 +783,21 @@ impl SessionShared {
         Ok((RelayMode::Custom(map), loopback_only))
     }
 
+    fn effective_udp_relay_token(&self, iroh_relay_mode: IrohRelayMode, rec_token: &str) -> String {
+        if iroh_relay_mode == IrohRelayMode::Disabled {
+            return String::new();
+        }
+        let rec_t = rec_token.trim();
+        if !rec_t.is_empty() {
+            return rec_t.to_string();
+        }
+        let cfg_t = self.config.iroh_relay_token.trim();
+        if !cfg_t.is_empty() {
+            return cfg_t.to_string();
+        }
+        default_relay_token()
+    }
+
     async fn sync_endpoint_relay_policy(&self) {
         let target_map = match self.resolve_effective_relay_map() {
             Ok((m, _)) => m,
@@ -773,11 +814,16 @@ impl SessionShared {
         if let Some(ref rec) = saved_opt {
             self.path_selector.set_routing_mode(rec.routing_mode);
             let udp_addr = self.effective_udp_relay_addr(rec.iroh_relay_mode, &rec.udp_relay_addr);
-            self.udp_relay_transport.set_relay_addr(udp_addr);
+            let udp_token =
+                self.effective_udp_relay_token(rec.iroh_relay_mode, &rec.iroh_relay_token);
+            self.udp_relay_transport
+                .set_relay_config(udp_addr, udp_token);
         } else {
             self.path_selector.set_routing_mode(LumaRoutingMode::Auto);
             let udp_addr = self.effective_udp_relay_addr(IrohRelayMode::Default, "");
-            self.udp_relay_transport.set_relay_addr(udp_addr);
+            let udp_token = self.effective_udp_relay_token(IrohRelayMode::Default, "");
+            self.udp_relay_transport
+                .set_relay_config(udp_addr, udp_token);
         }
 
         let ep_opt = {
@@ -814,13 +860,15 @@ impl SessionShared {
             .clone();
         if let Some(ref rec) = saved_opt {
             self.path_selector.set_routing_mode(rec.routing_mode);
-            self.udp_relay_transport.set_relay_addr(
+            self.udp_relay_transport.set_relay_config(
                 self.effective_udp_relay_addr(rec.iroh_relay_mode, &rec.udp_relay_addr),
+                self.effective_udp_relay_token(rec.iroh_relay_mode, &rec.iroh_relay_token),
             );
         }
 
         let mut custom_transports: Vec<Arc<dyn CustomTransport>> = Vec::new();
         if !self.clear_ip_transports {
+            #[cfg(target_os = "android")]
             custom_transports.push(self.lan_transport.clone());
             custom_transports.push(self.udp_relay_transport.clone());
         }
@@ -902,6 +950,15 @@ impl SessionShared {
     }
 
     fn build_dial_addr(&self, host_id: EndpointId, base_addrs: &[SocketAddr]) -> EndpointAddr {
+        self.build_dial_addr_with_mode(host_id, base_addrs, false)
+    }
+
+    fn build_dial_addr_with_mode(
+        &self,
+        host_id: EndpointId,
+        base_addrs: &[SocketAddr],
+        prefer_udp_relay: bool,
+    ) -> EndpointAddr {
         let mut merged = EndpointAddr::new(host_id);
         let saved_opt = self
             .saved_record
@@ -912,7 +969,7 @@ impl SessionShared {
             .as_ref()
             .is_some_and(|r| r.routing_mode == LumaRoutingMode::ForceRelay);
 
-        if !force_relay && !self.clear_ip_transports {
+        if !force_relay && !prefer_udp_relay && !self.clear_ip_transports {
             let lan_guard = self.lan_addrs.lock().unwrap_or_else(|e| e.into_inner());
             let mut fresh_addrs: Vec<SocketAddr> = Vec::new();
             let mut fresh_ips: Vec<IpAddr> = Vec::new();
@@ -932,19 +989,24 @@ impl SessionShared {
             }
             drop(lan_guard);
 
+            let use_lumalan0 = cfg!(target_os = "android") && current_lan_network_handle() != 0;
             for &sa in base_addrs {
                 if !fresh_ips.contains(&sa.ip()) {
                     merged.addrs.insert(TransportAddr::Ip(sa));
-                    merged
-                        .addrs
-                        .insert(TransportAddr::Custom(encode_lumalan0_addr(sa, 0)));
+                    if use_lumalan0 && is_private_lan_ip(sa.ip()) {
+                        merged
+                            .addrs
+                            .insert(TransportAddr::Custom(encode_lumalan0_addr(sa, 0)));
+                    }
                 }
             }
             for sa in fresh_addrs {
                 merged.addrs.insert(TransportAddr::Ip(sa));
-                merged
-                    .addrs
-                    .insert(TransportAddr::Custom(encode_lumalan0_addr(sa, 0)));
+                if use_lumalan0 && is_private_lan_ip(sa.ip()) {
+                    merged
+                        .addrs
+                        .insert(TransportAddr::Custom(encode_lumalan0_addr(sa, 0)));
+                }
             }
         }
 
@@ -1078,6 +1140,59 @@ impl SessionShared {
         if let Some(handles) = prev {
             close_connection_handles_sync(handles, close_reason);
         }
+    }
+
+    fn can_cellular_fast_failover(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+            && !self.manual_disconnect.load(Ordering::Acquire)
+            && self.udp_relay_transport.cellular_bind_target() > 0
+            && self.udp_relay_transport.relay_addr().is_some()
+            && LinkPathKind::from_u8(self.path_kind.load(Ordering::Acquire))
+                != LinkPathKind::UdpRelay
+            && self
+                .saved_record
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    }
+
+    /// Fast-switches off a stalled or lost non-`UdpRelay` connection onto the pre-warmed 5G
+    /// `LUMAUDP2` transport. Closes the dead connection first so `iroh 1.7.0`'s `RemoteStateActor`
+    /// clears `selected_path = None` and routes the replacement QUIC Initial directly over 5G.
+    fn maybe_trigger_cellular_fast_failover(self: &Arc<Self>, reason: &'static str) -> bool {
+        if !self.can_cellular_fast_failover() {
+            return false;
+        }
+        let now_us = (clock_mono_us().max(0) as u64).max(1);
+        let prev = self.last_cellular_failover_mono_us.load(Ordering::Acquire);
+        if prev != 0 && now_us.saturating_sub(prev) < CELLULAR_FAILOVER_COOLDOWN_US {
+            return false;
+        }
+        if self
+            .last_cellular_failover_mono_us
+            .compare_exchange(prev, now_us, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        info!(
+            reason,
+            "triggering fast 5G LUMAUDP2 failover (replacing stalled non-UDP-relay connection)"
+        );
+        if !self.udp_relay_transport.is_connected() {
+            self.udp_relay_transport.refresh_registration();
+        }
+        self.short_session_backoff_ms.store(0, Ordering::Release);
+        self.prefer_udp_relay_once.store(true, Ordering::Release);
+        self.teardown_session_only_sync(b"cellular_failover");
+        let s = Arc::clone(self);
+        self.rt_handle.spawn(async move {
+            // Brief yield lets iroh RemoteStateActor observe OnClosed and clear selected_path.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawn_reconnect_supervisor_with_backoff(Arc::clone(&s), Duration::ZERO);
+            s.lan_notify.notify_waiters();
+        });
+        true
     }
 
     async fn persist_pairing_record_async(
@@ -1299,9 +1414,27 @@ impl MobileSessionRunner {
             };
             resolve_socket_addr(&raw)
         };
+        let init_udp_token = if let Some(ref rec) = saved_record {
+            if rec.iroh_relay_mode == IrohRelayMode::Disabled {
+                String::new()
+            } else if !rec.iroh_relay_token.trim().is_empty() {
+                rec.iroh_relay_token.trim().to_string()
+            } else if !config.iroh_relay_token.trim().is_empty() {
+                config.iroh_relay_token.trim().to_string()
+            } else {
+                default_relay_token()
+            }
+        } else if config.iroh_relay_url.trim().eq_ignore_ascii_case("disabled") {
+            String::new()
+        } else if !config.iroh_relay_token.trim().is_empty() {
+            config.iroh_relay_token.trim().to_string()
+        } else {
+            default_relay_token()
+        };
         let udp_relay_transport = Arc::new(LumaUdpRelayTransport::new(
             secret_key.clone(),
             init_udp_addr,
+            init_udp_token,
             loopback_only,
         ));
         let init_routing = saved_record
@@ -1355,6 +1488,8 @@ impl MobileSessionRunner {
             reconnect_task: Mutex::new(None),
             presence_task: Mutex::new(None),
             mbb_requested: AtomicBool::new(false),
+            prefer_udp_relay_once: AtomicBool::new(false),
+            last_cellular_failover_mono_us: AtomicU64::new(0),
             rt_handle,
         });
 
@@ -1489,13 +1624,20 @@ impl MobileSessionRunner {
                 .unwrap_or_else(|e| e.into_inner());
             active.as_ref().map(|a| a.ctrl_tx.clone())
         };
-        if let Some(tx) = ctrl_tx_opt {
-            let _ = tx.send(ClientMsg::Unpair {
+        let sent_unpair = if let Some(tx) = ctrl_tx_opt {
+            tx.send(ClientMsg::Unpair {
                 reason: "mobile_unpaired".to_string(),
-            });
-        }
+            })
+            .is_ok()
+        } else {
+            false
+        };
         let shared = Arc::clone(&self.shared);
         self.rt().block_on(async move {
+            if sent_unpair {
+                // Allow ctrl writer task to flush ClientMsg::Unpair onto QUIC before closing.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
             apply_remote_unpair(&shared, "已解除绑定".to_string(), false);
         });
         Ok(())
@@ -1584,6 +1726,24 @@ impl MobileSessionRunner {
         self.shared.lan_notify.notify_waiters();
     }
 
+    pub fn set_cellular_backup_interface(&self, target: i64) {
+        if self
+            .shared
+            .udp_relay_transport
+            .set_cellular_bind_target(target)
+        {
+            self.shared.lan_notify.notify_waiters();
+        }
+    }
+
+    pub fn effective_udp_relay_addr(&self) -> String {
+        self.shared
+            .udp_relay_transport
+            .relay_addr()
+            .map(|sa| sa.to_string())
+            .unwrap_or_default()
+    }
+
     pub fn add_lan_addr(&self, host_endpoint_id: String, socket_addrs_csv: String) {
         let mut parsed = Vec::new();
         for tok in socket_addrs_csv.split(',') {
@@ -1603,10 +1763,7 @@ impl MobileSessionRunner {
                 .insert(host_endpoint_id, parsed);
             self.shared.short_session_backoff_ms.store(0, Ordering::Release);
             let cur_pk = LinkPathKind::from_u8(self.shared.path_kind.load(Ordering::Acquire));
-            if matches!(
-                cur_pk,
-                LinkPathKind::IrohRelay | LinkPathKind::UdpRelay | LinkPathKind::Disconnected
-            ) {
+            if cur_pk != LinkPathKind::Lan {
                 self.shared.mbb_requested.store(true, Ordering::Release);
                 spawn_reconnect_supervisor(Arc::clone(&self.shared));
             }
@@ -1630,6 +1787,9 @@ impl MobileSessionRunner {
             }
             shared.lan_transport.notify_network_change();
             shared.udp_relay_transport.notify_network_change();
+            if clear_lan_addrs {
+                let _ = shared.maybe_trigger_cellular_fast_failover("lan_lost");
+            }
             shared.lan_notify.notify_waiters();
         });
     }
@@ -2022,6 +2182,7 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
     let s = Arc::clone(&shared);
     let task = shared.rt_handle.spawn(async move {
         let mut backoff = initial_backoff;
+        let mut reconnecting_emitted = false;
         loop {
             if s.manual_disconnect.load(Ordering::Acquire) {
                 break;
@@ -2076,7 +2237,9 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 break;
             };
             s.udp_relay_transport.refresh_registration();
-            let dial_addr = s.build_dial_addr(saved.host_endpoint_id, &saved.host_addrs);
+            let prefer_udp_relay = s.prefer_udp_relay_once.swap(false, Ordering::AcqRel);
+            let dial_addr =
+                s.build_dial_addr_with_mode(saved.host_endpoint_id, &saved.host_addrs, prefer_udp_relay);
 
             match tokio::time::timeout(Duration::from_secs(8), ep.connect(dial_addr, ALPN_LTP_V2))
                 .await
@@ -2094,6 +2257,7 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                         }
                     } else {
                         backoff = Duration::from_millis(300);
+                        reconnecting_emitted = false;
                         continue;
                     }
                 }
@@ -2105,10 +2269,31 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 }
             }
 
-            let wait = jitter_duration(backoff);
-            backoff = (backoff * 2).min(Duration::from_secs(15));
+            if !s.connected.load(Ordering::Acquire) && !reconnecting_emitted {
+                reconnecting_emitted = true;
+                s.path_kind
+                    .store(LinkPathKind::Disconnected.to_u8(), Ordering::Release);
+                s.emit_connection_changed(
+                    MobileConnState::Reconnecting,
+                    &saved.assigned_device_id,
+                    &saved.alias,
+                );
+            }
+
+            let wait = if backoff.is_zero() {
+                Duration::from_millis(150)
+            } else {
+                jitter_duration(backoff)
+            };
+            backoff = if backoff.is_zero() {
+                Duration::from_millis(300)
+            } else {
+                (backoff * 2).min(Duration::from_secs(15))
+            };
             tokio::select! {
-                _ = s.lan_notify.notified() => {}
+                _ = s.lan_notify.notified() => {
+                    backoff = Duration::from_millis(300);
+                }
                 _ = tokio::time::sleep(wait) => {}
             }
         }
@@ -2450,7 +2635,12 @@ fn activate_ltp_v2_session(
                         let snap = s.next_telemetry_snapshot();
                         let _ = tx.send(ClientMsg::Telemetry(snap));
                         reg_counter = reg_counter.wrapping_add(1);
-                        if reg_counter.is_multiple_of(80) {
+                        let cellular_needs_warmup = s.udp_relay_transport.cellular_bind_target() > 0
+                            && s.udp_relay_transport.relay_addr().is_some()
+                            && !s.udp_relay_transport.is_connected();
+                        if reg_counter.is_multiple_of(80)
+                            || (cellular_needs_warmup && reg_counter.is_multiple_of(4))
+                        {
                             s.udp_relay_transport.refresh_registration();
                         }
                     }
@@ -2528,7 +2718,7 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
             });
         }
         HostMsg::KeyframeRequest { epoch } => {
-            let _ = shared.ingest.try_request_keyframe_debounced(epoch);
+            shared.ingest.request_keyframe(epoch);
         }
         HostMsg::ArchiveWatermark {
             epoch,
@@ -2557,13 +2747,61 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(mut rec) = saved_opt {
+                let prev_routing_mode = rec.routing_mode;
+                let prev_udp_relay_addr = rec.udp_relay_addr.clone();
                 rec.iroh_relay_mode = iroh_relay_mode;
                 rec.custom_iroh_relay_urls = custom_iroh_relay_urls;
                 rec.iroh_relay_token = iroh_relay_token;
                 rec.udp_relay_addr = udp_relay_addr;
                 rec.routing_mode = routing_mode;
-                if let Ok(true) = shared.persist_pairing_record_async(rec, true).await {
+                if let Ok(true) = shared.persist_pairing_record_async(rec.clone(), true).await {
                     shared.sync_endpoint_relay_policy().await;
+                    let cur_pk = LinkPathKind::from_u8(shared.path_kind.load(Ordering::Acquire));
+                    let udp_changed = prev_udp_relay_addr != rec.udp_relay_addr;
+                    if routing_mode == LumaRoutingMode::ForceRelay
+                        && (prev_routing_mode != LumaRoutingMode::ForceRelay || udp_changed)
+                        && (!matches!(cur_pk, LinkPathKind::UdpRelay | LinkPathKind::IrohRelay)
+                            || udp_changed)
+                    {
+                        info!(
+                            prev_path = ?cur_pk,
+                            "switching active session to ForceRelay via clean relay redial"
+                        );
+                        shared.short_session_backoff_ms.store(0, Ordering::Release);
+                        shared.teardown_session_only_sync(b"routing_policy_change");
+                        let s = Arc::clone(shared);
+                        shared.rt_handle.spawn(async move {
+                            // Ensure LUMAUDP2 RegAck is warmed up so QUIC Initial wins over LUMAUDP2
+                            // instead of falling back to higher-latency TCP iroh-relay.
+                            if s.udp_relay_transport.relay_addr().is_some()
+                                && !s.udp_relay_transport.is_connected()
+                            {
+                                s.udp_relay_transport.refresh_registration();
+                                for _ in 0..8 {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                    if s.udp_relay_transport.is_connected() {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            spawn_reconnect_supervisor_with_backoff(Arc::clone(&s), Duration::ZERO);
+                            s.lan_notify.notify_waiters();
+                        });
+                    } else if routing_mode == LumaRoutingMode::Auto
+                        && prev_routing_mode == LumaRoutingMode::ForceRelay
+                        && cur_pk != LinkPathKind::Lan
+                    {
+                        info!(
+                            prev_path = ?cur_pk,
+                            "switching active session from ForceRelay to Auto via MBB upgrade"
+                        );
+                        shared.short_session_backoff_ms.store(0, Ordering::Release);
+                        shared.mbb_requested.store(true, Ordering::Release);
+                        spawn_reconnect_supervisor_with_backoff(Arc::clone(shared), Duration::ZERO);
+                        shared.lan_notify.notify_waiters();
+                    }
                 }
             }
         }
@@ -2575,9 +2813,172 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
 }
 
 struct InFlightLiveStream {
-    id: u64,
     sent_at: Instant,
+    is_irap: bool,
     stream: SendStream,
+    stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+fn reap_ready_in_flight(in_flight: &mut Vec<InFlightLiveStream>) {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut i = 0;
+    while i < in_flight.len() {
+        if in_flight[i].stopped.as_mut().poll(&mut cx).is_ready() {
+            in_flight.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+async fn wait_any_in_flight_done(in_flight: &mut Vec<InFlightLiveStream>) {
+    if in_flight.is_empty() {
+        std::future::pending::<()>().await;
+    }
+    std::future::poll_fn(|cx| {
+        let mut completed = false;
+        let mut i = 0;
+        while i < in_flight.len() {
+            if in_flight[i].stopped.as_mut().poll(cx).is_ready() {
+                in_flight.swap_remove(i);
+                completed = true;
+            } else {
+                i += 1;
+            }
+        }
+        if completed {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+struct LiveSenderState {
+    in_flight: Vec<InFlightLiveStream>,
+    jump_to_next_irap: bool,
+    last_abr_step_down: Instant,
+    healthy_since: Option<Instant>,
+    last_abr_step_up: Instant,
+}
+
+impl LiveSenderState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            in_flight: Vec::with_capacity(32),
+            jump_to_next_irap: false,
+            last_abr_step_down: now - Duration::from_secs(10),
+            healthy_since: None,
+            last_abr_step_up: now,
+        }
+    }
+
+    fn oldest_sent(&self) -> Option<Instant> {
+        self.in_flight.iter().map(|e| e.sent_at).min()
+    }
+
+    fn oldest_non_irap_sent(&self) -> Option<Instant> {
+        self.in_flight
+            .iter()
+            .filter(|e| !e.is_irap)
+            .map(|e| e.sent_at)
+            .min()
+    }
+
+    fn oldest_irap_sent(&self) -> Option<Instant> {
+        self.in_flight
+            .iter()
+            .filter(|e| e.is_irap)
+            .map(|e| e.sent_at)
+            .min()
+    }
+
+    fn has_in_flight_irap(&self) -> bool {
+        self.in_flight.iter().any(|e| e.is_irap)
+    }
+
+    fn has_stalled_stream(
+        &self,
+        now: Instant,
+        non_irap_timeout: Duration,
+        irap_timeout: Duration,
+    ) -> bool {
+        self.in_flight.iter().any(|e| {
+            let limit = if e.is_irap {
+                irap_timeout
+            } else {
+                non_irap_timeout
+            };
+            now.saturating_duration_since(e.sent_at) >= limit
+        })
+    }
+
+    fn next_stall_deadline(
+        &self,
+        op_started: Instant,
+        op_is_irap: bool,
+        non_irap_timeout: Duration,
+        irap_timeout: Duration,
+    ) -> Instant {
+        let mut deadline = op_started + if op_is_irap { irap_timeout } else { non_irap_timeout };
+        if let Some(t) = self.oldest_non_irap_sent() {
+            deadline = deadline.min(t + non_irap_timeout);
+        }
+        if let Some(t) = self.oldest_irap_sent() {
+            deadline = deadline.min(t + irap_timeout);
+        }
+        deadline
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reset_stalled_streams(
+        &mut self,
+        shared: &SessionShared,
+        active_send: Option<SendStream>,
+        mode: u8,
+        cur_bitrate: u32,
+        now: Instant,
+        non_irap_timeout: Duration,
+        irap_timeout: Duration,
+    ) {
+        self.healthy_since = None;
+        if let Some(mut s) = active_send {
+            let _ = s.reset(0u32.into());
+        }
+        // Protect in-flight IRAP keyframes up to `irap_timeout` so high-RTT / 4-6 Mbps links
+        // never abort keyframes mid-flight and fall into a black-screen livelock.
+        let mut idx = 0;
+        while idx < self.in_flight.len() {
+            let limit = if self.in_flight[idx].is_irap {
+                irap_timeout
+            } else {
+                non_irap_timeout
+            };
+            if now.saturating_duration_since(self.in_flight[idx].sent_at) >= limit {
+                let mut item = self.in_flight.swap_remove(idx);
+                let _ = item.stream.reset(0u32.into());
+            } else {
+                idx += 1;
+            }
+        }
+        shared.ingest.drop_stale_non_irap_live();
+        if mode == MODE_LIVE {
+            if now.saturating_duration_since(self.last_abr_step_down) >= LIVE_ABR_STALL_COOLDOWN {
+                let next_bps = ((u64::from(cur_bitrate) * 7) / 10) as u32;
+                let _ = shared.ingest.apply_abr_bitrate_step(next_bps);
+                self.last_abr_step_down = now;
+            }
+            if !self.has_in_flight_irap() {
+                let ep = shared.ingest.epoch_atomic.load(Ordering::Acquire);
+                shared.ingest.request_keyframe(ep);
+            }
+        } else if mode == MODE_RECORD {
+            self.jump_to_next_irap = true;
+        }
+    }
 }
 
 async fn run_live_sender_loop(
@@ -2585,135 +2986,261 @@ async fn run_live_sender_loop(
     conn: Connection,
     shutdown: CancellationToken,
 ) {
-    let in_flight: Arc<Mutex<Vec<InFlightLiveStream>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut next_stream_seq = 1u64;
-    let mut jump_to_next_irap = false;
-    let mut last_abr_step_down = Instant::now() - Duration::from_secs(10);
-    let mut healthy_since: Option<Instant> = None;
-    let mut last_abr_step_up = Instant::now();
+    let mut state = LiveSenderState::new();
 
     loop {
         if shutdown.is_cancelled() {
             break;
         }
 
+        reap_ready_in_flight(&mut state.in_flight);
         let (mode, cur_bitrate, target_live_bitrate, nominal_fps) =
             shared.ingest.current_and_target_live_bitrate();
         let now = Instant::now();
-        let oldest_age = {
-            let guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .map(|e| now.saturating_duration_since(e.sent_at))
-                .max()
-                .unwrap_or(Duration::ZERO)
-        };
+        let (non_irap_timeout, irap_timeout) =
+            compute_live_stall_timeouts(shared.srtt_us.load(Ordering::Acquire));
+        let oldest_age = state
+            .oldest_sent()
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(Duration::ZERO);
+        if oldest_age >= CELLULAR_FAILOVER_STALL_TIMEOUT
+            && shared.maybe_trigger_cellular_fast_failover("live_stall")
+        {
+            return;
+        }
         let frame_interval_us = 1_000_000u64 / u64::from(nominal_fps.max(1));
-        let skip_enh_thresh = Duration::from_micros(frame_interval_us * 2).max(Duration::from_millis(25));
+        let skip_enh_thresh =
+            Duration::from_micros(frame_interval_us * 2).max(Duration::from_millis(25));
 
-        if oldest_age > Duration::from_millis(250) && mode == MODE_LIVE {
-            healthy_since = None;
-            let to_reset: Vec<InFlightLiveStream> = {
-                let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::take(&mut *guard)
-            };
-            for mut item in to_reset {
-                let _ = item.stream.reset(0u32.into());
-            }
-            shared.ingest.drop_stale_non_irap_live();
-            if now.saturating_duration_since(last_abr_step_down) >= Duration::from_millis(800) {
-                let next_bps = ((u64::from(cur_bitrate) * 7) / 10) as u32;
-                let _ = shared.ingest.apply_abr_bitrate_step(next_bps);
-                last_abr_step_down = now;
-            }
-            let ep = shared.ingest.epoch_atomic.load(Ordering::Acquire);
-            let _ = shared.ingest.try_request_keyframe_debounced(ep);
+        if state.has_stalled_stream(now, non_irap_timeout, irap_timeout) {
+            state.reset_stalled_streams(
+                &shared,
+                None,
+                mode,
+                cur_bitrate,
+                now,
+                non_irap_timeout,
+                irap_timeout,
+            );
         } else if oldest_age > Duration::from_millis(120) {
-            healthy_since = None;
+            state.healthy_since = None;
             if mode == MODE_LIVE {
-                if now.saturating_duration_since(last_abr_step_down) >= Duration::from_millis(800) {
+                if now.saturating_duration_since(state.last_abr_step_down)
+                    >= LIVE_ABR_CONGESTION_COOLDOWN
+                {
                     let next_bps = ((u64::from(cur_bitrate) * 7) / 10) as u32;
                     let _ = shared.ingest.apply_abr_bitrate_step(next_bps);
-                    last_abr_step_down = now;
+                    state.last_abr_step_down = now;
                 }
             } else if mode == MODE_RECORD {
                 // MODE_RECORD keeps full spool bitrate and jumps live preview cursor to next GOP IRAP.
-                jump_to_next_irap = true;
+                state.jump_to_next_irap = true;
             }
         }
 
-        let Some(frame) = shared.ingest.pop_live_frame(jump_to_next_irap) else {
-            // Check smooth recovery when queue is idle and healthy.
-            if mode == MODE_LIVE && oldest_age <= skip_enh_thresh && cur_bitrate < target_live_bitrate {
-                let hs = *healthy_since.get_or_insert(now);
+        let Some(frame) = shared.ingest.pop_live_frame(state.jump_to_next_irap) else {
+            if mode == MODE_LIVE && oldest_age <= skip_enh_thresh && cur_bitrate < target_live_bitrate
+            {
+                let hs = *state.healthy_since.get_or_insert(now);
                 if now.saturating_duration_since(hs) >= Duration::from_secs(2)
-                    && now.saturating_duration_since(last_abr_step_up) >= Duration::from_secs(2)
+                    && now.saturating_duration_since(state.last_abr_step_up) >= Duration::from_secs(2)
                 {
                     let next_bps = ((u64::from(cur_bitrate) * 6) / 5)
                         .min(u64::from(target_live_bitrate)) as u32;
                     let _ = shared.ingest.apply_abr_bitrate_step(next_bps);
-                    last_abr_step_up = now;
+                    state.last_abr_step_up = now;
                 }
             }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                _ = wait_any_in_flight_done(&mut state.in_flight) => continue,
                 _ = shared.ingest.live_notify.notified() => continue,
                 _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
             }
         };
 
-        if frame.header.is_irap() {
-            jump_to_next_irap = false;
+        let frame_is_irap = frame.header.is_irap();
+        if frame_is_irap {
+            state.jump_to_next_irap = false;
         }
         if oldest_age > skip_enh_thresh && frame.header.tid() > 0 {
-            healthy_since = None;
+            state.healthy_since = None;
             continue;
         }
         if oldest_age <= skip_enh_thresh {
-            let hs = *healthy_since.get_or_insert(now);
+            let hs = *state.healthy_since.get_or_insert(now);
             if mode == MODE_LIVE
                 && cur_bitrate < target_live_bitrate
                 && now.saturating_duration_since(hs) >= Duration::from_secs(2)
-                && now.saturating_duration_since(last_abr_step_up) >= Duration::from_secs(2)
+                && now.saturating_duration_since(state.last_abr_step_up) >= Duration::from_secs(2)
             {
                 let next_bps = ((u64::from(cur_bitrate) * 6) / 5)
                     .min(u64::from(target_live_bitrate)) as u32;
                 let _ = shared.ingest.apply_abr_bitrate_step(next_bps);
-                last_abr_step_up = now;
+                state.last_abr_step_up = now;
             }
         }
 
-        let mut send = match conn.open_uni().await {
-            Ok(s) => s,
-            Err(_) => break,
+        // Bound `open_uni()` and `write_all_chunks()` with SRTT-scaled, IRAP-protected deadlines
+        // so QUIC send_window congestion triggers timely non-IRAP resets without aborting keyframes.
+        let op_started = Instant::now();
+        let op_timeout = if frame_is_irap {
+            irap_timeout
+        } else {
+            non_irap_timeout
         };
+        let open_fut = conn.open_uni();
+        tokio::pin!(open_fut);
+        let mut open_failover_checked = false;
+        let mut send = loop {
+            let mut wake_at =
+                state.next_stall_deadline(op_started, frame_is_irap, non_irap_timeout, irap_timeout);
+            if !open_failover_checked && shared.can_cellular_fast_failover() {
+                wake_at = wake_at
+                    .min(state.oldest_sent().unwrap_or(op_started) + CELLULAR_FAILOVER_STALL_TIMEOUT);
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = wait_any_in_flight_done(&mut state.in_flight) => continue,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {
+                    let tick_now = Instant::now();
+                    let stall_age = tick_now
+                        .saturating_duration_since(state.oldest_sent().unwrap_or(op_started));
+                    if !open_failover_checked && stall_age >= CELLULAR_FAILOVER_STALL_TIMEOUT {
+                        open_failover_checked = true;
+                        if shared.maybe_trigger_cellular_fast_failover("live_open_stall") {
+                            return;
+                        }
+                    }
+                    if tick_now.saturating_duration_since(op_started) >= op_timeout {
+                        state.reset_stalled_streams(
+                            &shared,
+                            None,
+                            mode,
+                            cur_bitrate,
+                            tick_now,
+                            non_irap_timeout,
+                            irap_timeout,
+                        );
+                        break None;
+                    }
+                    if state.has_stalled_stream(tick_now, non_irap_timeout, irap_timeout) {
+                        state.reset_stalled_streams(
+                            &shared,
+                            None,
+                            mode,
+                            cur_bitrate,
+                            tick_now,
+                            non_irap_timeout,
+                            irap_timeout,
+                        );
+                    }
+                }
+                res = &mut open_fut => match res {
+                    Ok(s) => break Some(s),
+                    Err(_) => return,
+                },
+            }
+        };
+        let Some(mut send_stream) = send.take() else {
+            continue;
+        };
+
         let prio = if frame.header.tid() == 0 {
             PRIO_LIVE_BASE
         } else {
             PRIO_LIVE_ENH
         };
-        let _ = send.set_incremental(false);
-        let _ = send.set_priority(prio);
-        let wire = frame.header.pack_live_stream_frame(&frame.annexb);
-        if send.write_all(&wire).await.is_err() {
+        let _ = send_stream.set_incremental(false);
+        let _ = send_stream.set_priority(prio);
+
+        // Opt-1: Zero-copy vectored write (`[1B kind=0x02 || 32B header]` + shared `Bytes` annexb).
+        let mut hdr_wire = [0u8; 1 + LTP_FRAME_HEADER_LEN];
+        hdr_wire[0] = UNI_STREAM_LIVE_FRAME;
+        hdr_wire[1..].copy_from_slice(&frame.header.encode());
+        let mut chunks = [Bytes::copy_from_slice(&hdr_wire), frame.annexb.clone()];
+        let mut write_stalled = false;
+        let mut write_failed = false;
+        let mut write_failover_checked = false;
+        {
+            let write_fut = send_stream.write_all_chunks(&mut chunks);
+            tokio::pin!(write_fut);
+            loop {
+                let mut wake_at = state.next_stall_deadline(
+                    op_started,
+                    frame_is_irap,
+                    non_irap_timeout,
+                    irap_timeout,
+                );
+                if !write_failover_checked && shared.can_cellular_fast_failover() {
+                    wake_at = wake_at.min(
+                        state.oldest_sent().unwrap_or(op_started) + CELLULAR_FAILOVER_STALL_TIMEOUT,
+                    );
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = wait_any_in_flight_done(&mut state.in_flight) => continue,
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {
+                        let tick_now = Instant::now();
+                        let stall_age = tick_now
+                            .saturating_duration_since(state.oldest_sent().unwrap_or(op_started));
+                        if !write_failover_checked && stall_age >= CELLULAR_FAILOVER_STALL_TIMEOUT {
+                            write_failover_checked = true;
+                            if shared.maybe_trigger_cellular_fast_failover("live_write_stall") {
+                                return;
+                            }
+                        }
+                        if tick_now.saturating_duration_since(op_started) >= op_timeout {
+                            write_stalled = true;
+                            break;
+                        }
+                        if state.has_stalled_stream(tick_now, non_irap_timeout, irap_timeout) {
+                            state.reset_stalled_streams(
+                                &shared,
+                                None,
+                                mode,
+                                cur_bitrate,
+                                tick_now,
+                                non_irap_timeout,
+                                irap_timeout,
+                            );
+                        }
+                    }
+                    res = &mut write_fut => {
+                        if res.is_err() {
+                            write_failed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if write_stalled {
+            state.reset_stalled_streams(
+                &shared,
+                Some(send_stream),
+                mode,
+                cur_bitrate,
+                Instant::now(),
+                non_irap_timeout,
+                irap_timeout,
+            );
+            continue;
+        }
+        if write_failed {
             break;
         }
-        let _ = send.finish();
+        let _ = send_stream.finish();
 
-        let id = next_stream_seq;
-        next_stream_seq += 1;
         let sent_at = Instant::now();
-        let stopped_fut = send.stopped();
-        in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(InFlightLiveStream { id, sent_at, stream: send });
-
-        let in_flight_c = Arc::clone(&in_flight);
-        tokio::spawn(async move {
-            let _ = stopped_fut.await;
-            let mut guard = in_flight_c.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|entry| entry.id != id);
+        let stopped_fut = send_stream.stopped();
+        state.in_flight.push(InFlightLiveStream {
+            sent_at,
+            is_irap: frame_is_irap,
+            stream: send_stream,
+            stopped: Box::pin(async move {
+                let _ = stopped_fut.await;
+            }),
         });
     }
 }
@@ -2723,10 +3250,12 @@ async fn run_backfill_sender_loop(
     conn: Connection,
     shutdown: CancellationToken,
 ) {
-    let mut stream_opt: Option<SendStream> = None;
+    let mut streams: Vec<SendStream> = Vec::with_capacity(BACKFILL_DRAIN_STREAMS);
+    let mut rr_cursor: usize = 0;
     let mut sent_in_flight: VecDeque<(u64, u32, usize)> = VecDeque::new();
     let mut in_flight_bytes: usize = 0;
     let mut last_acked_snapshot: HashMap<u64, u32> = HashMap::new();
+    let mut last_drain_progress = Instant::now();
 
     loop {
         if shutdown.is_cancelled() {
@@ -2734,29 +3263,50 @@ async fn run_backfill_sender_loop(
         }
 
         // Reclaim in-flight bytes acknowledged via HostMsg::ArchiveWatermark.
-        for summary in shared.spool.summaries() {
+        let summaries = shared.spool.summaries();
+        let mut ack_advanced = false;
+        for summary in &summaries {
             let prev = last_acked_snapshot.get(&summary.epoch).copied().unwrap_or(0);
             if summary.received_watermark > prev || summary.complete {
                 last_acked_snapshot.insert(summary.epoch, summary.received_watermark);
+                ack_advanced = true;
             }
         }
         while let Some(&(ep, fid, sz)) = sent_in_flight.front() {
             let acked = last_acked_snapshot.get(&ep).copied().unwrap_or(0);
-            let still_exists = shared
-                .spool
-                .summaries()
-                .iter()
-                .any(|s| s.epoch == ep && !s.complete);
+            let still_exists = summaries.iter().any(|s| s.epoch == ep && !s.complete);
             if !still_exists || fid < acked {
                 sent_in_flight.pop_front();
                 in_flight_bytes = in_flight_bytes.saturating_sub(sz);
+                ack_advanced = true;
             } else {
                 break;
             }
         }
 
-        let cap = compute_backfill_inflight_cap(&conn, shared.ingest.is_streaming());
+        let is_streaming = shared.ingest.is_streaming();
+        if is_streaming || ack_advanced || in_flight_bytes == 0 {
+            last_drain_progress = Instant::now();
+        }
+        let desired_streams = if is_streaming {
+            1
+        } else {
+            BACKFILL_DRAIN_STREAMS
+        };
+        while streams.len() > desired_streams {
+            if let Some(mut extra) = streams.pop() {
+                let _ = extra.finish();
+            }
+        }
+
+        let cap = compute_backfill_inflight_cap(&conn, is_streaming);
         if in_flight_bytes >= cap {
+            if !is_streaming
+                && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
+                && shared.maybe_trigger_cellular_fast_failover("backfill_watermark_stall")
+            {
+                break;
+            }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = shared.watermark_notify.notified() => continue,
@@ -2767,6 +3317,13 @@ async fn run_backfill_sender_loop(
         let next = match shared.spool.next_backfill_frame() {
             Ok(Some(v)) => v,
             Ok(None) => {
+                if !is_streaming
+                    && in_flight_bytes > 0
+                    && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
+                    && shared.maybe_trigger_cellular_fast_failover("backfill_tail_stall")
+                {
+                    break;
+                }
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = shared.ingest.backfill_notify.notified() => continue,
@@ -2781,36 +3338,60 @@ async fn run_backfill_sender_loop(
         };
 
         let (epoch, frame) = next;
-        let record = match frame.header.pack_backfill_record(&frame.annexb) {
-            Ok(r) => r,
-            Err(_) => continue,
+        let Ok(payload_len) = u32::try_from(frame.annexb.len()) else {
+            continue;
         };
+        let record_len = 4 + LTP_FRAME_HEADER_LEN + frame.annexb.len();
 
-        let stream = match stream_opt {
-            Some(ref mut s) => s,
-            None => {
-                let mut s = match conn.open_uni().await {
-                    Ok(s) => s,
-                    Err(_) => break,
-                };
-                let _ = s.set_incremental(false);
-                let _ = s.set_priority(PRIO_BACKFILL);
-                if s.write_all(&[UNI_STREAM_BACKFILL]).await.is_err() {
-                    break;
-                }
-                stream_opt = Some(s);
-                stream_opt.as_mut().expect("just inserted")
+        while streams.len() < desired_streams {
+            let mut s = match conn.open_uni().await {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let _ = s.set_incremental(false);
+            let _ = s.set_priority(PRIO_BACKFILL);
+            if s.write_all(&[UNI_STREAM_BACKFILL]).await.is_err() {
+                break;
             }
-        };
-
-        if stream.write_all(&record).await.is_err() {
+            streams.push(s);
+        }
+        if streams.is_empty() {
             break;
         }
-        in_flight_bytes += record.len();
-        sent_in_flight.push_back((epoch, frame.header.frame_id, record.len()));
+
+        let slot_idx = rr_cursor % streams.len();
+        rr_cursor = rr_cursor.wrapping_add(1);
+
+        // Opt-1: Zero-copy vectored write (`[4B len || 32B header]` + shared `Bytes` annexb).
+        let mut rec_hdr = [0u8; 4 + LTP_FRAME_HEADER_LEN];
+        rec_hdr[0..4].copy_from_slice(&payload_len.to_le_bytes());
+        rec_hdr[4..].copy_from_slice(&frame.header.with_backfill(true).encode());
+        let mut chunks = [Bytes::copy_from_slice(&rec_hdr), frame.annexb.clone()];
+        let write_ok = if !is_streaming && shared.can_cellular_fast_failover() {
+            match tokio::time::timeout(
+                CELLULAR_BACKFILL_STALL_TIMEOUT,
+                streams[slot_idx].write_all_chunks(&mut chunks),
+            )
+            .await
+            {
+                Ok(Ok(())) => true,
+                Ok(Err(_)) => false,
+                Err(_) => {
+                    let _ = shared.maybe_trigger_cellular_fast_failover("backfill_write_stall");
+                    false
+                }
+            }
+        } else {
+            streams[slot_idx].write_all_chunks(&mut chunks).await.is_ok()
+        };
+        if !write_ok {
+            break;
+        }
+        in_flight_bytes += record_len;
+        sent_in_flight.push_back((epoch, frame.header.frame_id, record_len));
     }
 
-    if let Some(mut s) = stream_opt {
+    for mut s in streams {
         let _ = s.finish();
     }
 }
@@ -2868,8 +3449,11 @@ fn apply_remote_unpair(shared: &Arc<SessionShared>, reason: String, emit_unpaire
 fn close_connection_handles_sync(mut handles: ActiveConnectionHandles, reason: &[u8]) {
     handles.alive.store(false, Ordering::Release);
     handles.shutdown.cancel();
+    let my_id = tokio::task::try_id();
     for task in handles.tasks.drain(..) {
-        task.abort();
+        if my_id != Some(task.id()) {
+            task.abort();
+        }
     }
     handles.conn.close(0u32.into(), reason);
 }
@@ -2924,6 +3508,18 @@ fn collect_conn_ip_addrs(conn: &Connection) -> Vec<SocketAddr> {
         }
     }
     addrs
+}
+
+#[inline]
+fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 fn lan_key_matches_host(key: &str, host_hex: &str, host_code: &str) -> bool {
@@ -3076,6 +3672,85 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_none(),
+        );
+        client.disconnect();
+    }
+
+    #[test]
+    fn live_stall_timeouts_scale_with_srtt_and_protect_irap() {
+        assert_eq!(
+            compute_live_stall_timeouts(2_000),
+            (Duration::from_millis(250), Duration::from_millis(1200))
+        );
+        assert_eq!(
+            compute_live_stall_timeouts(80_000),
+            (Duration::from_millis(250), Duration::from_millis(1200))
+        );
+        assert_eq!(
+            compute_live_stall_timeouts(150_000),
+            (Duration::from_millis(450), Duration::from_millis(1200))
+        );
+        assert_eq!(
+            compute_live_stall_timeouts(400_000),
+            (Duration::from_millis(1200), Duration::from_millis(1600))
+        );
+    }
+
+    #[test]
+    fn effective_udp_relay_addr_and_prefer_udp_relay_failover_dial_addr() {
+        struct NoopListener;
+        impl MobileEventListener for NoopListener {
+            fn on_event(&self, _event: MobileEvent) {}
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = ClientConfig {
+            device_model: "TestPhone".to_string(),
+            os: "iOS".to_string(),
+            os_version: "18.0".to_string(),
+            secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
+            paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
+            spool_dir: dir.path().join("spool").to_string_lossy().into_owned(),
+            ram_budget_bytes: 16 * 1024 * 1024,
+            iroh_relay_url: "disabled".to_string(),
+            iroh_relay_token: "test-tok".to_string(),
+            udp_relay_addr: "127.0.0.1:39411".to_string(),
+        };
+        let client = MobileSessionRunner::new(cfg, Box::new(NoopListener)).expect("mobile client");
+        assert_eq!(client.effective_udp_relay_addr(), "");
+
+        // Explicitly configure a live UDP relay address and verify effective_udp_relay_addr + failover dial.
+        let relay_sa: SocketAddr = "127.0.0.1:39411".parse().unwrap();
+        client
+            .shared
+            .udp_relay_transport
+            .set_relay_config(Some(relay_sa), "test-tok".to_string());
+        assert_eq!(client.effective_udp_relay_addr(), "127.0.0.1:39411");
+
+        let host_id = SecretKey::from_bytes(&[0x77; 32]).public();
+        let lan_sa: SocketAddr = "192.168.1.50:39410".parse().unwrap();
+        let normal_dial = client
+            .shared
+            .build_dial_addr_with_mode(host_id, &[lan_sa], false);
+        assert!(
+            normal_dial.addrs.contains(&TransportAddr::Ip(lan_sa)),
+            "normal dial should include LAN IP"
+        );
+        let failover_dial = client
+            .shared
+            .build_dial_addr_with_mode(host_id, &[lan_sa], true);
+        assert!(
+            !failover_dial.addrs.contains(&TransportAddr::Ip(lan_sa)),
+            "5G failover dial must omit dead LAN IP"
+        );
+        assert!(
+            failover_dial
+                .addrs
+                .contains(&TransportAddr::Custom(encode_lumaudp2_addr(
+                    relay_sa,
+                    peer_short_id(&host_id),
+                ))),
+            "5G failover dial must target LUMAUDP2"
         );
         client.disconnect();
     }

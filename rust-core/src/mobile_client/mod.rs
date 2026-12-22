@@ -163,6 +163,18 @@ impl LumaMobileClient {
         self.runner.set_lan_network_handle(handle);
     }
 
+    /// Binds (or unbinds when `target <= 0`) the `LUMAUDP2` UDP relay socket onto the cellular
+    /// hot-standby interface (Android `Network.networkHandle` / iOS `if_nametoindex`).
+    pub fn set_cellular_backup_interface(&self, target: i64) {
+        self.runner.set_cellular_backup_interface(target);
+    }
+
+    /// Returns the currently effective `LUMAUDP2` UDP relay socket address (`host:port`),
+    /// or empty string when UDP relay is disabled or unconfigured.
+    pub fn effective_udp_relay_addr(&self) -> String {
+        self.runner.effective_udp_relay_addr()
+    }
+
     pub fn add_lan_addr(&self, host_endpoint_id: String, socket_addrs_csv: String) {
         self.runner.add_lan_addr(host_endpoint_id, socket_addrs_csv);
     }

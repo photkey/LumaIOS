@@ -10,24 +10,30 @@ use rustls::pki_types::pem::PemObject;
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const fn non_empty_or(opt: Option<&'static str>, fallback: &'static str) -> &'static str {
+    match opt {
+        Some(v) if !v.is_empty() => v,
+        _ => fallback,
+    }
+}
+
 /// Built-in domestic self-hosted relay defaults (`101.132.79.194`), overridable via
 /// `LUMA_DEFAULT_*` at compile time or `LUMA_*` environment variables at runtime.
-pub const DEFAULT_IROH_RELAY_URL: &str = match option_env!("LUMA_DEFAULT_IROH_RELAY_URL") {
-    Some(v) => v,
-    None => "https://101.132.79.194:3340",
-};
-pub const DEFAULT_UDP_RELAY_ADDR: &str = match option_env!("LUMA_DEFAULT_UDP_RELAY_ADDR") {
-    Some(v) => v,
-    None => "101.132.79.194:39411",
-};
-pub const DEFAULT_RELAY_TOKEN: &str = match option_env!("LUMA_DEFAULT_RELAY_TOKEN") {
-    Some(v) => v,
-    None => "6fee7ba8e591cb099feb2747d6b532364d2f4b6487415276c0608ced0d103a31",
-};
-pub const DEFAULT_RELAY_CA_PEM: &str = match option_env!("LUMA_DEFAULT_RELAY_CA_PEM") {
-    Some(v) => v,
-    None => {
-        "\
+pub const DEFAULT_IROH_RELAY_URL: &str = non_empty_or(
+    option_env!("LUMA_DEFAULT_IROH_RELAY_URL"),
+    "https://101.132.79.194:3340",
+);
+pub const DEFAULT_UDP_RELAY_ADDR: &str = non_empty_or(
+    option_env!("LUMA_DEFAULT_UDP_RELAY_ADDR"),
+    "101.132.79.194:39411",
+);
+pub const DEFAULT_RELAY_TOKEN: &str = non_empty_or(
+    option_env!("LUMA_DEFAULT_RELAY_TOKEN"),
+    "6fee7ba8e591cb099feb2747d6b532364d2f4b6487415276c0608ced0d103a31",
+);
+pub const DEFAULT_RELAY_CA_PEM: &str = non_empty_or(
+    option_env!("LUMA_DEFAULT_RELAY_CA_PEM"),
+    "\
 -----BEGIN CERTIFICATE-----
 MIIBwTCCAWagAwIBAgIUW/wNzXYYgciXFapHfiqw+uIpy/wwCgYIKoZIzj0EAwIw
 LDEbMBkGA1UEAwwSTHVtYSBSZWxheSBSb290IENBMQ0wCwYDVQQKDARMdW1hMB4X
@@ -40,9 +46,8 @@ EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0kAMEYC
 IQD+y8aPSWO4XWVJkqLXmOEr0w27JyrGkht5QbVDamK4QgIhAJuhCKRg7WFmZNrA
 PkMKZh4Xsqx4iHAxYWySLa4nQcKW
 -----END CERTIFICATE-----
-"
-    }
-};
+",
+);
 
 fn env_or_default(var_name: &str, compile_default: &str) -> String {
     if let Ok(val) = std::env::var(var_name) {
@@ -316,5 +321,12 @@ mod tests {
             .expect("valid DEFAULT_RELAY_CA_PEM");
         assert_eq!(certs.len(), 1);
         let _cfg = default_relay_ca_tls_config();
+    }
+
+    #[test]
+    fn non_empty_or_falls_back_on_none_and_empty_string() {
+        assert_eq!(non_empty_or(None, "fallback"), "fallback");
+        assert_eq!(non_empty_or(Some(""), "fallback"), "fallback");
+        assert_eq!(non_empty_or(Some("custom"), "fallback"), "custom");
     }
 }
