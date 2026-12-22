@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::endpoint::transports::{
-    AddrKind, CustomEndpoint, CustomSender, CustomTransport, FourTuple, PathSelection,
-    PathSelectionContext, PathSelectionData, PathSelector, RecvInfo, Transmit,
+    AddrKind, CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
+    PathSelector, RecvInfo, Transmit,
 };
 use iroh::{EndpointId, SecretKey};
 use iroh_base::{CustomAddr, Signature};
@@ -137,10 +137,23 @@ fn apply_android_setsocknetwork_socket(sock: &tokio::net::UdpSocket, net_handle:
     }
 }
 
+#[inline]
+fn send_target_addr(is_v6: bool, canonical_dst: SocketAddr) -> SocketAddr {
+    if !is_v6 {
+        return canonical_dst;
+    }
+    match canonical_dst {
+        SocketAddr::V4(v4) => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        SocketAddr::V6(_) => canonical_dst,
+    }
+}
+
 fn bind_nonblocking_udp(
     loopback_only: bool,
     lan_handle: u64,
-) -> io::Result<(Arc<tokio::net::UdpSocket>, SocketAddr)> {
+) -> io::Result<(Arc<tokio::net::UdpSocket>, SocketAddr, bool)> {
     let (sock, is_v6) = if loopback_only {
         (
             socket2::Socket::new(
@@ -185,40 +198,50 @@ fn bind_nonblocking_udp(
         apply_android_setsocknetwork_socket(&tokio_sock, lan_handle);
     }
     let local_sa = canonical_socket_addr(tokio_sock.local_addr()?);
-    Ok((Arc::new(tokio_sock), local_sa))
+    Ok((Arc::new(tokio_sock), local_sa, is_v6))
 }
 
 #[derive(Debug)]
 struct LanSocketState {
-    socket: RwLock<(Arc<tokio::net::UdpSocket>, u64)>,
+    socket: RwLock<(Arc<tokio::net::UdpSocket>, bool, u64)>,
     local_addrs: Watchable<Vec<CustomAddr>>,
+    recv_waker: Mutex<Option<std::task::Waker>>,
     loopback_only: bool,
 }
 
 impl LanSocketState {
     fn sync_handle_if_needed(&self) {
         let desired = current_lan_network_handle();
-        let current = self.socket.read().unwrap_or_else(|e| e.into_inner()).1;
+        let current = self.socket.read().unwrap_or_else(|e| e.into_inner()).2;
         if desired == current {
             return;
         }
         let sock = Arc::clone(&self.socket.read().unwrap_or_else(|e| e.into_inner()).0);
         apply_android_setsocknetwork_socket(&sock, desired);
-        self.socket.write().unwrap_or_else(|e| e.into_inner()).1 = desired;
+        self.socket.write().unwrap_or_else(|e| e.into_inner()).2 = desired;
     }
 
-    fn current_socket(&self) -> Arc<tokio::net::UdpSocket> {
+    fn current_socket(&self) -> (Arc<tokio::net::UdpSocket>, bool) {
         self.sync_handle_if_needed();
-        Arc::clone(&self.socket.read().unwrap_or_else(|e| e.into_inner()).0)
+        let guard = self.socket.read().unwrap_or_else(|e| e.into_inner());
+        (Arc::clone(&guard.0), guard.1)
     }
 
     fn rebind(&self) -> io::Result<()> {
         let desired = current_lan_network_handle();
-        let (new_sock, local_sa) = bind_nonblocking_udp(self.loopback_only, desired)?;
-        *self.socket.write().unwrap_or_else(|e| e.into_inner()) = (new_sock, desired);
+        let (new_sock, local_sa, is_v6) = bind_nonblocking_udp(self.loopback_only, desired)?;
+        *self.socket.write().unwrap_or_else(|e| e.into_inner()) = (new_sock, is_v6, desired);
         let _ = self
             .local_addrs
             .set(vec![encode_lumalan0_addr(local_sa, desired as u32)]);
+        if let Some(waker) = self
+            .recv_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            waker.wake();
+        }
         Ok(())
     }
 }
@@ -253,11 +276,12 @@ impl LumaLanTransport {
 impl CustomTransport for LumaLanTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
         let handle = current_lan_network_handle();
-        let (sock, local_sa) = bind_nonblocking_udp(self.loopback_only, handle)?;
+        let (sock, local_sa, is_v6) = bind_nonblocking_udp(self.loopback_only, handle)?;
         let custom_local = encode_lumalan0_addr(local_sa, handle as u32);
         let state = Arc::new(LanSocketState {
-            socket: RwLock::new((sock, handle)),
+            socket: RwLock::new((sock, is_v6, handle)),
             local_addrs: Watchable::new(vec![custom_local]),
+            recv_waker: Mutex::new(None),
             loopback_only: self.loopback_only,
         });
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state));
@@ -288,7 +312,14 @@ impl CustomEndpoint for LumaLanEndpoint {
         metas: &mut [noq_udp::RecvMeta],
         recv_infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
-        let sock = self.state.current_socket();
+        // Register the recv waker BEFORE sampling `current_socket` so a concurrent `rebind()` can
+        // never slip between socket acquisition and `Poll::Pending` without waking us.
+        *self
+            .state
+            .recv_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        let (sock, _) = self.state.current_socket();
         let local_custom = self.state.local_addrs.get().into_iter().next();
         let mut count = 0usize;
         while count < bufs.len() {
@@ -329,17 +360,13 @@ struct LumaLanSender {
     state: Arc<LanSocketState>,
 }
 
-impl CustomSender for LumaLanSender {
-    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        decode_lumalan0_addr(addr).is_some()
-    }
-
-    fn poll_send(
+impl LumaLanSender {
+    fn poll_send_chunks(
         &self,
         cx: &mut Context,
         dst: &CustomAddr,
-        _src: Option<&CustomAddr>,
-        transmit: &Transmit<'_>,
+        contents: &[u8],
+        segment_size: Option<usize>,
     ) -> Poll<io::Result<()>> {
         let Some((dst_sa, _)) = decode_lumalan0_addr(dst) else {
             return Poll::Ready(Err(io::Error::new(
@@ -347,13 +374,10 @@ impl CustomSender for LumaLanSender {
                 "invalid LUMALAN0 address",
             )));
         };
-        let dst_sa = canonical_socket_addr(dst_sa);
-        let sock = self.state.current_socket();
-        let seg_size = transmit
-            .segment_size
-            .unwrap_or(transmit.contents.len())
-            .max(1);
-        for chunk in transmit.contents.chunks(seg_size) {
+        let (sock, is_v6) = self.state.current_socket();
+        let dst_sa = send_target_addr(is_v6, canonical_socket_addr(dst_sa));
+        let seg_size = segment_size.unwrap_or(contents.len()).max(1);
+        for chunk in contents.chunks(seg_size) {
             loop {
                 match sock.try_send_to(chunk, dst_sa) {
                     Ok(_) => break,
@@ -369,6 +393,22 @@ impl CustomSender for LumaLanSender {
             }
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl CustomSender for LumaLanSender {
+    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
+        decode_lumalan0_addr(addr).is_some()
+    }
+
+    fn poll_send(
+        &self,
+        cx: &mut Context,
+        dst: &CustomAddr,
+        _src: Option<&CustomAddr>,
+        transmit: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_chunks(cx, dst, transmit.contents, transmit.segment_size)
     }
 }
 
@@ -494,7 +534,7 @@ pub fn decode_lumaudp2_addr(addr: &CustomAddr) -> Option<(SocketAddr, u64)> {
 struct UdpRelayInner {
     secret_key: SecretKey,
     relay_addr: RwLock<Option<SocketAddr>>,
-    socket: RwLock<Option<Arc<tokio::net::UdpSocket>>>,
+    socket: RwLock<Option<(Arc<tokio::net::UdpSocket>, bool)>>,
     local_addrs: Watchable<Vec<CustomAddr>>,
     conn_tag: AtomicU64,
     last_nonce_ms: AtomicU64,
@@ -525,7 +565,7 @@ impl UdpRelayInner {
         let Some(relay_sa) = *self.relay_addr.read().unwrap_or_else(|e| e.into_inner()) else {
             return;
         };
-        let Some(sock) = self
+        let Some((sock, is_v6)) = self
             .socket
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -539,7 +579,12 @@ impl UdpRelayInner {
         self.last_ping_sent_nonce.store(nonce_ms, Ordering::Release);
         self.last_ping_sent_mono_us
             .store(clock_mono_us().max(0) as u64, Ordering::Release);
-        let _ = sock.try_send_to(&pkt, canonical_socket_addr(relay_sa));
+        if let Err(err) =
+            sock.try_send_to(&pkt, send_target_addr(is_v6, canonical_socket_addr(relay_sa)))
+            && err.kind() != io::ErrorKind::WouldBlock
+        {
+            tracing::warn!(%err, "LUMAUDP2 send_register_now try_send_to failed");
+        }
     }
 
     fn send_rebind_now(&self) {
@@ -551,7 +596,7 @@ impl UdpRelayInner {
         let Some(relay_sa) = *self.relay_addr.read().unwrap_or_else(|e| e.into_inner()) else {
             return;
         };
-        let Some(sock) = self
+        let Some((sock, is_v6)) = self
             .socket
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -560,7 +605,12 @@ impl UdpRelayInner {
             return;
         };
         let pkt = encode_lumaudp2_rebind(tag);
-        let _ = sock.try_send_to(&pkt, canonical_socket_addr(relay_sa));
+        if let Err(err) =
+            sock.try_send_to(&pkt, send_target_addr(is_v6, canonical_socket_addr(relay_sa)))
+            && err.kind() != io::ErrorKind::WouldBlock
+        {
+            tracing::warn!(%err, "LUMAUDP2 send_rebind_now try_send_to failed");
+        }
         // Also send a fresh signed RegReq so RTT and session TTL refresh deterministically.
         self.send_register_now();
     }
@@ -665,8 +715,8 @@ impl LumaUdpRelayTransport {
 
 impl CustomTransport for LumaUdpRelayTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
-        let (sock, _) = bind_nonblocking_udp(self.inner.loopback_only, 0)?;
-        *self.inner.socket.write().unwrap_or_else(|e| e.into_inner()) = Some(sock);
+        let (sock, _, is_v6) = bind_nonblocking_udp(self.inner.loopback_only, 0)?;
+        *self.inner.socket.write().unwrap_or_else(|e| e.into_inner()) = Some((sock, is_v6));
         self.inner.send_register_now();
         Ok(Box::new(LumaUdpRelayEndpoint {
             inner: Arc::clone(&self.inner),
@@ -699,7 +749,7 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
         metas: &mut [noq_udp::RecvMeta],
         recv_infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
-        let Some(sock) = self
+        let Some((sock, _)) = self
             .inner
             .socket
             .read()
@@ -785,17 +835,13 @@ struct LumaUdpRelaySender {
     inner: Arc<UdpRelayInner>,
 }
 
-impl CustomSender for LumaUdpRelaySender {
-    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        decode_lumaudp2_addr(addr).is_some()
-    }
-
-    fn poll_send(
+impl LumaUdpRelaySender {
+    fn poll_send_chunks(
         &self,
         cx: &mut Context,
         dst: &CustomAddr,
-        _src: Option<&CustomAddr>,
-        transmit: &Transmit<'_>,
+        contents: &[u8],
+        segment_size: Option<usize>,
     ) -> Poll<io::Result<()>> {
         let Some((relay_sa, dst_short_id)) = decode_lumaudp2_addr(dst) else {
             return Poll::Ready(Err(io::Error::new(
@@ -803,7 +849,7 @@ impl CustomSender for LumaUdpRelaySender {
                 "invalid LUMAUDP2 address",
             )));
         };
-        let Some(sock) = self
+        let Some((sock, is_v6)) = self
             .inner
             .socket
             .read()
@@ -812,13 +858,10 @@ impl CustomSender for LumaUdpRelaySender {
         else {
             return Poll::Ready(Err(io::Error::other("LUMAUDP2 socket not bound")));
         };
-        let relay_sa = canonical_socket_addr(relay_sa);
-        let seg_size = transmit
-            .segment_size
-            .unwrap_or(transmit.contents.len())
-            .max(1);
+        let relay_sa = send_target_addr(is_v6, canonical_socket_addr(relay_sa));
+        let seg_size = segment_size.unwrap_or(contents.len()).max(1);
         let mut pkt = Vec::with_capacity(LUMAUDP2_FWD_HDR_LEN + seg_size);
-        for chunk in transmit.contents.chunks(seg_size) {
+        for chunk in contents.chunks(seg_size) {
             pkt.clear();
             pkt.push(LUMAUDP2_MAGIC);
             pkt.push(LUMAUDP2_MSG_FWD_DATA);
@@ -839,6 +882,22 @@ impl CustomSender for LumaUdpRelaySender {
             }
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl CustomSender for LumaUdpRelaySender {
+    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
+        decode_lumaudp2_addr(addr).is_some()
+    }
+
+    fn poll_send(
+        &self,
+        cx: &mut Context,
+        dst: &CustomAddr,
+        _src: Option<&CustomAddr>,
+        transmit: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_chunks(cx, dst, transmit.contents, transmit.segment_size)
     }
 }
 
@@ -899,8 +958,8 @@ impl LumaPathSelector {
         }
     }
 
-    fn classify_path(addr: &FourTuple, force_relay: bool) -> Option<(PathTier, i128)> {
-        match addr.addr_kind() {
+    fn classify_kind(kind: AddrKind, force_relay: bool) -> Option<(PathTier, i128)> {
+        match kind {
             AddrKind::IpV4 | AddrKind::IpV6 => (!force_relay).then_some((PathTier::Primary, 0)),
             AddrKind::Custom(id) if id == LUMALAN0_TRANSPORT_ID || id == SIM_TRANSPORT_ID => {
                 (!force_relay).then_some((PathTier::Primary, 0))
@@ -913,46 +972,61 @@ impl LumaPathSelector {
         }
     }
 
-    fn sort_key(addr: &FourTuple, rtt: Duration, force_relay: bool) -> Option<(PathTier, i128)> {
-        let (tier, bias_ns) = Self::classify_path(addr, force_relay)?;
+    fn sort_key_kind(kind: AddrKind, rtt: Duration, force_relay: bool) -> Option<(PathTier, i128)> {
+        let (tier, bias_ns) = Self::classify_kind(kind, force_relay)?;
         let biased = (rtt.as_nanos() as i128).saturating_add(bias_ns);
         Some((tier, biased))
+    }
+
+    pub(crate) fn select_candidate<T>(
+        candidates: impl IntoIterator<Item = (T, bool, AddrKind, Duration)>,
+        routing_mode: LumaRoutingMode,
+    ) -> Option<T> {
+        let force_relay = routing_mode == LumaRoutingMode::ForceRelay;
+        let mut best: Option<(T, (PathTier, i128))> = None;
+        let mut current_key: Option<(PathTier, i128)> = None;
+
+        for (item, is_current, kind, rtt) in candidates {
+            let Some(key) = Self::sort_key_kind(kind, rtt, force_relay) else {
+                continue;
+            };
+            if is_current && current_key.is_none_or(|c| key < c) {
+                current_key = Some(key);
+            }
+            if best.as_ref().is_none_or(|(_, b)| key < *b) {
+                best = Some((item, key));
+            }
+        }
+
+        let (best_item, (best_tier, best_biased)) = best?;
+        let Some((current_tier, current_biased)) = current_key else {
+            return Some(best_item);
+        };
+
+        if current_tier != best_tier || best_biased + HYSTERESIS_NS < current_biased {
+            Some(best_item)
+        } else {
+            None
+        }
     }
 }
 
 impl PathSelector for LumaPathSelector {
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
-        let force_relay = self.routing_mode() == LumaRoutingMode::ForceRelay;
-        let current = ctx.current();
-        let mut best: Option<(PathSelectionData<'_>, (PathTier, i128))> = None;
-        let mut current_key: Option<(PathTier, i128)> = None;
-
-        for psd in ctx.paths() {
-            let np = psd.network_path();
-            let Some(stats) = psd.stats() else {
-                continue;
-            };
-            let Some(key) = Self::sort_key(np, stats.rtt, force_relay) else {
-                continue;
-            };
-            if Some(np) == current && current_key.is_none_or(|c| key < c) {
-                current_key = Some(key);
-            }
-            if best.as_ref().is_none_or(|(_, b)| key < *b) {
-                best = Some((psd, key));
-            }
-        }
-
         let mut selection = PathSelection::none();
-        let Some((best_psd, (best_tier, best_biased))) = best else {
-            return selection;
-        };
-        let Some((current_tier, current_biased)) = current_key else {
-            selection.set(&best_psd);
-            return selection;
-        };
-
-        if current_tier != best_tier || best_biased + HYSTERESIS_NS <= current_biased {
+        let current = ctx.current();
+        let picked = Self::select_candidate(
+            ctx.paths().filter_map(|psd| {
+                let (is_current, kind, rtt) = {
+                    let np = psd.network_path();
+                    let stats = psd.stats()?;
+                    (Some(np) == current, np.addr_kind(), stats.rtt)
+                };
+                Some((psd, is_current, kind, rtt))
+            }),
+            self.routing_mode(),
+        );
+        if let Some(best_psd) = picked {
             selection.set(&best_psd);
         }
         selection
@@ -1248,5 +1322,241 @@ impl CustomSender for SimImpairedSender {
             }
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_selector_bias_hysteresis_backup_and_force_relay() {
+        let ms = |v: u64| Duration::from_millis(v);
+
+        // 1. Ip/LUMALAN0 (+0ms) vs LUMAUDP2 (+15ms): LAN at 10ms beats UDP2 at 5ms (biased 20ms)
+        let picked = LumaPathSelector::select_candidate(
+            [
+                ("udp2", true, AddrKind::Custom(LUMAUDP2_TRANSPORT_ID), ms(5)),
+                ("lan", false, AddrKind::Custom(LUMALAN0_TRANSPORT_ID), ms(10)),
+            ],
+            LumaRoutingMode::Auto,
+        );
+        assert_eq!(picked, Some("lan"));
+
+        // UDP2 at 2ms (biased 17ms) beats IpV4 at 25ms (17 + 5 < 25)
+        let picked = LumaPathSelector::select_candidate(
+            [
+                ("ip", true, AddrKind::IpV4, ms(25)),
+                ("udp2", false, AddrKind::Custom(LUMAUDP2_TRANSPORT_ID), ms(2)),
+            ],
+            LumaRoutingMode::Auto,
+        );
+        assert_eq!(picked, Some("udp2"));
+
+        // 2. 5ms hysteresis prevents ping-pong when candidate only improves by <=5ms
+        let no_switch = LumaPathSelector::select_candidate(
+            [
+                ("ip_cur", true, AddrKind::IpV4, ms(14)),
+                ("lan_cand", false, AddrKind::Custom(LUMALAN0_TRANSPORT_ID), ms(10)),
+            ],
+            LumaRoutingMode::Auto,
+        );
+        assert_eq!(no_switch, None);
+        let switch = LumaPathSelector::select_candidate(
+            [
+                ("ip_cur", true, AddrKind::IpV4, ms(16)),
+                ("lan_cand", false, AddrKind::Custom(LUMALAN0_TRANSPORT_ID), ms(10)),
+            ],
+            LumaRoutingMode::Auto,
+        );
+        assert_eq!(switch, Some("lan_cand"));
+
+        // 3. Relay (:3340) is Backup-only: Primary at 80ms still beats Relay at 1ms
+        let keep_primary = LumaPathSelector::select_candidate(
+            [
+                ("relay", true, AddrKind::Relay, ms(1)),
+                ("udp2", false, AddrKind::Custom(LUMAUDP2_TRANSPORT_ID), ms(80)),
+            ],
+            LumaRoutingMode::Auto,
+        );
+        assert_eq!(keep_primary, Some("udp2"));
+
+        // Relay used only when no primary exists
+        let fallback_relay = LumaPathSelector::select_candidate(
+            [("relay", false, AddrKind::Relay, ms(25))],
+            LumaRoutingMode::Auto,
+        );
+        assert_eq!(fallback_relay, Some("relay"));
+
+        // 4. ForceRelay suppresses Ip/LUMALAN0 and keeps/switches to LUMAUDP2 or Relay
+        let forced = LumaPathSelector::select_candidate(
+            [
+                ("ip", true, AddrKind::IpV4, ms(1)),
+                ("lan", false, AddrKind::Custom(LUMALAN0_TRANSPORT_ID), ms(1)),
+                ("udp2", false, AddrKind::Custom(LUMAUDP2_TRANSPORT_ID), ms(30)),
+                ("relay", false, AddrKind::Relay, ms(15)),
+            ],
+            LumaRoutingMode::ForceRelay,
+        );
+        assert_eq!(forced, Some("udp2"));
+
+        let forced_relay_only = LumaPathSelector::select_candidate(
+            [
+                ("lan", true, AddrKind::Custom(LUMALAN0_TRANSPORT_ID), ms(1)),
+                ("relay", false, AddrKind::Relay, ms(15)),
+            ],
+            LumaRoutingMode::ForceRelay,
+        );
+        assert_eq!(forced_relay_only, Some("relay"));
+    }
+
+    #[tokio::test]
+    async fn dual_stack_non_loopback_lan_and_udp_relay_send_to_ipv4_loopback() {
+        // Bind a plain IPv4 listener on 127.0.0.1 and verify dual-stack (loopback_only: false)
+        // LumaLanTransport + LumaUdpRelayTransport send & receive against 127.0.0.1 cleanly.
+        let echo_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_sa = echo_sock.local_addr().unwrap();
+
+        let lan = LumaLanTransport::new(false);
+        let mut lan_ep = lan.bind().unwrap();
+        let lan_sender = LumaLanSender {
+            state: Arc::clone(
+                lan.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .unwrap(),
+            ),
+        };
+        let lan_dst = encode_lumalan0_addr(echo_sa, 0);
+        std::future::poll_fn(|cx| {
+            lan_sender.poll_send_chunks(cx, &lan_dst, b"lumalan0_dualstack_ok", None)
+        })
+        .await
+        .expect("dual-stack LUMALAN0 poll_send to 127.0.0.1 must succeed");
+
+        let mut rx_buf = [0u8; 64];
+        let (n, peer_sa) = echo_sock.recv_from(&mut rx_buf).await.unwrap();
+        assert_eq!(&rx_buf[..n], b"lumalan0_dualstack_ok");
+        echo_sock.send_to(b"lumalan0_pong", peer_sa).await.unwrap();
+
+        // Also test rebind waker wakeup + receiving reply
+        let mut storage = vec![0u8; 128];
+        let mut metas = [noq_udp::RecvMeta::default()];
+        let mut infos = [RecvInfo::new(lan_dst.clone(), None)];
+        let got_n = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut slice = [IoSliceMut::new(&mut storage)];
+                lan_ep.poll_recv(cx, &mut slice, &mut metas, &mut infos)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got_n, 1);
+        assert_eq!(&storage[..metas[0].len], b"lumalan0_pong");
+
+        // Verify rebind wakes a pending LumaLanEndpoint::poll_recv
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_c = Arc::clone(&woken);
+        let rebind_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            lan.notify_network_change();
+        });
+        let mut seen_pending = false;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut slice = [IoSliceMut::new(&mut storage)];
+                let p = lan_ep.poll_recv(cx, &mut slice, &mut metas, &mut infos);
+                if p.is_pending() {
+                    if !seen_pending {
+                        seen_pending = true;
+                        Poll::Pending
+                    } else {
+                        woken_c.store(true, Ordering::Release);
+                        Poll::Ready(())
+                    }
+                } else {
+                    woken_c.store(true, Ordering::Release);
+                    Poll::Ready(())
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        rebind_task.await.unwrap();
+        assert!(woken.load(Ordering::Acquire));
+
+        // Dual-stack LUMAUDP2 send/recv targeting 127.0.0.1 (RegReq, FwdData, Rebind)
+        let mock_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_sa = mock_relay.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
+            let req = decode_lumaudp2_reg_req(&buf[..n]).unwrap();
+            let ack = encode_lumaudp2_reg_ack(0xAABB_CCDD, req.nonce_ms);
+            mock_relay.send_to(&ack, peer).await.unwrap();
+
+            // Verify FwdData and Rebind sent over dual-stack socket to 127.0.0.1
+            let mut saw_fwd = false;
+            let mut saw_rebind = false;
+            for _ in 0..4 {
+                let (n, _) = mock_relay.recv_from(&mut buf).await.unwrap();
+                if n >= 2 && buf[0] == LUMAUDP2_MAGIC {
+                    if buf[1] == LUMAUDP2_MSG_FWD_DATA {
+                        assert_eq!(&buf[LUMAUDP2_FWD_HDR_LEN..n], b"lumaudp2_fwd_ok");
+                        saw_fwd = true;
+                    } else if buf[1] == LUMAUDP2_MSG_REBIND {
+                        assert_eq!(decode_lumaudp2_rebind(&buf[..n]), Some(0xAABB_CCDD));
+                        saw_rebind = true;
+                    }
+                }
+                if saw_fwd && saw_rebind {
+                    break;
+                }
+            }
+            assert!(saw_fwd && saw_rebind);
+        });
+        let sk = SecretKey::from_bytes(&[0x7Au8; 32]);
+        let udp_tr = LumaUdpRelayTransport::new(sk, Some(mock_sa), false);
+        let mut udp_ep = udp_tr.bind().unwrap();
+        let udp_dst = encode_lumaudp2_addr(mock_sa, 0x1122);
+        let mut udp_infos = [RecvInfo::new(udp_dst.clone(), None)];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut retry = tokio::time::interval(Duration::from_millis(25));
+            retry.tick().await;
+            loop {
+                tokio::select! {
+                    _ = std::future::poll_fn(|cx| {
+                        let mut slice = [IoSliceMut::new(&mut storage)];
+                        let _ = udp_ep.poll_recv(cx, &mut slice, &mut metas, &mut udp_infos);
+                        if udp_tr.is_connected() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }) => break,
+                    _ = retry.tick() => {
+                        udp_tr.refresh_registration();
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(udp_tr.is_connected());
+
+        let udp_sender = LumaUdpRelaySender {
+            inner: Arc::clone(&udp_tr.inner),
+        };
+        std::future::poll_fn(|cx| {
+            udp_sender.poll_send_chunks(cx, &udp_dst, b"lumaudp2_fwd_ok", None)
+        })
+        .await
+        .expect("dual-stack LUMAUDP2 FwdData to 127.0.0.1 must succeed");
+        udp_tr.notify_network_change();
+        relay_task.await.unwrap();
     }
 }

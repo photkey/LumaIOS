@@ -430,7 +430,10 @@ impl MediaIngest {
         };
 
         if notify_storage_full {
-            let total_frames = self.spool.seal_epoch(epoch).unwrap_or(header.frame_id);
+            let total_frames = self
+                .spool
+                .seal_epoch_with_reason(epoch, TrackStopReason::StorageFull)
+                .unwrap_or(header.frame_id);
             self.send_ctrl(ClientMsg::TrackEnded {
                 epoch,
                 total_frames,
@@ -2296,7 +2299,9 @@ fn activate_ltp_v2_session(
                 }
             }
             let _ = ctrl_send.finish();
-            c.close(0u32.into(), b"ctrl_writer_ended");
+            if !tok.is_cancelled() {
+                c.close(0u32.into(), b"ctrl_writer_ended");
+            }
             let _ = s;
         })
     };
@@ -2339,7 +2344,9 @@ fn activate_ltp_v2_session(
                 }
             }
             alive_flag.store(false, Ordering::Release);
-            c.close(0u32.into(), b"ctrl_reader_ended");
+            if !tok.is_cancelled() {
+                c.close(0u32.into(), b"ctrl_reader_ended");
+            }
             s.clear_active_conn_if_gen(conn_gen);
 
             let cur_gen = s.active_session_gen.load(Ordering::Acquire);
@@ -2473,16 +2480,12 @@ fn activate_ltp_v2_session(
         let mut active_guard = shared.active_conn.lock().unwrap_or_else(|e| e.into_inner());
         active_guard.replace(new_handles)
     };
-    for summary in shared.spool.summaries() {
-        if let Some(total_frames) = summary.total_frames
-            && !summary.complete
-        {
-            shared.ingest.send_ctrl(ClientMsg::TrackEnded {
-                epoch: summary.epoch,
-                total_frames,
-                stop_reason: TrackStopReason::Normal,
-            });
-        }
+    for (epoch, total_frames, stop_reason) in shared.spool.sealed_pending_stops() {
+        shared.ingest.send_ctrl(ClientMsg::TrackEnded {
+            epoch,
+            total_frames,
+            stop_reason,
+        });
     }
     if let Some(old) = old_opt {
         shared.rt_handle.spawn(async move {
@@ -2872,13 +2875,14 @@ fn close_connection_handles_sync(mut handles: ActiveConnectionHandles, reason: &
 }
 
 async fn close_connection_handles_mbb_async(mut handles: ActiveConnectionHandles, reason: &[u8]) {
-    // Allow brief 500ms drain window for in-flight live/backfill uni streams before closing old link.
-    tokio::time::sleep(MBB_OLD_DRAIN_TIMEOUT).await;
+    // Stop old control/media/backfill/telemetry tasks IMMEDIATELY so they cannot race with the
+    // newly activated session, while leaving the QUIC connection open 500ms to drain queued uni streams.
     handles.alive.store(false, Ordering::Release);
     handles.shutdown.cancel();
     for task in handles.tasks.drain(..) {
         task.abort();
     }
+    tokio::time::sleep(MBB_OLD_DRAIN_TIMEOUT).await;
     handles.conn.close(0u32.into(), reason);
 }
 

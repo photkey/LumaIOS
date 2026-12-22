@@ -10,7 +10,7 @@ use bytes::Bytes;
 
 use crate::protocol::{
     EpochSpoolSummary, LTP_FRAME_HEADER_LEN, LtpFrameHeader, MIN_SPOOL_FREE_BYTES,
-    MOBILE_HOT_TAIL_RING_BYTES,
+    MOBILE_HOT_TAIL_RING_BYTES, TrackStopReason,
 };
 
 #[derive(Debug, Clone)]
@@ -36,6 +36,7 @@ struct EpochSpool {
     acked_contiguous: u32,
     next_backfill_id: u32,
     sealed_total_frames: Option<u32>,
+    stop_reason: TrackStopReason,
     complete: bool,
     last_space_check: Option<Instant>,
 }
@@ -63,6 +64,7 @@ impl EpochSpool {
             acked_contiguous: 0,
             next_backfill_id: 0,
             sealed_total_frames: None,
+            stop_reason: TrackStopReason::Normal,
             complete: false,
             last_space_check: Some(Instant::now()),
         })
@@ -281,6 +283,7 @@ impl MobileEpochSpool {
             sp.last_space_check = Some(Instant::now());
             if !self.has_sufficient_storage() {
                 sp.sealed_total_frames = Some(sp.entries.len() as u32);
+                sp.stop_reason = TrackStopReason::StorageFull;
                 return Ok(SpoolAppendOutcome::StorageFull);
             }
         }
@@ -289,10 +292,15 @@ impl MobileEpochSpool {
     }
 
     pub fn seal_epoch(&self, epoch: u64) -> Option<u32> {
+        self.seal_epoch_with_reason(epoch, TrackStopReason::Normal)
+    }
+
+    pub fn seal_epoch_with_reason(&self, epoch: u64, reason: TrackStopReason) -> Option<u32> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let sp = guard.get_mut(&epoch)?;
         let total = sp.entries.len() as u32;
         sp.sealed_total_frames = Some(total);
+        sp.stop_reason = reason;
         Some(total)
     }
 
@@ -388,6 +396,22 @@ impl MobileEpochSpool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = guard.values().map(EpochSpool::summary).collect();
         out.sort_by_key(|s| s.epoch);
+        out
+    }
+
+    pub fn sealed_pending_stops(&self) -> Vec<(u64, u32, TrackStopReason)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<_> = guard
+            .values()
+            .filter_map(|sp| {
+                if sp.complete {
+                    return None;
+                }
+                sp.sealed_total_frames
+                    .map(|total| (sp.epoch, total, sp.stop_reason))
+            })
+            .collect();
+        out.sort_by_key(|(ep, _, _)| *ep);
         out
     }
 
@@ -552,5 +576,25 @@ mod tests {
         spool.set_free_space_override(Some(500 << 20));
         assert!(!spool.begin_epoch(9).expect("begin check"));
         assert!(!spool.spool_file_exists(9));
+
+        spool.set_free_space_override(Some(1024 << 20));
+        assert!(spool.begin_epoch(10).expect("begin 10"));
+        assert_eq!(
+            spool
+                .append_frame(10, mk_hdr(10, 0), Bytes::from_static(&[1, 2, 3]))
+                .expect("append 0"),
+            SpoolAppendOutcome::Appended
+        );
+        spool.set_free_space_override(Some(256 << 20));
+        assert_eq!(
+            spool
+                .append_frame(10, mk_hdr(10, 1), Bytes::from_static(&[4, 5, 6]))
+                .expect("append 1"),
+            SpoolAppendOutcome::StorageFull
+        );
+        assert_eq!(
+            spool.sealed_pending_stops(),
+            vec![(10, 1, TrackStopReason::StorageFull)]
+        );
     }
 }

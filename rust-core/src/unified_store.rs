@@ -228,7 +228,12 @@ impl DeviceTrack {
     }
 }
 
-type PendingTrackHints = HashMap<String, (Option<u32>, Option<bool>)>;
+#[derive(Debug, Clone, Copy, Default)]
+struct PendingTrackHint {
+    expected_total_groups: Option<u32>,
+    track_finished: bool,
+    last_progress_mono_ms: u64,
+}
 
 pub struct UnifiedSessionStore {
     session_id: String,
@@ -236,7 +241,7 @@ pub struct UnifiedSessionStore {
     global_hot_ram_limit: usize,
     per_track_hot_limit: usize,
     tracks: RwLock<HashMap<String, Arc<DeviceTrack>>>,
-    pending_hints: Mutex<PendingTrackHints>,
+    pending_hints: Mutex<HashMap<String, PendingTrackHint>>,
 }
 
 impl UnifiedSessionStore {
@@ -267,8 +272,10 @@ impl UnifiedSessionStore {
 
     /// Clears a single device's buffered track (used when a camera reconnects fresh in `MODE_LIVE`).
     pub fn reset_device_track(&self, device_id: &str) {
-        self.tracks
-            .write()
+        let mut tracks = self.tracks.write().unwrap_or_else(|e| e.into_inner());
+        tracks.remove(device_id);
+        self.pending_hints
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(device_id);
     }
@@ -300,12 +307,15 @@ impl UnifiedSessionStore {
         {
             let mut idx = entry.index.write().unwrap_or_else(|e| e.into_inner());
             idx.spec = spec;
-            if let Some((exp, fin)) = pending {
-                if let Some(v) = exp {
+            if let Some(hint) = pending {
+                if let Some(v) = hint.expected_total_groups {
                     idx.expected_total_frames = Some(v);
                 }
-                if let Some(v) = fin {
-                    idx.track_finished = v;
+                if hint.track_finished {
+                    idx.track_finished = true;
+                }
+                if hint.last_progress_mono_ms > idx.last_progress_mono_ms {
+                    idx.last_progress_mono_ms = hint.last_progress_mono_ms;
                 }
             }
         }
@@ -330,7 +340,11 @@ impl UnifiedSessionStore {
         expected_total_frames: Option<u32>,
         track_finished: Option<bool>,
     ) {
-        if let Some(track) = self.get_track(device_id) {
+        let now_ms = (clock_mono_us() / 1000).max(0) as u64;
+        // Acquire `tracks` before `pending_hints` (matching `get_or_create_track` lock order)
+        // so hints can never be lost or reordered around track creation.
+        let tracks = self.tracks.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(track) = tracks.get(device_id) {
             let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
             if let Some(v) = expected_total_frames {
                 idx.expected_total_frames = Some(v);
@@ -338,19 +352,20 @@ impl UnifiedSessionStore {
             if let Some(v) = track_finished {
                 idx.track_finished = v;
             }
-            idx.last_progress_mono_ms = (clock_mono_us() / 1000).max(0) as u64;
+            idx.last_progress_mono_ms = now_ms;
         } else {
             let mut hints = self
                 .pending_hints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let entry = hints.entry(device_id.to_string()).or_insert((None, None));
+            let entry = hints.entry(device_id.to_string()).or_default();
             if expected_total_frames.is_some() {
-                entry.0 = expected_total_frames;
+                entry.expected_total_groups = expected_total_frames;
             }
-            if track_finished.is_some() {
-                entry.1 = track_finished;
+            if let Some(v) = track_finished {
+                entry.track_finished = v;
             }
+            entry.last_progress_mono_ms = now_ms;
         }
     }
 
@@ -516,15 +531,19 @@ impl SessionStoreReader for UnifiedSessionStore {
     }
 
     fn device_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .tracks
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        ids.sort();
-        ids
+        let tracks = self.tracks.read().unwrap_or_else(|e| e.into_inner());
+        let hints = self
+            .pending_hints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ids = BTreeSet::new();
+        for k in tracks.keys() {
+            ids.insert(k.clone());
+        }
+        for k in hints.keys() {
+            ids.insert(k.clone());
+        }
+        ids.into_iter().collect()
     }
 
     fn track_spec(&self, device_id: &str) -> Option<TrackSpec> {
@@ -678,14 +697,29 @@ impl SessionStoreReader for UnifiedSessionStore {
     }
 
     fn drain_progress(&self, device_id: &str) -> TrackDrainProgress {
-        self.get_track(device_id)
-            .map(|t| {
-                t.index
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drain_progress_snapshot()
-            })
-            .unwrap_or_default()
+        let tracks = self.tracks.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = tracks.get(device_id) {
+            return t
+                .index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain_progress_snapshot();
+        }
+        let hints = self
+            .pending_hints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hint) = hints.get(device_id) {
+            return TrackDrainProgress {
+                received_groups: 0,
+                expected_total_groups: hint.expected_total_groups,
+                contiguous_frames: 0,
+                total_received_frames: 0,
+                last_progress_mono_ms: hint.last_progress_mono_ms,
+                track_finished: hint.track_finished,
+            };
+        }
+        TrackDrainProgress::default()
     }
 
     fn hot_ram_bytes(&self) -> usize {
@@ -803,6 +837,7 @@ impl SessionStoreReader for UnifiedSessionStore {
             cancel,
         )?;
 
+        let _write_guard = track.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
         if cancel.load(Ordering::Acquire) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -836,12 +871,12 @@ impl SessionStoreReader for UnifiedSessionStore {
             .frames
             .values()
             .all(|s| matches!(s.storage, FrameStorage::MmapMp4 { .. }));
-        drop(idx);
-
         if all_mmap {
             *track.temp_file.write().unwrap_or_else(|e| e.into_inner()) = None;
             track.temp_file_len.store(0, Ordering::Release);
         }
+        drop(idx);
+        drop(_write_guard);
         Ok((mp4_filename, mapped_bytes))
     }
 }
@@ -1047,5 +1082,44 @@ mod tests {
         assert_eq!(meta.frame_id, 7);
         assert_eq!(got_spec.color_spec, spec.color_spec);
         assert_eq!(bytes.as_ref(), &[0, 0, 0, 1, 0x26]);
+    }
+
+    #[test]
+    fn early_progress_hint_surfaces_in_device_ids_and_drain_progress() {
+        let store = UnifiedSessionStore::new("s-early-hint", 1);
+        store.set_track_progress_hint("cam-offline", Some(1), Some(true));
+
+        assert_eq!(store.device_ids(), vec!["cam-offline".to_string()]);
+        let early = store.drain_progress("cam-offline");
+        assert_eq!(early.expected_total_groups, Some(1));
+        assert!(early.track_finished);
+        assert_eq!(early.contiguous_frames, 0);
+        assert!(early.last_progress_mono_ms > 0);
+
+        // Once frame 0 arrives, hint transitions seamlessly onto the track index without duplication.
+        store
+            .append_frame(
+                IngestFrame {
+                    device_id: "cam-offline",
+                    group_key: 0,
+                    frame_id: 0,
+                    gop_idr_frame_id: 0,
+                    pts_us: 0,
+                    capture_utc_us: 1_000,
+                    flags: FLAG_KEYFRAME,
+                    annexb_bytes: &[0, 0, 0, 1, 0x26],
+                },
+                Some(test_spec()),
+            )
+            .expect("append frame 0");
+        assert_eq!(store.device_ids(), vec!["cam-offline".to_string()]);
+        let after = store.drain_progress("cam-offline");
+        assert_eq!(after.expected_total_groups, Some(1));
+        assert!(after.track_finished);
+        assert_eq!(after.contiguous_frames, 1);
+        assert_eq!(after.total_received_frames, 1);
+
+        store.reset_device_track("cam-offline");
+        assert!(store.device_ids().is_empty());
     }
 }
