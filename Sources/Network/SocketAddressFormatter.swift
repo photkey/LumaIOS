@@ -10,17 +10,7 @@ enum ResolvedNetworkAccess: UInt8, Equatable, Sendable {
     case cellular3g = 5
 }
 
-func resolveNetworkAccess(
-    satisfied: Bool,
-    usesWiredEthernet: Bool,
-    usesWifi: Bool,
-    usesCellular: Bool,
-    radioAccessTechnology: String?
-) -> ResolvedNetworkAccess {
-    guard satisfied else { return .unknown }
-    if usesWiredEthernet { return .ethernet }
-    if usesWifi { return .wifi }
-    guard usesCellular else { return .unknown }
+private func resolveCellularRadioAccess(_ radioAccessTechnology: String?) -> ResolvedNetworkAccess {
     switch radioAccessTechnology {
     case "CTRadioAccessTechnologyNR", "CTRadioAccessTechnologyNRNSA":
         return .cellular5g
@@ -37,6 +27,24 @@ func resolveNetworkAccess(
     default:
         return .unknown
     }
+}
+
+func resolveNetworkAccess(
+    satisfied: Bool,
+    usesWiredEthernet: Bool,
+    usesWifi: Bool,
+    usesCellular: Bool,
+    radioAccessTechnology: String?,
+    usingCellularBackupRelay: Bool = false
+) -> ResolvedNetworkAccess {
+    if usingCellularBackupRelay {
+        return resolveCellularRadioAccess(radioAccessTechnology)
+    }
+    guard satisfied else { return .unknown }
+    if usesWiredEthernet { return .ethernet }
+    if usesWifi { return .wifi }
+    guard usesCellular else { return .unknown }
+    return resolveCellularRadioAccess(radioAccessTechnology)
 }
 
 func shouldBrowseLanService(

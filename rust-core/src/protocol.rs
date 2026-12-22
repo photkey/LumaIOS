@@ -197,16 +197,6 @@ impl LtpFrameHeader {
         })
     }
 
-    /// Packs `[1B kind=0x02][32B LtpFrameHeader][Annex-B]` for a single live media uni stream.
-    #[inline]
-    pub fn pack_live_stream_frame(&self, annexb: &[u8]) -> Bytes {
-        let mut out = BytesMut::with_capacity(1 + LTP_FRAME_HEADER_LEN + annexb.len());
-        out.put_u8(UNI_STREAM_LIVE_FRAME);
-        out.put_slice(&self.encode());
-        out.put_slice(annexb);
-        out.freeze()
-    }
-
     /// Packs `[32B LtpFrameHeader][Annex-B]` (for spool or zero-copy unpack testing).
     #[inline]
     pub fn pack_frame(&self, annexb: &[u8]) -> Bytes {
@@ -214,18 +204,6 @@ impl LtpFrameHeader {
         out.put_slice(&self.encode());
         out.put_slice(annexb);
         out.freeze()
-    }
-
-    /// Packs `[4B u32 LE payload_len][32B LtpFrameHeader][Annex-B]` for backfill uni streams.
-    #[inline]
-    pub fn pack_backfill_record(&self, annexb: &[u8]) -> Result<Bytes, String> {
-        let payload_len =
-            u32::try_from(annexb.len()).map_err(|_| "frame payload exceeds u32".to_string())?;
-        let mut out = BytesMut::with_capacity(4 + LTP_FRAME_HEADER_LEN + annexb.len());
-        out.put_u32_le(payload_len);
-        out.put_slice(&self.with_backfill(true).encode());
-        out.put_slice(annexb);
-        Ok(out.freeze())
     }
 
     /// Zero-copy unpack of `[32B LtpFrameHeader][Annex-B]`.
@@ -1248,7 +1226,7 @@ pub struct FrameMeta {
 impl FrameMeta {
     #[inline]
     pub fn is_idr(&self) -> bool {
-        (self.flags & FLAG_KEYFRAME) != 0 || self.frame_id == self.gop_idr_frame_id
+        (self.flags & FLAG_KEYFRAME) != 0
     }
 }
 
@@ -1443,6 +1421,11 @@ pub enum NetHostEvent {
         alias: String,
         epoch: u64,
     },
+    HostStorageError {
+        session_id: String,
+        epoch: u64,
+        reason: String,
+    },
     PairedStoreReset {
         reason: String,
     },
@@ -1480,11 +1463,6 @@ pub enum ClientMsg {
         active_epoch: u64,
         spooled_epochs: Vec<EpochSpoolSummary>,
     },
-    HelloAck {
-        accepted: bool,
-        assigned_device_id: String,
-        reason: String,
-    },
     Capabilities(DeviceCapabilities),
     TrackEnded {
         epoch: u64,
@@ -1506,16 +1484,6 @@ pub enum HostMsg {
         request_id: u64,
         host_name: String,
         assigned_device_id: String,
-        alias: String,
-        host_utc_us: i64,
-        iroh_relay_mode: IrohRelayMode,
-        custom_iroh_relay_urls: Vec<String>,
-        iroh_relay_token: String,
-        udp_relay_addr: String,
-        routing_mode: LumaRoutingMode,
-    },
-    Hello {
-        protocol_version: u16,
         alias: String,
         host_utc_us: i64,
         iroh_relay_mode: IrohRelayMode,
@@ -1763,39 +1731,6 @@ pub fn hvcc_to_annexb(
     Ok(out)
 }
 
-/// Single-allocation pre-validated `hvcC` to Annex-B converter into a caller-supplied `Vec<u8>`.
-pub fn hvcc_to_annexb_into(
-    hvcc_data: &[u8],
-    nal_len_size: u8,
-    annexb_csd: &[u8],
-    is_keyframe: bool,
-    validated: ValidatedHvcc,
-    out: &mut Vec<u8>,
-) {
-    let len_bytes = nal_len_size as usize;
-    let prepend_csd = is_keyframe && !annexb_csd.is_empty() && !validated.has_sps_pps;
-    let csd_len = if prepend_csd { annexb_csd.len() } else { 0 };
-    out.clear();
-    out.reserve(csd_len + validated.total_nal_bytes + validated.nalu_count * 4);
-    if prepend_csd {
-        out.extend_from_slice(annexb_csd);
-    }
-
-    let mut offset = 0usize;
-    while offset < hvcc_data.len() {
-        let mut nal_len = 0usize;
-        for &b in &hvcc_data[offset..offset + len_bytes] {
-            nal_len = (nal_len << 8) | (b as usize);
-        }
-        offset += len_bytes;
-        if nal_len > 0 {
-            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-            out.extend_from_slice(&hvcc_data[offset..offset + nal_len]);
-        }
-        offset += nal_len;
-    }
-}
-
 /// Extracted HEVC parameter sets (raw NAL units without start codes).
 #[derive(Debug, Clone, Default)]
 pub struct HevcParameterSets {
@@ -1824,14 +1759,6 @@ pub fn annexb_to_hvc1_sample_into(annexb: &[u8], out: &mut Vec<u8>) -> HevcParam
         out.extend_from_slice(raw);
     }
     ps
-}
-
-/// Converts an Annex-B frame into MP4 `hvc1` 4-byte big-endian length-prefixed sample bytes,
-/// extracting any VPS/SPS/PPS NALUs for `hvcC`.
-pub fn annexb_to_hvc1_sample(annexb: &[u8]) -> (Vec<u8>, HevcParameterSets) {
-    let mut sample = Vec::with_capacity(annexb.len());
-    let ps = annexb_to_hvc1_sample_into(annexb, &mut sample);
-    (sample, ps)
 }
 
 /// Converts an MP4 `hvc1` 4-byte BE length-prefixed sample back to Annex-B (`0x00000001` start codes).

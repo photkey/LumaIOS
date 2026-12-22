@@ -69,8 +69,12 @@ impl MmapMp4Track {
         })
     }
 
-    pub(crate) fn into_reopen_parts(self) -> (PathBuf, Vec<(u64, usize)>, Vec<u8>) {
-        (self.mp4_path, self.sample_ranges, self.csd_annexb)
+    pub(crate) fn reopen_parts(&self) -> (PathBuf, Vec<(u64, usize)>, Vec<u8>) {
+        (
+            self.mp4_path.clone(),
+            self.sample_ranges.clone(),
+            self.csd_annexb.clone(),
+        )
     }
 
     pub fn read_frame_annexb(&self, sample_index: usize, is_idr: bool) -> Result<Vec<u8>, String> {
@@ -221,7 +225,11 @@ where
     let mut scratch_hvc1 = Vec::with_capacity(128 * 1024);
 
     let mut collected_ps = HevcParameterSets::default();
-    for idx in 0..metas.len() {
+    let mut scanned_keyframes = 0usize;
+    for (idx, meta) in metas.iter().enumerate() {
+        if (meta.flags & FLAG_KEYFRAME) == 0 {
+            continue;
+        }
         if cancel.load(Ordering::Acquire) {
             return Err("archive cancelled".to_string());
         }
@@ -236,11 +244,34 @@ where
         if collected_ps.pps.is_empty() && !ps.pps.is_empty() {
             collected_ps.pps = ps.pps;
         }
-        if !collected_ps.vps.is_empty()
-            && !collected_ps.sps.is_empty()
-            && !collected_ps.pps.is_empty()
-        {
+        scanned_keyframes += 1;
+        let has_sps_pps = !collected_ps.sps.is_empty() && !collected_ps.pps.is_empty();
+        if has_sps_pps && (!collected_ps.vps.is_empty() || scanned_keyframes >= 2) {
             break;
+        }
+    }
+    if collected_ps.sps.is_empty() || collected_ps.pps.is_empty() {
+        for (idx, meta) in metas.iter().enumerate().take(16) {
+            if (meta.flags & FLAG_KEYFRAME) != 0 {
+                continue;
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err("archive cancelled".to_string());
+            }
+            read_annexb(idx, &mut scratch_annexb)?;
+            let ps = annexb_to_hvc1_sample_into(&scratch_annexb, &mut scratch_hvc1);
+            if collected_ps.vps.is_empty() && !ps.vps.is_empty() {
+                collected_ps.vps = ps.vps;
+            }
+            if collected_ps.sps.is_empty() && !ps.sps.is_empty() {
+                collected_ps.sps = ps.sps;
+            }
+            if collected_ps.pps.is_empty() && !ps.pps.is_empty() {
+                collected_ps.pps = ps.pps;
+            }
+            if !collected_ps.sps.is_empty() && !collected_ps.pps.is_empty() {
+                break;
+            }
         }
     }
 
@@ -286,7 +317,7 @@ where
             } else {
                 None
             },
-            keyframe: (s.flags & FLAG_KEYFRAME) != 0 || s.frame_id == s.gop_idr_frame_id,
+            keyframe: (s.flags & FLAG_KEYFRAME) != 0,
             timescale,
             duration,
             composition_time_offset: None,

@@ -252,28 +252,22 @@ final class LumaCoreLogicTests: XCTestCase {
 
     func testShouldEnableCellularHotStandby() {
         XCTAssertFalse(shouldEnableCellularHotStandby(
-            mode: .standby, isPaired: true, postStopDraining: false, unackedFrames: 0
+            mode: .standby, isPaired: true, postStopDraining: false
         ))
         XCTAssertFalse(shouldEnableCellularHotStandby(
-            mode: .standby, isPaired: true, postStopDraining: false, unackedFrames: 12
-        ))
-        XCTAssertFalse(shouldEnableCellularHotStandby(
-            mode: .live, isPaired: true, postStopDraining: false, unackedFrames: 0
-        ))
-        XCTAssertFalse(shouldEnableCellularHotStandby(
-            mode: .live, isPaired: true, postStopDraining: true, unackedFrames: 0
+            mode: .live, isPaired: true, postStopDraining: false
         ))
         XCTAssertTrue(shouldEnableCellularHotStandby(
-            mode: .record, isPaired: true, postStopDraining: false, unackedFrames: 0
+            mode: .record, isPaired: true, postStopDraining: false
         ))
         XCTAssertTrue(shouldEnableCellularHotStandby(
-            mode: .standby, isPaired: true, postStopDraining: true, unackedFrames: 5
+            mode: .standby, isPaired: true, postStopDraining: true
         ))
         XCTAssertTrue(shouldEnableCellularHotStandby(
-            mode: .live, isPaired: true, postStopDraining: true, unackedFrames: 1
+            mode: .live, isPaired: true, postStopDraining: true
         ))
         XCTAssertFalse(shouldEnableCellularHotStandby(
-            mode: .record, isPaired: false, postStopDraining: true, unackedFrames: 10
+            mode: .record, isPaired: false, postStopDraining: true
         ))
     }
 
@@ -664,6 +658,15 @@ final class LumaCoreLogicTests: XCTestCase {
                 radioAccessTechnology: "CTRadioAccessTechnologyLTE"
             ),
             .unknown
+        )
+        // Cellular backup UDP relay overrides Wi-Fi default route so desktop shows 5G Relay.
+        XCTAssertEqual(
+            resolveNetworkAccess(
+                satisfied: true, usesWiredEthernet: false, usesWifi: true, usesCellular: false,
+                radioAccessTechnology: "CTRadioAccessTechnologyNR",
+                usingCellularBackupRelay: true
+            ),
+            .cellular5g
         )
     }
 

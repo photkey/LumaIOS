@@ -240,7 +240,11 @@ impl MasterClock {
         let t2 = i128::from(pong.t2_host_utc_us);
         let t3 = i128::from(pong.t3_host_utc_us);
         let t4 = i128::from(t4_mono_us);
-        let rtt_us = ((t4 - t1) - (t3 - t2)).clamp(0, i128::from(i64::MAX)) as i64;
+        let raw_rtt = (t4 - t1) - (t3 - t2);
+        if t4 < t1 || t3 < t2 || raw_rtt < 0 {
+            return (self.offset_us(), self.best_rtt_us() as i64);
+        }
+        let rtt_us = raw_rtt.min(i128::from(i64::MAX)) as i64;
         let offset_us =
             (((t2 - t1) + (t3 - t4)) / 2).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
 
@@ -370,7 +374,11 @@ impl LatencyHistogram {
         if total == 0 {
             return LatencyStats::default();
         }
-        let latest_ms = ((self.latest_us.load(Ordering::Relaxed) + 500) / 1_000)
+        let latest_ms = (self
+            .latest_us
+            .load(Ordering::Relaxed)
+            .saturating_add(500)
+            / 1_000)
             .min(u64::from(u32::MAX)) as u32;
         let p50_target = total.div_ceil(2);
         let p95_target = (total * 95).div_ceil(100);
@@ -382,7 +390,7 @@ impl LatencyHistogram {
         for (idx, &c) in counts.iter().enumerate() {
             cum = cum.saturating_add(c);
             let rep_ms = if idx == LATENCY_BUCKET_COUNT - 1 {
-                latest_ms.max(512)
+                512
             } else {
                 LATENCY_BUCKET_UPPER_MS[idx]
             };
@@ -511,5 +519,48 @@ mod tests {
         let decayed = hist.snapshot();
         assert!(decayed.p50_ms <= 12, "p50 should recover: {decayed:?}");
         assert!(decayed.p95_ms <= 16, "p95 should decay after sustained low latency: {decayed:?}");
+    }
+
+    #[test]
+    fn master_clock_rejects_non_causal_negative_rtt_and_histogram_overflow_is_stable() {
+        let clock = MasterClock::new();
+        let good = ClockPong {
+            seq: 1,
+            t1_mono_us: 1_000,
+            t2_host_utc_us: 101_000,
+            t3_host_utc_us: 101_000,
+        };
+        let (off0, rtt0) = clock.update_sample(&good, 1_200);
+        assert_eq!(rtt0, 200);
+        assert_eq!(off0, 99_900);
+
+        // Negative RTT ((t4 - t1) = 100 < (t3 - t2) = 500) must be dropped without polluting window.
+        let neg_rtt = ClockPong {
+            seq: 2,
+            t1_mono_us: 2_000,
+            t2_host_utc_us: 102_000,
+            t3_host_utc_us: 102_500,
+        };
+        assert_eq!(clock.update_sample(&neg_rtt, 2_100), (off0, rtt0));
+
+        // Non-causal t4 < t1 must also be rejected.
+        let reversed = ClockPong {
+            seq: 3,
+            t1_mono_us: 5_000,
+            t2_host_utc_us: 105_000,
+            t3_host_utc_us: 105_000,
+        };
+        assert_eq!(clock.update_sample(&reversed, 4_000), (off0, rtt0));
+        assert_eq!(clock.offset_us(), off0);
+        assert_eq!(clock.best_rtt_us(), 200);
+
+        // Overflow bucket representative value is deterministic 512ms and latest_us saturates cleanly.
+        let hist = LatencyHistogram::new();
+        hist.record_us(u64::MAX);
+        let snap = hist.snapshot();
+        assert_eq!(snap.count, 1);
+        assert_eq!(snap.p50_ms, 512);
+        assert_eq!(snap.p95_ms, 512);
+        assert_eq!(snap.latest_ms, u32::MAX);
     }
 }

@@ -7,15 +7,16 @@ pub use custom::{
     LUMAUDP2_REG_ACK_LEN, LUMAUDP2_REG_REQ_LEN, LUMAUDP2_TRANSPORT_ID, LumaLanTransport,
     LumaPathSelector, LumaUdp2RegReq, LumaUdpRelayTransport, SIM_TRANSPORT_ID,
     SimImpairedNetwork, SimImpairedTransport, SimImpairmentConfig, canonical_socket_addr,
-    compute_lumaudp2_token_proof, current_lan_network_handle, decode_lumalan0_addr,
-    decode_lumaudp2_addr, decode_lumaudp2_reg_ack, decode_lumaudp2_reg_req, encode_lumalan0_addr,
+    compute_lumaudp2_token_proof, compute_lumaudp2_token_proof_with_key,
+    current_lan_network_handle, decode_lumalan0_addr, decode_lumaudp2_addr,
+    decode_lumaudp2_reg_ack, decode_lumaudp2_reg_req, decode_lumaudp2_reg_req_with_key,
+    derive_lumaudp2_token_key, encode_lumalan0_addr,
     encode_lumaudp2_addr, encode_lumaudp2_rebind, encode_lumaudp2_reg_ack,
     encode_lumaudp2_reg_req, encode_sim_addr, is_lumaudp2_rebind, peer_short_id,
     set_lan_network_handle,
 };
 pub use endpoint::{
-    EndpointBindOptions, MdnsHandle, apply_endpoint_relay_map, bind_client_endpoint_on_port,
-    bind_client_endpoint_with_opts, bind_endpoint, bind_endpoint_with_opts,
-    build_quic_transport_config, filter_candidate_addrs, inspect_connection_path,
-    is_filtered_candidate_ip, resolve_relay_map, resolve_relay_mode,
+    EndpointBindOptions, MdnsHandle, apply_endpoint_relay_map, bind_client_endpoint_with_opts,
+    bind_endpoint_with_opts, build_quic_transport_config, filter_candidate_addrs,
+    inspect_connection_path, is_filtered_candidate_ip, resolve_relay_map,
 };

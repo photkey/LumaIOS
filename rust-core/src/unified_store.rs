@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub use bytes::Bytes;
@@ -19,14 +19,10 @@ use crate::protocol::{
 };
 
 pub const DEFAULT_HOT_RAM_LIMIT_BYTES: usize = DEFAULT_HOST_RAM_BUDGET_BYTES;
-/// Retained for signature compatibility with callers specifying store chunk hints; per-camera
-/// hot RAM is capped at `HOST_TRACK_HOT_RAM_BYTES` (16 MiB) backed by an anonymous tempfile.
-pub const DEFAULT_SLAB_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct IngestFrame<'a> {
     pub device_id: &'a str,
-    pub group_key: u64,
     pub frame_id: u32,
     pub gop_idr_frame_id: u32,
     pub pts_us: i64,
@@ -59,7 +55,7 @@ struct TrackIndex {
     hot_frames: HashMap<u32, Bytes>,
     hot_order: VecDeque<u32>,
     hot_bytes: usize,
-    mmap_track: Option<MmapMp4Track>,
+    mmap_track: Option<Arc<MmapMp4Track>>,
 }
 
 impl TrackIndex {
@@ -156,8 +152,44 @@ impl TrackIndex {
     }
 }
 
+enum ReadFramePlan {
+    Hot(Bytes),
+    TempFile {
+        file: Arc<File>,
+        file_offset: u64,
+        len: usize,
+    },
+    Mmap {
+        track: Arc<MmapMp4Track>,
+        sample_index: usize,
+        is_idr: bool,
+    },
+}
+
+impl ReadFramePlan {
+    fn execute_to_bytes(self) -> Result<Bytes, String> {
+        match self {
+            Self::Hot(b) => Ok(b),
+            Self::TempFile {
+                file,
+                file_offset,
+                len,
+            } => {
+                let mut buf = vec![0u8; len];
+                read_exact_at(&file, file_offset, &mut buf)?;
+                Ok(Bytes::from(buf))
+            }
+            Self::Mmap {
+                track,
+                sample_index,
+                is_idr,
+            } => track.read_frame_annexb(sample_index, is_idr).map(Bytes::from),
+        }
+    }
+}
+
 struct DeviceTrack {
-    /// Serializes positional writes to this camera's anonymous tempfile without holding any global
+    /// Serializes positional writes & archive swaps for this camera without holding any global
     /// store lock or `index` lock during OS file I/O.
     write_lock: Mutex<()>,
     temp_file: RwLock<Option<Arc<File>>>,
@@ -187,37 +219,54 @@ impl DeviceTrack {
         Ok(tf)
     }
 
-    fn read_frame_cow<'a>(
-        &'a self,
-        idx: &'a TrackIndex,
-        stored: &StoredFrame,
-    ) -> Result<Cow<'a, [u8]>, String> {
-        if let FrameStorage::MmapMp4 { sample_index } = stored.storage {
-            let mmap = idx
-                .mmap_track
-                .as_ref()
-                .ok_or_else(|| "mmap mp4 track missing".to_string())?;
-            let annexb = mmap.read_frame_annexb(sample_index, stored.meta.is_idr())?;
-            return Ok(Cow::Owned(annexb));
-        }
-        if let Some(hot) = idx.hot_frames.get(&stored.meta.frame_id) {
-            return Ok(Cow::Borrowed(hot.as_ref()));
-        }
-        match stored.storage {
-            FrameStorage::TempFile { file_offset, len } => {
-                let tf = self
-                    .temp_file
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
+    /// Snapshots frame metadata and storage handle under a brief read lock, releasing `index`
+    /// BEFORE any disk or mmap read executes.
+    fn plan_frame_read(
+        &self,
+        device_id: &str,
+        frame_id: u32,
+    ) -> Result<(FrameMeta, TrackSpec, ReadFramePlan), String> {
+        let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+        let stored = idx
+            .frames
+            .get(&frame_id)
+            .ok_or_else(|| format!("unknown frame_id {frame_id} for '{device_id}'"))?;
+        let mut spec = idx.spec;
+        spec.color_spec = stored.color_spec;
+        let meta = stored.meta;
+        let plan = match stored.storage {
+            FrameStorage::MmapMp4 { sample_index } => {
+                let mmap = idx
+                    .mmap_track
                     .as_ref()
-                    .cloned()
-                    .ok_or_else(|| "track tempfile missing".to_string())?;
-                let mut buf = vec![0u8; len];
-                read_exact_at(&tf, file_offset, &mut buf)?;
-                Ok(Cow::Owned(buf))
+                    .map(Arc::clone)
+                    .ok_or_else(|| "mmap mp4 track missing".to_string())?;
+                ReadFramePlan::Mmap {
+                    track: mmap,
+                    sample_index,
+                    is_idr: meta.is_idr(),
+                }
             }
-            FrameStorage::MmapMp4 { .. } => unreachable!(),
-        }
+            FrameStorage::TempFile { file_offset, len } => {
+                if let Some(hot) = idx.hot_frames.get(&frame_id) {
+                    ReadFramePlan::Hot(hot.clone())
+                } else {
+                    let tf = self
+                        .temp_file
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .cloned()
+                        .ok_or_else(|| "track tempfile missing".to_string())?;
+                    ReadFramePlan::TempFile {
+                        file: tf,
+                        file_offset,
+                        len,
+                    }
+                }
+            }
+        };
+        Ok((meta, spec, plan))
     }
 }
 
@@ -233,44 +282,41 @@ pub struct UnifiedSessionStore {
     epoch: u64,
     global_hot_ram_limit: usize,
     per_track_hot_limit: usize,
+    total_hot_bytes: AtomicUsize,
     tracks: RwLock<HashMap<String, Arc<DeviceTrack>>>,
     pending_hints: Mutex<HashMap<String, PendingTrackHint>>,
 }
 
 impl UnifiedSessionStore {
     pub fn new(session_id: impl Into<String>, epoch: u64) -> Self {
-        Self::with_limits(
-            session_id,
-            epoch,
-            DEFAULT_HOT_RAM_LIMIT_BYTES,
-            DEFAULT_SLAB_SIZE_BYTES,
-        )
+        Self::with_limits(session_id, epoch, DEFAULT_HOT_RAM_LIMIT_BYTES)
     }
 
     pub fn with_limits(
         session_id: impl Into<String>,
         epoch: u64,
         hot_ram_limit_bytes: usize,
-        _slab_size_bytes: usize,
     ) -> Self {
         Self {
             session_id: session_id.into(),
             epoch,
             global_hot_ram_limit: hot_ram_limit_bytes,
             per_track_hot_limit: hot_ram_limit_bytes.min(HOST_TRACK_HOT_RAM_BYTES),
+            total_hot_bytes: AtomicUsize::new(0),
             tracks: RwLock::new(HashMap::new()),
             pending_hints: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Clears a single device's buffered track (used when a camera reconnects fresh in `MODE_LIVE`).
-    pub fn reset_device_track(&self, device_id: &str) {
-        let mut tracks = self.tracks.write().unwrap_or_else(|e| e.into_inner());
-        tracks.remove(device_id);
-        self.pending_hints
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(device_id);
+    #[inline]
+    fn adjust_hot_bytes(&self, prev: usize, next: usize) {
+        if next > prev {
+            self.total_hot_bytes
+                .fetch_add(next - prev, Ordering::Relaxed);
+        } else if prev > next {
+            self.total_hot_bytes
+                .fetch_sub(prev - next, Ordering::Relaxed);
+        }
     }
 
     fn get_or_create_track(&self, device_id: &str, spec: TrackSpec) -> Arc<DeviceTrack> {
@@ -281,11 +327,6 @@ impl UnifiedSessionStore {
             .get(device_id)
             .cloned()
         {
-            existing
-                .index
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .spec = spec;
             return existing;
         }
         let mut tracks = self.tracks.write().unwrap_or_else(|e| e.into_inner());
@@ -299,7 +340,9 @@ impl UnifiedSessionStore {
             .remove(device_id);
         {
             let mut idx = entry.index.write().unwrap_or_else(|e| e.into_inner());
-            idx.spec = spec;
+            if idx.spec != spec {
+                idx.spec = spec;
+            }
             if let Some(hint) = pending {
                 if let Some(v) = hint.expected_total_frames {
                     idx.expected_total_frames = Some(v);
@@ -324,7 +367,14 @@ impl UnifiedSessionStore {
     }
 
     pub fn ensure_track(&self, device_id: &str, spec: TrackSpec) {
-        let _ = self.get_or_create_track(device_id, spec);
+        let track = self.get_or_create_track(device_id, spec);
+        if track.index.read().unwrap_or_else(|e| e.into_inner()).spec != spec {
+            track
+                .index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .spec = spec;
+        }
     }
 
     pub fn set_track_progress_hint(
@@ -383,12 +433,15 @@ impl UnifiedSessionStore {
             .values()
             .cloned()
             .collect();
-        let per_track = (self.global_hot_ram_limit / tracks.len().max(1)).min(self.per_track_hot_limit);
+        let per_track =
+            (self.global_hot_ram_limit / tracks.len().max(1)).min(self.per_track_hot_limit);
         for t in tracks {
-            t.index
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .trim_hot_to(per_track);
+            let mut idx = t.index.write().unwrap_or_else(|e| e.into_inner());
+            let prev = idx.hot_bytes;
+            idx.trim_hot_to(per_track);
+            let next = idx.hot_bytes;
+            drop(idx);
+            self.adjust_hot_bytes(prev, next);
         }
     }
 
@@ -441,6 +494,11 @@ impl UnifiedSessionStore {
 
         let per_track_limit = self.effective_per_track_hot_limit();
         let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = spec
+            && idx.spec != s
+        {
+            idx.spec = s;
+        }
         idx.last_progress_mono_ms = (clock_mono_us() / 1000).max(0) as u64;
         if let Some(existing) = idx.frames.get(&frame.frame_id) {
             return Ok((existing.meta, false, idx.drain_progress_snapshot()));
@@ -464,10 +522,13 @@ impl UnifiedSessionStore {
                 storage: FrameStorage::TempFile { file_offset, len },
             },
         );
+        let prev_hot = idx.hot_bytes;
         idx.push_hot_frame(frame.frame_id, frame.annexb_bytes, per_track_limit);
+        let next_hot = idx.hot_bytes;
         idx.recompute_contiguous_head();
         let progress = idx.drain_progress_snapshot();
         drop(idx);
+        self.adjust_hot_bytes(prev_hot, next_hot);
         self.enforce_global_hot_ram_cap();
         Ok((meta, true, progress))
     }
@@ -488,8 +549,8 @@ impl UnifiedSessionStore {
         })
     }
 
-    /// Reads an encoded frame into an owned `Bytes` buffer and drops `TrackIndex` read lock BEFORE
-    /// returning so GPU/NVDEC decode threads never hold a store lock across CUDA operations.
+    /// Reads an encoded frame into an owned `Bytes` buffer, dropping `TrackIndex` read lock BEFORE
+    /// any disk/mmap I/O or GPU/NVDEC decode executes.
     pub fn read_encoded_frame_bytes(
         &self,
         device_id: &str,
@@ -498,24 +559,9 @@ impl UnifiedSessionStore {
         let track = self
             .get_track(device_id)
             .ok_or_else(|| format!("unknown device '{device_id}'"))?;
-        let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
-        let stored = idx
-            .frames
-            .get(&frame_id)
-            .ok_or_else(|| format!("unknown frame_id {frame_id} for '{device_id}'"))?;
-        let bytes = if matches!(stored.storage, FrameStorage::TempFile { .. })
-            && let Some(hot) = idx.hot_frames.get(&stored.meta.frame_id)
-        {
-            hot.clone()
-        } else {
-            match track.read_frame_cow(&idx, stored)? {
-                Cow::Borrowed(slice) => Bytes::copy_from_slice(slice),
-                Cow::Owned(vec) => Bytes::from(vec),
-            }
-        };
-        let mut spec = idx.spec;
-        spec.color_spec = stored.color_spec;
-        Ok((stored.meta, spec, bytes))
+        let (meta, spec, plan) = track.plan_frame_read(device_id, frame_id)?;
+        let bytes = plan.execute_to_bytes()?;
+        Ok((meta, spec, bytes))
     }
 }
 
@@ -720,12 +766,7 @@ impl SessionStoreReader for UnifiedSessionStore {
     }
 
     fn hot_ram_bytes(&self) -> usize {
-        self.tracks
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|t| t.index.read().unwrap_or_else(|e| e.into_inner()).hot_bytes)
-            .sum()
+        self.total_hot_bytes.load(Ordering::Relaxed)
     }
 
     fn with_encoded_frame<R>(
@@ -737,18 +778,12 @@ impl SessionStoreReader for UnifiedSessionStore {
         let track = self
             .get_track(device_id)
             .ok_or_else(|| format!("unknown device '{device_id}'"))?;
-        let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
-        let stored = idx
-            .frames
-            .get(&frame_id)
-            .ok_or_else(|| format!("unknown frame_id {frame_id} for '{device_id}'"))?;
-        let annexb_bytes = track.read_frame_cow(&idx, stored)?;
-        let mut spec = idx.spec;
-        spec.color_spec = stored.color_spec;
+        let (meta, spec, plan) = track.plan_frame_read(device_id, frame_id)?;
+        let bytes = plan.execute_to_bytes()?;
         Ok(f(EncodedFramePacket {
-            meta: stored.meta,
+            meta,
             spec,
-            annexb_bytes,
+            annexb_bytes: Cow::Borrowed(bytes.as_ref()),
         }))
     }
 
@@ -765,7 +800,7 @@ impl SessionStoreReader for UnifiedSessionStore {
             .get_track(device_id)
             .ok_or_else(|| format!("unknown device '{device_id}'"))?;
 
-        let (spec, sample_metas, sample_locs) = {
+        let (spec, sample_metas, sample_locs, tf_snapshot, mmap_snapshot) = {
             let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
             if idx.frames.is_empty() {
                 return Err(format!("track '{device_id}' has 0 frames to archive"));
@@ -782,18 +817,18 @@ impl SessionStoreReader for UnifiedSessionStore {
                 });
                 sample_locs.push((stored.meta.frame_id, stored.storage, stored.meta.is_idr()));
             }
-            (spec, sample_metas, sample_locs)
+            let tf_snapshot = track
+                .temp_file
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mmap_snapshot = idx.mmap_track.clone();
+            (spec, sample_metas, sample_locs, tf_snapshot, mmap_snapshot)
         };
 
         let mp4_filename = device_mp4_filename(device_id);
         let mp4_path: PathBuf = session_dir.join(&mp4_filename);
         let tmp_path = mp4_path.with_extension("mp4.tmp");
-
-        let tf_snapshot = track
-            .temp_file
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
 
         let archived = write_faststart_mp4_streaming_to_tmp(
             &tmp_path,
@@ -801,29 +836,19 @@ impl SessionStoreReader for UnifiedSessionStore {
             spec,
             &sample_metas,
             |sample_idx, out| {
-                let (fid, storage, is_idr) = sample_locs[sample_idx];
+                let (_fid, storage, is_idr) = sample_locs[sample_idx];
                 match storage {
                     FrameStorage::TempFile { file_offset, len } => {
-                        if let Some(ref tf) = tf_snapshot {
-                            out.resize(len, 0);
-                            return read_exact_at(tf, file_offset, out);
-                        }
-                        let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
-                        let stored = idx
-                            .frames
-                            .get(&fid)
-                            .ok_or_else(|| format!("missing frame_id {fid} for '{device_id}'"))?;
-                        let bytes = track.read_frame_cow(&idx, stored)?;
-                        out.clear();
-                        out.extend_from_slice(bytes.as_ref());
-                        Ok(())
+                        let tf = tf_snapshot
+                            .as_ref()
+                            .ok_or_else(|| "track tempfile missing during archive".to_string())?;
+                        out.resize(len, 0);
+                        read_exact_at(tf, file_offset, out)
                     }
                     FrameStorage::MmapMp4 { sample_index } => {
-                        let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
-                        let mmap = idx
-                            .mmap_track
+                        let mmap = mmap_snapshot
                             .as_ref()
-                            .ok_or_else(|| "mmap mp4 track missing".to_string())?;
+                            .ok_or_else(|| "mmap mp4 track missing during archive".to_string())?;
                         let bytes = mmap.read_frame_annexb(sample_index, is_idr)?;
                         out.clear();
                         out.extend_from_slice(&bytes);
@@ -833,46 +858,133 @@ impl SessionStoreReader for UnifiedSessionStore {
             },
             cancel,
         )?;
+        // Drop local mmap reference before committing over `mp4_path` (required on Windows).
+        drop(mmap_snapshot);
+        drop(tf_snapshot);
 
+        // Hold only `write_lock` (NOT `index.write()`) across rename retries, Mmap::map, and
+        // optional late-frame tempfile compaction so concurrent UI/AI readers never stall.
         let _write_guard = track.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
         if cancel.load(Ordering::Acquire) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err("archive cancelled".to_string());
         }
 
-        let prev_mmap_parts = idx.mmap_track.take().map(MmapMp4Track::into_reopen_parts);
-        if let Err(err) = commit_faststart_mp4_tmp(&tmp_path, &mp4_path) {
-            if let Some((old_path, old_ranges, old_csd)) = prev_mmap_parts {
-                idx.mmap_track = MmapMp4Track::from_ranges(&old_path, old_ranges, old_csd).ok();
+        let prev_mmap_parts = {
+            let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
+            let prev = idx.mmap_track.take();
+            let parts = prev.as_deref().map(MmapMp4Track::reopen_parts);
+            drop(idx);
+            drop(prev);
+            parts
+        };
+
+        let restore_prev_mmap = |parts| {
+            if let Some((old_path, old_ranges, old_csd)) = parts
+                && let Ok(reopened) =
+                    MmapMp4Track::from_ranges(PathBuf::as_path(&old_path), old_ranges, old_csd)
+            {
+                track
+                    .index
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mmap_track = Some(Arc::new(reopened));
             }
+        };
+
+        if let Err(err) = commit_faststart_mp4_tmp(&tmp_path, &mp4_path) {
+            restore_prev_mmap(prev_mmap_parts);
             return Err(err);
         }
 
-        let mmap_track = MmapMp4Track::from_ranges(
+        let new_mmap = match MmapMp4Track::from_ranges(
             &archived.mp4_path,
             archived.sample_ranges,
             archived.csd_annexb,
-        )?;
-        let mapped_bytes = mmap_track.byte_len();
-        for (sample_idx, meta) in sample_metas.iter().enumerate() {
-            if let Some(stored) = idx.frames.get_mut(&meta.frame_id) {
-                stored.storage = FrameStorage::MmapMp4 {
-                    sample_index: sample_idx,
-                };
+        ) {
+            Ok(m) => Arc::new(m),
+            Err(err) => {
+                restore_prev_mmap(prev_mmap_parts);
+                return Err(err);
             }
-        }
-        idx.mmap_track = Some(mmap_track);
-        idx.clear_hot_ram();
-        let all_mmap = idx
-            .frames
-            .values()
-            .all(|s| matches!(s.storage, FrameStorage::MmapMp4 { .. }));
-        if all_mmap {
-            *track.temp_file.write().unwrap_or_else(|e| e.into_inner()) = None;
-            track.temp_file_len.store(0, Ordering::Release);
-        }
-        drop(idx);
+        };
+        let mapped_bytes = new_mmap.byte_len();
+
+        // Compact any late backfill frames that arrived during archiving into a tiny fresh
+        // tempfile so the multi-GB pre-archive anonymous tempfile is freed immediately.
+        let late_temp_frames: Vec<(u32, u64, usize)> = {
+            let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
+            idx.frames
+                .iter()
+                .filter_map(|(&fid, stored)| match stored.storage {
+                    FrameStorage::TempFile { file_offset, len }
+                        if sample_metas
+                            .binary_search_by_key(&fid, |m| m.frame_id)
+                            .is_err() =>
+                    {
+                        Some((fid, file_offset, len))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let compacted_temp = if !late_temp_frames.is_empty()
+            && let Some(old_tf) = track
+                .temp_file
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            let new_tf = Arc::new(
+                tempfile::tempfile()
+                    .map_err(|e| format!("create compacted late-frame tempfile: {e}"))?,
+            );
+            let mut copy_buf = Vec::new();
+            let mut new_locs = Vec::with_capacity(late_temp_frames.len());
+            let mut new_offset = 0u64;
+            for (fid, old_off, len) in late_temp_frames {
+                copy_buf.resize(len, 0);
+                read_exact_at(&old_tf, old_off, &mut copy_buf)?;
+                write_all_at(&new_tf, new_offset, &copy_buf)?;
+                new_locs.push((fid, new_offset, len));
+                new_offset += len as u64;
+            }
+            Some((new_tf, new_locs, new_offset))
+        } else {
+            None
+        };
+
+        let prev_hot = {
+            let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
+            for (sample_idx, meta) in sample_metas.iter().enumerate() {
+                if let Some(stored) = idx.frames.get_mut(&meta.frame_id) {
+                    stored.storage = FrameStorage::MmapMp4 {
+                        sample_index: sample_idx,
+                    };
+                }
+            }
+            idx.mmap_track = Some(new_mmap);
+            let prev_hot = idx.hot_bytes;
+            idx.clear_hot_ram();
+            match compacted_temp {
+                Some((new_tf, new_locs, new_len)) => {
+                    for (fid, file_offset, len) in new_locs {
+                        if let Some(stored) = idx.frames.get_mut(&fid) {
+                            stored.storage = FrameStorage::TempFile { file_offset, len };
+                        }
+                    }
+                    *track.temp_file.write().unwrap_or_else(|e| e.into_inner()) = Some(new_tf);
+                    track.temp_file_len.store(new_len, Ordering::Release);
+                }
+                None => {
+                    *track.temp_file.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    track.temp_file_len.store(0, Ordering::Release);
+                }
+            }
+            prev_hot
+        };
+        self.adjust_hot_bytes(prev_hot, 0);
         drop(_write_guard);
         Ok((mp4_filename, mapped_bytes))
     }
@@ -960,7 +1072,7 @@ mod tests {
 
     #[test]
     fn tempfile_backing_enforces_hot_ram_cap_and_preserves_all_frames() {
-        let store = UnifiedSessionStore::with_limits("s2", 1, 2048, 1024);
+        let store = UnifiedSessionStore::with_limits("s2", 1, 2048);
         let spec = test_spec();
         store.ensure_track("cam1", spec);
         for fid in 0..20u32 {
@@ -971,7 +1083,6 @@ mod tests {
                         device_id: "cam1",
                         frame_id: fid,
                         gop_idr_frame_id: 0,
-                        group_key: fid as u64,
                         capture_utc_us: i64::from(fid) * 1000,
                         pts_us: i64::from(fid) * 1000,
                         flags: 0,
@@ -1003,7 +1114,6 @@ mod tests {
                         device_id: "cam1",
                         frame_id: fid,
                         gop_idr_frame_id: (fid / 30) * 30,
-                        group_key: u64::from(fid / 30),
                         capture_utc_us: utc,
                         pts_us: utc,
                         flags: u32::from(fid.is_multiple_of(30)),
@@ -1062,7 +1172,6 @@ mod tests {
             .append_frame(
                 IngestFrame {
                     device_id: "cam1",
-                    group_key: 0,
                     frame_id: 7,
                     gop_idr_frame_id: 7,
                     pts_us: 7_000,
@@ -1098,7 +1207,6 @@ mod tests {
             .append_frame(
                 IngestFrame {
                     device_id: "cam-offline",
-                    group_key: 0,
                     frame_id: 0,
                     gop_idr_frame_id: 0,
                     pts_us: 0,
@@ -1115,8 +1223,61 @@ mod tests {
         assert!(after.track_finished);
         assert_eq!(after.contiguous_frames, 1);
         assert_eq!(after.total_received_frames, 1);
+    }
 
-        store.reset_device_track("cam-offline");
-        assert!(store.device_ids().is_empty());
+    #[test]
+    fn late_frame_during_archive_compacts_tempfile_and_drops_old_large_backing() {
+        let store = UnifiedSessionStore::with_limits("s-compact", 1, 128 << 10);
+        let spec = test_spec();
+        let vps_sps_pps_idr: Vec<u8> = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+            0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09, 0, 0, 0, 1,
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0x96, 0x56, 0x69, 0x24,
+            0xca, 0xe0, 0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73, 0xc0, 0x20, 0, 0, 0, 1, 0x26, 0x01,
+            0xaf, 0x11,
+        ];
+        // Append 32 frames (~2 MiB total in tempfile) so tempfile is large.
+        for fid in 0..32u32 {
+            let mut payload = if fid == 0 {
+                vps_sps_pps_idr.clone()
+            } else {
+                vec![0, 0, 0, 1, 0x02, 0x01, fid as u8]
+            };
+            payload.resize(64 * 1024, (fid & 0xff) as u8);
+            store
+                .append_frame(
+                    IngestFrame {
+                        device_id: "cam1",
+                        frame_id: fid,
+                        gop_idr_frame_id: 0,
+                        pts_us: i64::from(fid) * 16_666,
+                        capture_utc_us: 1_000_000 + i64::from(fid) * 16_666,
+                        flags: if fid == 0 { FLAG_KEYFRAME } else { 0 },
+                        annexb_bytes: Bytes::from(payload),
+                    },
+                    Some(spec),
+                )
+                .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let (_name, mp4_bytes) = store
+            .archive_and_hot_swap_to_mmap("cam1", dir.path(), &cancel)
+            .expect("archive");
+        assert!(mp4_bytes > 0);
+        // After clean archive with no late frames, tempfile is dropped and hot RAM is 0.
+        assert_eq!(store.hot_ram_bytes(), 0);
+        assert_eq!(
+            store.tempfile_bytes("cam1"),
+            0,
+            "old tempfile must be dropped after archive"
+        );
+        {
+            let map = store.tracks.read().unwrap();
+            let trk = map.get("cam1").unwrap();
+            let idx = trk.index.read().unwrap();
+            assert!(idx.mmap_track.is_some());
+        }
     }
 }

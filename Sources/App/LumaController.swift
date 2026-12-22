@@ -363,7 +363,7 @@ final class LumaController {
         closeAlignmentPreview()
         statusMessage = message
         syncEffectiveCapturePipeline()
-        syncCellularHotStandbyGating(unackedFrames: 0)
+        syncCellularHotStandbyGating()
     }
 
     private func startBindCountdown(requestId: UInt64, hostName: String, hostEndpointId: String, timeoutSec: UInt32) {
@@ -435,7 +435,9 @@ final class LumaController {
             if state == .connected {
                 lanBridge?.updateLinkState(connected: true, pathKind: path)
                 isPaired = client?.isPaired() ?? true
-                statusMessage = ""
+                if !statusMessage.contains("存储空间不足") {
+                    statusMessage = ""
+                }
                 if !deviceId.isEmpty && deviceId != previousDeviceId {
                     captureEngine?.invalidateClientTrack()
                 }
@@ -467,9 +469,8 @@ final class LumaController {
                 unpairConfirmPending = false
                 unpairResetTask?.cancel()
             } else if previousMode == .record {
-                let pending = client?.getTelemetry().unackedFrames ?? unackedFrames
-                unackedFrames = pending
-                postStopDraining = (isPaired && connState != .unpaired && pending > 0)
+                // Hold 5G drain until CaptureEngine finishes exiting .record and unackedFrames == 0.
+                postStopDraining = (isPaired && connState != .unpaired)
             }
             syncEffectiveCapturePipeline()
             syncCellularHotStandbyGating()
@@ -512,26 +513,23 @@ final class LumaController {
             resetToUnpairedState(message: msg)
 
         case let .storageFull(fullEpoch):
-            if hostRequestedMode == .record && (fullEpoch == epoch || fullEpoch == 0) {
-                hostRequestedMode = .standby
+            guard hostRequestedMode == .record && (fullEpoch == epoch || fullEpoch == 0) else {
+                break
             }
+            hostRequestedMode = .standby
             captureEngine?.invalidateClientTrack()
             syncEffectiveCapturePipeline()
-            let pending = client?.getTelemetry().unackedFrames ?? unackedFrames
-            unackedFrames = pending
-            postStopDraining = (isPaired && connState != .unpaired && pending > 0)
-            syncCellularHotStandbyGating(unackedFrames: pending)
+            postStopDraining = (isPaired && connState != .unpaired)
+            syncCellularHotStandbyGating()
             statusMessage = "存储空间不足 (<512MB)，已停止录制 (E#\(fullEpoch))"
         }
     }
 
-    private func syncCellularHotStandbyGating(unackedFrames framesOverride: UInt32? = nil) {
-        let pending = framesOverride ?? unackedFrames
+    private func syncCellularHotStandbyGating() {
         let wanted = shouldEnableCellularHotStandby(
             mode: activeCaptureMode,
             isPaired: isPaired && connState != .unpaired,
-            postStopDraining: postStopDraining,
-            unackedFrames: pending
+            postStopDraining: postStopDraining
         )
         if lastCellularStandbyWanted != wanted {
             lastCellularStandbyWanted = wanted
@@ -602,10 +600,11 @@ final class LumaController {
         pathKind = snap.pathKind
         networkKind = snap.networkKind
         lanBridge?.updateLinkState(connected: connState == .connected, pathKind: snap.pathKind)
-        if activeCaptureMode != .record && snap.unackedFrames == 0 {
+        let pipelineRecording = captureEngine?.isRecordingPipelineActive ?? false
+        if activeCaptureMode != .record && !pipelineRecording && snap.unackedFrames == 0 {
             postStopDraining = false
         }
-        syncCellularHotStandbyGating(unackedFrames: snap.unackedFrames)
+        syncCellularHotStandbyGating()
     }
 
     private func pollTelemetryAndHealth() {
@@ -624,13 +623,14 @@ final class LumaController {
         if isBlackoutActive || isInBackground {
             if isInBackground || postStopDraining || backgroundTaskId != .invalid {
                 let snap = client.getTelemetry()
-                if snap.unackedFrames == 0 && activeCaptureMode != .record {
+                let pipelineRecording = captureEngine?.isRecordingPipelineActive ?? false
+                if snap.unackedFrames == 0 && activeCaptureMode != .record && !pipelineRecording {
                     postStopDraining = false
                     if backgroundTaskId != .invalid {
                         endDrainBackgroundTask()
                     }
                 }
-                syncCellularHotStandbyGating(unackedFrames: snap.unackedFrames)
+                syncCellularHotStandbyGating()
             }
             return
         }

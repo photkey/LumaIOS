@@ -26,7 +26,7 @@ use crate::transport_iroh::custom::{LUMALAN0_TRANSPORT_ID, LUMAUDP2_TRANSPORT_ID
 /// be advertised as P2P hole-punch candidates.
 #[inline]
 pub fn is_filtered_candidate_ip(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let [a, b, c, d] = v4.octets();
             (a == 10 && b == 20 && c == 0 && d <= 3)
@@ -208,7 +208,7 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
 }
 
 fn is_lan_ip_with_local_prefixes(ip: IpAddr, local_v6_prefixes: &[[u16; 4]]) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
         IpAddr::V6(v6) => {
             if v6.is_loopback()
@@ -283,22 +283,6 @@ pub fn resolve_relay_map(
             Ok(RelayMap::from_iter(configs))
         }
     }
-}
-
-/// Converts typed `IrohRelayMode`, optional custom URLs, and Bearer token into `iroh::RelayMode`.
-pub fn resolve_relay_mode(
-    mode: IrohRelayMode,
-    custom_urls: &[String],
-    auth_token: Option<&str>,
-) -> Result<RelayMode, String> {
-    if mode == IrohRelayMode::Disabled {
-        return Ok(RelayMode::Disabled);
-    }
-    Ok(RelayMode::Custom(resolve_relay_map(
-        mode,
-        custom_urls,
-        auth_token,
-    )?))
 }
 
 /// Synchronizes a live `iroh::Endpoint`'s active `RelayMap` from `prev_map` to `target_map` without rebinding.
@@ -471,45 +455,6 @@ pub async fn bind_endpoint_with_opts(
         opts,
         #[cfg(feature = "host")]
         enable_mdns_service,
-    )
-    .await
-}
-
-pub async fn bind_endpoint(
-    secret_key: Option<SecretKey>,
-    alpns: Vec<Vec<u8>>,
-    relay_mode: RelayMode,
-    bind_port: Option<u16>,
-    loopback_only: bool,
-    #[cfg(feature = "host")] enable_mdns_service: Option<&str>,
-) -> Result<(Endpoint, Option<MdnsHandle>), String> {
-    bind_endpoint_with_opts(
-        secret_key,
-        alpns,
-        relay_mode,
-        bind_port,
-        loopback_only,
-        EndpointBindOptions::default(),
-        #[cfg(feature = "host")]
-        enable_mdns_service,
-    )
-    .await
-}
-
-pub async fn bind_client_endpoint_on_port(
-    secret_key: Option<SecretKey>,
-    alpns: Vec<Vec<u8>>,
-    relay_mode: RelayMode,
-    bind_port: Option<u16>,
-    loopback_only: bool,
-) -> Result<Endpoint, String> {
-    bind_client_endpoint_with_opts(
-        secret_key,
-        alpns,
-        relay_mode,
-        bind_port,
-        loopback_only,
-        EndpointBindOptions::default(),
     )
     .await
 }

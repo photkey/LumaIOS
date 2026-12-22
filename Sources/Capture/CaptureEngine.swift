@@ -57,6 +57,7 @@ final class CaptureEngine: NSObject,
 
     private let healthLock = NSLock()
     private var healthCode: String = "ok"
+    private var recordingPipelineActive: Bool = false
 
     private var notificationTokens: [NSObjectProtocol] = []
 
@@ -87,6 +88,19 @@ final class CaptureEngine: NSObject,
         healthLock.lock()
         defer { healthLock.unlock() }
         return healthCode
+    }
+
+    var isRecordingPipelineActive: Bool {
+        healthLock.lock()
+        defer { healthLock.unlock() }
+        return recordingPipelineActive
+    }
+
+    private func updateRecordingPipelineActiveLocked() {
+        let active = (desiredMode == .record) || (activeTrackKey?.mode == CaptureMode.record.rawValue)
+        healthLock.lock()
+        recordingPipelineActive = active
+        healthLock.unlock()
     }
 
     func capabilities(bluetoothAudio: Bool) -> DeviceCapabilities {
@@ -133,6 +147,7 @@ final class CaptureEngine: NSObject,
             self.desiredMode = mode
             self.desiredEpoch = epoch
             self.desiredEmitTrack = emitTrackToHost
+            self.updateRecordingPipelineActiveLocked()
             self.applyCapturePipelineLocked()
         }
     }
@@ -352,7 +367,9 @@ final class CaptureEngine: NSObject,
 
     func invalidateClientTrack() {
         configQueue.async { [weak self] in
-            self?.activeTrackKey = nil
+            guard let self else { return }
+            self.activeTrackKey = nil
+            self.updateRecordingPipelineActiveLocked()
         }
     }
 
@@ -425,6 +442,7 @@ final class CaptureEngine: NSObject,
         if hadTrack {
             try? client.endTrack()
         }
+        updateRecordingPipelineActiveLocked()
     }
 
     private func applyCapturePipelineLocked() {
@@ -444,6 +462,9 @@ final class CaptureEngine: NSObject,
             currentWidth = 0
             currentHeight = 0
             currentFps = 0
+            if currentHealthCode == "track_begin_failed" {
+                setHealthCode("ok")
+            }
             return
         }
 
@@ -647,10 +668,12 @@ final class CaptureEngine: NSObject,
                         do {
                             try client.beginTrack(params: trackParams)
                             activeTrackKey = desiredTrackKey
+                            updateRecordingPipelineActiveLocked()
                             existingEnc.requestKeyFrame(force: true)
                         } catch {
                             swapEncoder(nil)?.stop()
                             activeTrackKey = nil
+                            updateRecordingPipelineActiveLocked()
                             failureCodeOut = "track_begin_failed"
                             return false
                         }
@@ -676,6 +699,7 @@ final class CaptureEngine: NSObject,
         if shouldEndTrack {
             activeTrackKey = nil
             try? client.endTrack()
+            updateRecordingPipelineActiveLocked()
         }
 
         var newEncoder: VideoToolboxEncoder?
@@ -823,10 +847,12 @@ final class CaptureEngine: NSObject,
             do {
                 try client.beginTrack(params: trackParams)
                 activeTrackKey = desiredTrackKey
+                updateRecordingPipelineActiveLocked()
                 _ = swapEncoder(newEncoder)
             } catch {
                 newEncoder.stop()
                 activeTrackKey = nil
+                updateRecordingPipelineActiveLocked()
                 failureCodeOut = "track_begin_failed"
                 return false
             }

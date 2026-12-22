@@ -1,8 +1,10 @@
-use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -10,21 +12,25 @@ use iroh::endpoint::transports::CustomTransport;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::task::JoinSet;
 pub use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::clock::{CLOCK_PING_LEN, ClockPing, ClockPong, clock_mono_us, clock_utc_us};
-use crate::crypto::{default_iroh_relay_url, default_relay_token, default_udp_relay_addr, write_file_atomic};
+use crate::crypto::{
+    default_iroh_relay_url, default_relay_token, default_udp_relay_addr, write_file_atomic,
+};
 use crate::protocol::{
-    ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, FLAG_KEYFRAME, HostMsg,
-    IrohRelayMode, LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink,
-    LtpFrameHeader, LumaRoutingMode, MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection,
-    NetHostEvent, PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PRIO_CONTROL,
-    PersistedPairedDevice, PersistedPairedStore, SessionStoreReader, TrackDrainProgress, TrackSpec,
-    TrackStopReason, UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME,
-    VideoPostParams, encode_device_code, is_ctrl_wire_format_error, next_conn_gen,
-    parse_device_code, read_ctrl_msg, write_ctrl_msg,
+    ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, EpochSpoolSummary,
+    FLAG_KEYFRAME, HostMsg, IrohRelayMode, LTP_FRAME_HEADER_LEN, LTP_PROTOCOL_VERSION,
+    LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader, LumaRoutingMode,
+    MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection, NetHostEvent,
+    PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PRIO_CONTROL, PersistedPairedDevice,
+    PersistedPairedStore, SessionStoreReader, TrackDrainProgress, TrackSpec, TrackStopReason,
+    UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, VideoPostParams,
+    encode_device_code, next_conn_gen, parse_device_code, read_ctrl_msg, write_ctrl_msg,
 };
 use crate::transport_iroh::{
     EndpointBindOptions, LumaPathSelector, LumaUdpRelayTransport, MdnsHandle,
@@ -42,6 +48,30 @@ const EXTRA_EVENT_KEYFRAME_RESERVE: usize = EXTRA_EVENT_CONTROL_RESERVE / 2;
 const ARCHIVE_WATERMARK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_MEDIA_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_PENDING_LIVE_UNI_STREAMS: usize = 256;
+const HOST_INGEST_QUEUE_CAPACITY: usize = 4096;
+const UNPAIR_FORCE_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+const STALE_BACKFILL_DRAINED_COOLDOWN: Duration = Duration::from_millis(500);
+
+struct HostIngestJob {
+    store: Arc<UnifiedSessionStore>,
+    device_id: String,
+    epoch: u64,
+    spec: TrackSpec,
+    frame_id: u32,
+    gop_idr_frame_id: u32,
+    capture_utc_us: i64,
+    flags: u32,
+    annexb: Bytes,
+    is_backfill: bool,
+    ctrl_tx: mpsc::UnboundedSender<HostMsg>,
+    alive: Arc<AtomicBool>,
+}
+
+enum HostIngestCmd {
+    Frame(Box<HostIngestJob>),
+    Shutdown,
+}
 
 #[inline]
 fn try_send_extra_event(tx: &mpsc::Sender<NetHostEvent>, ev: NetHostEvent) -> Option<NetHostEvent> {
@@ -169,10 +199,9 @@ struct HostShared {
     addr_hints: RwLock<HashMap<EndpointId, Vec<SocketAddr>>>,
     unpaired_lan_hints: RwLock<HashMap<EndpointId, (Vec<SocketAddr>, Instant)>>,
     device_consumers: RwLock<HashMap<String, (bool, bool)>>,
-    track_specs: RwLock<HashMap<String, TrackSpec>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
-    protocol_err_cooldown: Mutex<HashMap<String, Instant>>,
     live_frame_sink: RwLock<Option<Arc<dyn LiveFrameSink>>>,
+    ingest_tx: mpsc::Sender<HostIngestCmd>,
     event_tx: broadcast::Sender<NetHostEvent>,
     extra_event_tx: Option<mpsc::Sender<NetHostEvent>>,
     rt_handle: tokio::runtime::Handle,
@@ -201,9 +230,11 @@ impl HostShared {
     }
 
     fn store_for_epoch(&self, epoch: u64) -> Option<Arc<UnifiedSessionStore>> {
-        let cur = self.current_store();
-        if cur.epoch() == epoch {
-            return Some(cur);
+        if self.active_mode.load(Ordering::Acquire) == MODE_RECORD {
+            let cur = self.current_store();
+            if cur.epoch() == epoch {
+                return Some(cur);
+            }
         }
         let drain = self
             .draining_record_store
@@ -227,13 +258,7 @@ impl HostShared {
         LumaRoutingMode,
     ) {
         let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
-        let eff_iroh_tok = if cfg.iroh_relay_mode != IrohRelayMode::Disabled
-            && cfg.iroh_relay_token.trim().is_empty()
-        {
-            default_relay_token()
-        } else {
-            cfg.iroh_relay_token.clone()
-        };
+        let eff_iroh_tok = resolve_effective_relay_token(cfg.iroh_relay_mode, &cfg.iroh_relay_token);
         let eff_udp = resolve_effective_udp_relay_str(cfg.iroh_relay_mode, &cfg.udp_relay_addr);
         (
             cfg.iroh_relay_mode,
@@ -477,42 +502,13 @@ impl HostShared {
         });
     }
 
-    fn arm_protocol_err_cooldown(&self, device_id: &str) {
-        self.protocol_err_cooldown
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(device_id.to_string(), Instant::now() + Duration::from_secs(15));
-    }
-
-    #[cfg(test)]
-    fn active_protocol_err_cooldown(&self, device_id: &str, now: Instant) -> Option<Instant> {
-        self.protocol_err_cooldown
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(device_id)
-            .copied()
-            .filter(|&until| until > now)
-    }
-
-    fn clear_protocol_err_cooldown(&self, device_id: &str) {
-        self.protocol_err_cooldown
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(device_id);
-    }
-
     fn remove_paired_entry(self: &Arc<Self>, device_id: &str) -> Option<PersistedPairedDevice> {
-        self.clear_protocol_err_cooldown(device_id);
         let removed = self
             .paired_devices
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(device_id);
         self.device_consumers
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(device_id);
-        self.track_specs
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(device_id);
@@ -611,6 +607,14 @@ pub struct LumaHost {
     shared: Arc<HostShared>,
     router: Router,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    ingest_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for LumaHost {
+    fn drop(&mut self) {
+        self.shared.shutdown.cancel();
+        let _ = self.shared.ingest_tx.try_send(HostIngestCmd::Shutdown);
+    }
 }
 
 impl LumaHost {
@@ -636,8 +640,10 @@ impl LumaHost {
             .secret_key
             .clone()
             .unwrap_or_else(iroh::SecretKey::generate);
-        let init_udp_addr = resolve_udp_relay_socket_addr(config.iroh_relay_mode, &config.udp_relay_addr);
-        let init_udp_token = resolve_effective_relay_token(config.iroh_relay_mode, &config.iroh_relay_token);
+        let init_udp_addr =
+            resolve_udp_relay_socket_addr(config.iroh_relay_mode, &config.udp_relay_addr).await;
+        let init_udp_token =
+            resolve_effective_relay_token(config.iroh_relay_mode, &config.iroh_relay_token);
         let udp_relay_transport = Arc::new(LumaUdpRelayTransport::new(
             sk.clone(),
             init_udp_addr,
@@ -673,6 +679,7 @@ impl LumaHost {
         .map_err(ClientError::Transport)?;
 
         let (event_tx, _) = broadcast::channel(512);
+        let (ingest_tx, ingest_rx) = mpsc::channel(HOST_INGEST_QUEUE_CAPACITY);
         let store = Arc::new(UnifiedSessionStore::new(&config.session_id, 1));
         let shutdown = CancellationToken::new();
 
@@ -699,10 +706,9 @@ impl LumaHost {
             addr_hints: RwLock::new(HashMap::new()),
             unpaired_lan_hints: RwLock::new(HashMap::new()),
             device_consumers: RwLock::new(HashMap::new()),
-            track_specs: RwLock::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
-            protocol_err_cooldown: Mutex::new(HashMap::new()),
             live_frame_sink: RwLock::new(None),
+            ingest_tx,
             event_tx,
             extra_event_tx,
             rt_handle: tokio::runtime::Handle::current(),
@@ -711,6 +717,12 @@ impl LumaHost {
         if let Some(reason) = paired_reset_reason {
             shared.emit(NetHostEvent::PairedStoreReset { reason });
         }
+
+        let ingest_weak = Arc::downgrade(&shared);
+        let ingest_thread = std::thread::Builder::new()
+            .name("luma-host-ingest".to_string())
+            .spawn(move || run_host_ingest_worker(ingest_weak, ingest_rx))
+            .map_err(|e| ClientError::Io(format!("spawn host ingest worker: {e}")))?;
 
         let router = Router::builder(endpoint)
             .accept(
@@ -727,6 +739,7 @@ impl LumaHost {
             shared,
             router,
             tasks: Mutex::new(vec![relay_status_task]),
+            ingest_thread: Mutex::new(Some(ingest_thread)),
         })
     }
 
@@ -956,16 +969,16 @@ impl LumaHost {
             return Err(ClientError::BindRejected(reject_msg));
         }
 
-        if let Ok(Some(ClientMsg::Capabilities(caps))) =
-            tokio::time::timeout(Duration::from_millis(200), read_ctrl_msg::<_, ClientMsg>(&mut recv))
-                .await
-                .unwrap_or(Ok(None))
+        let initial_caps = match tokio::time::timeout(
+            Duration::from_millis(200),
+            read_ctrl_msg::<_, ClientMsg>(&mut recv),
+        )
+        .await
+        .unwrap_or(Ok(None))
         {
-            self.shared.emit(NetHostEvent::CapabilitiesUpdated {
-                device_id: provisional_device_id.clone(),
-                capabilities: caps,
-            });
-        }
+            Ok(Some(ClientMsg::Capabilities(caps))) => Some(caps),
+            _ => None,
+        };
 
         let alias = if identity.device_model.trim().is_empty() {
             provisional_alias
@@ -1002,10 +1015,16 @@ impl LumaHost {
         .await;
 
         self.shared.emit(NetHostEvent::BindSucceeded {
-            device_id: provisional_device_id,
+            device_id: provisional_device_id.clone(),
             peer_endpoint_id: canonical_peer_code,
             alias,
         });
+        if let Some(caps) = initial_caps {
+            self.shared.emit(NetHostEvent::CapabilitiesUpdated {
+                device_id: provisional_device_id,
+                capabilities: caps,
+            });
+        }
 
         let _ = send.finish();
         conn.close(0u32.into(), b"bind_complete");
@@ -1074,18 +1093,37 @@ impl LumaHost {
         let prev_epoch = self.shared.active_epoch.load(Ordering::Acquire);
         let prev_mode = self.shared.active_mode.load(Ordering::Acquire);
         let prev_store = self.shared.current_store();
+        let mut epochs_to_drain: Vec<u64> = Vec::with_capacity(2);
         if prev_mode == MODE_RECORD && mode == MODE_LIVE {
-            *self
+            let mut drain_guard = self
                 .shared
                 .draining_record_store
                 .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some((prev_epoch, prev_store));
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((old_dep, _)) = drain_guard.replace((prev_epoch, prev_store))
+                && old_dep != prev_epoch
+                && !epochs_to_drain.contains(&old_dep)
+            {
+                epochs_to_drain.push(old_dep);
+            }
         } else if mode == MODE_RECORD {
-            *self
+            let mut drain_guard = self
                 .shared
                 .draining_record_store
                 .write()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((old_dep, _)) = drain_guard.take()
+                && old_dep != new_epoch
+                && !epochs_to_drain.contains(&old_dep)
+            {
+                epochs_to_drain.push(old_dep);
+            }
+            if prev_mode == MODE_RECORD
+                && prev_epoch != new_epoch
+                && !epochs_to_drain.contains(&prev_epoch)
+            {
+                epochs_to_drain.push(prev_epoch);
+            }
         }
 
         let new_store = Arc::new(UnifiedSessionStore::new(session_id, new_epoch));
@@ -1096,10 +1134,10 @@ impl LumaHost {
 
         let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         for (dev_id, peer) in peers.iter() {
-            if mode == MODE_RECORD && prev_mode == MODE_RECORD && prev_epoch < new_epoch {
+            for &drained_ep in &epochs_to_drain {
                 let _ = peer
                     .ctrl_tx
-                    .send(HostMsg::ArchiveDrained { epoch: prev_epoch });
+                    .send(HostMsg::ArchiveDrained { epoch: drained_ep });
             }
             let hw_mode = self.shared.target_hw_mode_for_device(dev_id);
             let _ = peer.ctrl_tx.send(HostMsg::SetCaptureState {
@@ -1263,6 +1301,13 @@ impl LumaHost {
             let _ = peer.ctrl_tx.send(HostMsg::Unpair {
                 reason: reason.into(),
             });
+            let shutdown = peer.shutdown.clone();
+            let conn = peer.conn.clone();
+            self.shared.rt_handle.spawn(async move {
+                tokio::time::sleep(UNPAIR_FORCE_CLOSE_TIMEOUT).await;
+                shutdown.cancel();
+                conn.close(401u32.into(), b"unpaired");
+            });
             self.shared.emit(NetHostEvent::DeviceDisconnected {
                 device_id: device_id.to_string(),
             });
@@ -1286,14 +1331,9 @@ impl LumaHost {
             Some(&iroh_relay_token),
         )
         .map_err(ClientError::InvalidConfig)?;
-        let eff_iroh_token =
-            if iroh_relay_mode != IrohRelayMode::Disabled && iroh_relay_token.trim().is_empty() {
-                default_relay_token()
-            } else {
-                iroh_relay_token.clone()
-            };
+        let eff_iroh_token = resolve_effective_relay_token(iroh_relay_mode, &iroh_relay_token);
         let eff_udp_str = resolve_effective_udp_relay_str(iroh_relay_mode, &udp_relay_addr);
-        let resolved_udp_sa = resolve_udp_relay_socket_addr(iroh_relay_mode, &udp_relay_addr);
+        let resolved_udp_sa = resolve_udp_relay_socket_addr(iroh_relay_mode, &udp_relay_addr).await;
 
         {
             let mut cfg = self
@@ -1361,6 +1401,19 @@ impl LumaHost {
         let _ = self.router.shutdown().await;
         self.shared.endpoint.close().await;
 
+        let _ = self.shared.ingest_tx.send(HostIngestCmd::Shutdown).await;
+        let ingest_join = self
+            .ingest_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = ingest_join {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+
         loop {
             let mut notified = std::pin::pin!(self.shared.paired_persist_done.notified());
             notified.as_mut().enable();
@@ -1403,6 +1456,31 @@ async fn accept_and_read_bind_resp(
     }
 }
 
+async fn reject_hello(
+    ctrl_send: &mut SendStream,
+    conn: &Connection,
+    code: u32,
+    reason: &[u8],
+) {
+    let _ = write_ctrl_msg(
+        ctrl_send,
+        &HostMsg::HelloAck {
+            accepted: false,
+            alias: String::new(),
+            host_utc_us: clock_utc_us(),
+            iroh_relay_mode: IrohRelayMode::Disabled,
+            custom_iroh_relay_urls: Vec::new(),
+            iroh_relay_token: String::new(),
+            udp_relay_addr: String::new(),
+            routing_mode: LumaRoutingMode::Auto,
+        },
+    )
+    .await;
+    let _ = ctrl_send.finish();
+    let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_send.stopped()).await;
+    conn.close(code.into(), reason);
+}
+
 async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Result<(), String> {
     let remote_id = conn.remote_id();
 
@@ -1443,7 +1521,7 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
             protocol_version,
             assigned_device_id,
             identity: _,
-            active_epoch: mobile_epoch,
+            active_epoch: _,
             spooled_epochs,
         } => {
             let mut ctrl_send = conn
@@ -1462,59 +1540,13 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
                 .map_err(|e| format!("write ctrl prelude: {e}"))?;
 
             if protocol_version != LTP_PROTOCOL_VERSION {
-                let (
-                    iroh_relay_mode,
-                    custom_iroh_relay_urls,
-                    iroh_relay_token,
-                    udp_relay_addr,
-                    routing_mode,
-                ) = shared.full_transport_policy_snapshot();
-                let _ = write_ctrl_msg(
-                    &mut ctrl_send,
-                    &HostMsg::HelloAck {
-                        accepted: false,
-                        alias: String::new(),
-                        host_utc_us: clock_utc_us(),
-                        iroh_relay_mode,
-                        custom_iroh_relay_urls,
-                        iroh_relay_token,
-                        udp_relay_addr,
-                        routing_mode,
-                    },
-                )
-                .await;
-                let _ = ctrl_send.finish();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                conn.close(1u32.into(), b"protocol_version_mismatch");
+                reject_hello(&mut ctrl_send, &conn, 1, b"protocol_version_mismatch").await;
                 return Err(format!("unsupported protocol_version {protocol_version}"));
             }
 
             let Ok((device_id, alias)) = shared.verify_hello(&remote_id, &assigned_device_id)
             else {
-                let (
-                    iroh_relay_mode,
-                    custom_iroh_relay_urls,
-                    iroh_relay_token,
-                    udp_relay_addr,
-                    routing_mode,
-                ) = shared.full_transport_policy_snapshot();
-                let _ = write_ctrl_msg(
-                    &mut ctrl_send,
-                    &HostMsg::HelloAck {
-                        accepted: false,
-                        alias: String::new(),
-                        host_utc_us: clock_utc_us(),
-                        iroh_relay_mode,
-                        custom_iroh_relay_urls,
-                        iroh_relay_token,
-                        udp_relay_addr,
-                        routing_mode,
-                    },
-                )
-                .await;
-                let _ = ctrl_send.finish();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                conn.close(401u32.into(), b"untrusted_host");
+                reject_hello(&mut ctrl_send, &conn, 401, b"untrusted_host").await;
                 return Err("untrusted mobile Hello".into());
             };
 
@@ -1540,52 +1572,17 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
             )
             .await?;
 
-            let host_epoch = shared.active_epoch.load(Ordering::Acquire);
-            let hw_mode = shared.target_hw_mode_for_device(&device_id);
-            write_ctrl_msg(
-                &mut ctrl_send,
-                &HostMsg::SetCaptureState {
-                    hw_mode,
-                    epoch: host_epoch,
-                },
-            )
-            .await?;
-
-            // Reconcile any spooled epochs reported in Hello against active/draining stores.
-            for summary in spooled_epochs {
-                if let Some(st) = shared.store_for_epoch(summary.epoch) {
-                    if let Some(total) = summary.total_frames {
-                        st.set_track_progress_hint(&device_id, Some(total), Some(true));
-                    }
-                    let progress = st.drain_progress(&device_id);
-                    let complete = progress.track_finished
-                        && progress
-                            .expected_total_frames
-                            .is_some_and(|exp| progress.contiguous_frames >= exp);
-                    let _ = write_ctrl_msg(
-                        &mut ctrl_send,
-                        &HostMsg::ArchiveWatermark {
-                            epoch: summary.epoch,
-                            contiguous_frames: progress.contiguous_frames,
-                            complete,
-                        },
-                    )
-                    .await;
-                } else if summary.epoch < host_epoch {
-                    let _ = write_ctrl_msg(
-                        &mut ctrl_send,
-                        &HostMsg::ArchiveDrained {
-                            epoch: summary.epoch,
-                        },
-                    )
-                    .await;
-                }
-            }
-            let _ = mobile_epoch;
-
             shared.record_conn_addr_hints(&conn);
-            shared.clear_protocol_err_cooldown(&device_id);
-            run_active_peer_session(shared, conn, ctrl_send, ctrl_recv, device_id, alias).await
+            run_active_peer_session(
+                shared,
+                conn,
+                ctrl_send,
+                ctrl_recv,
+                device_id,
+                alias,
+                spooled_epochs,
+            )
+            .await
         }
         other => {
             warn!("unexpected initial ClientMsg on host ALPN_LTP_V2: {other:?}");
@@ -1602,14 +1599,56 @@ async fn run_active_peer_session(
     mut ctrl_recv: RecvStream,
     device_id: String,
     alias: String,
+    spooled_epochs: Vec<EpochSpoolSummary>,
 ) -> Result<(), String> {
     let conn_gen = next_conn_gen();
     let alive = Arc::new(AtomicBool::new(true));
     let session_cancel = shared.shutdown.child_token();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<HostMsg>();
 
+    // Atomically verify pairing and register PeerHandle BEFORE enqueuing the initial
+    // `SetCaptureState` and spool reconciliation so concurrent `advance_epoch` or `unpair_peer`
+    // can never be lost or reordered around peer activation.
     let old_peer = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let still_paired = shared
+            .paired_devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&device_id);
+        if !still_paired || shared.shutdown.is_cancelled() {
+            conn.close(401u32.into(), b"unpaired");
+            return Ok(());
+        }
+        let host_epoch = shared.active_epoch.load(Ordering::Acquire);
+        let hw_mode = shared.target_hw_mode_for_device(&device_id);
+        let _ = ctrl_tx.send(HostMsg::SetCaptureState {
+            hw_mode,
+            epoch: host_epoch,
+        });
+        for summary in spooled_epochs {
+            if let Some(st) = shared.store_for_epoch(summary.epoch) {
+                if let Some(total) = summary.total_frames {
+                    st.set_track_progress_hint(&device_id, Some(total), Some(true));
+                }
+                let progress = st.drain_progress(&device_id);
+                let complete = progress.track_finished
+                    && progress
+                        .expected_total_frames
+                        .is_some_and(|exp| progress.contiguous_frames >= exp);
+                let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
+                    epoch: summary.epoch,
+                    contiguous_frames: progress.contiguous_frames,
+                    complete,
+                });
+            } else {
+                // Any spooled epoch not tracked by active/draining stores (including higher epochs
+                // left over from before a desktop host restart) is abandoned immediately.
+                let _ = ctrl_tx.send(HostMsg::ArchiveDrained {
+                    epoch: summary.epoch,
+                });
+            }
+        }
         peers.insert(
             device_id.clone(),
             PeerHandle {
@@ -1651,15 +1690,21 @@ async fn run_active_peer_session(
             let mut hb = tokio::time::interval(HEARTBEAT_INTERVAL);
             let mut wm_tick = tokio::time::interval(ARCHIVE_WATERMARK_INTERVAL);
             let mut last_wm_sent: HashMap<u64, (u32, bool)> = HashMap::new();
+            let mut sent_unpair = false;
             loop {
                 tokio::select! {
                     _ = tok.cancelled() => break,
                     maybe_msg = ctrl_rx.recv() => match maybe_msg {
                         Some(msg) => {
+                            let is_unpair = matches!(msg, HostMsg::Unpair { .. });
                             if let HostMsg::ArchiveWatermark { epoch, contiguous_frames, complete } = msg {
                                 last_wm_sent.insert(epoch, (contiguous_frames, complete));
                             }
                             if write_ctrl_msg(&mut ctrl_send, &msg).await.is_err() {
+                                break;
+                            }
+                            if is_unpair {
+                                sent_unpair = true;
                                 break;
                             }
                         }
@@ -1715,7 +1760,12 @@ async fn run_active_peer_session(
                 }
             }
             let _ = ctrl_send.finish();
-            c.close(0u32.into(), b"host_ctrl_writer_ended");
+            if sent_unpair {
+                let _ = tokio::time::timeout(UNPAIR_FORCE_CLOSE_TIMEOUT, ctrl_send.stopped()).await;
+                c.close(401u32.into(), b"unpaired");
+            } else {
+                c.close(0u32.into(), b"host_ctrl_writer_ended");
+            }
         })
     };
 
@@ -1749,45 +1799,76 @@ async fn run_active_peer_session(
         })
     };
 
-    // Task C: Uni-Stream Media Receiver (`0x02 Live Frame` & `0x03 Backfill`)
+    // Task C: Ordered Single-Task Live Uni-Stream Receiver (`0x02`) + Bounded Backfill Set (`0x03`)
     let media_handle = {
         let s = Arc::clone(&shared);
         let tok = session_cancel.clone();
         let c = conn.clone();
         let dev = device_id.clone();
         let tx = ctrl_tx.clone();
+        let alive_m = Arc::clone(&alive);
         let inbound_ms = Arc::clone(&last_inbound_mono_ms);
         tokio::spawn(async move {
+            let mut pending_uni: Vec<PendingUniStream> = Vec::with_capacity(16);
+            let mut backfill_set: JoinSet<()> = JoinSet::new();
             loop {
                 tokio::select! {
+                    biased;
                     _ = tok.cancelled() => break,
+                    ready = poll_next_ready_uni(&mut pending_uni) => {
+                        inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
+                        match ready {
+                            ReadyUni::Live(raw_frame) => {
+                                if alive_m.load(Ordering::Acquire) {
+                                    dispatch_live_frame_bytes(
+                                        &s,
+                                        &dev,
+                                        &tx,
+                                        &alive_m,
+                                        raw_frame,
+                                    )
+                                    .await;
+                                }
+                            }
+                            ReadyUni::Backfill(mut uni) => {
+                                let s2 = Arc::clone(&s);
+                                let dev2 = dev.clone();
+                                let tx2 = tx.clone();
+                                let alive2 = Arc::clone(&alive_m);
+                                let tok2 = tok.clone();
+                                let inbound2 = Arc::clone(&inbound_ms);
+                                backfill_set.spawn(async move {
+                                    handle_backfill_stream(
+                                        &s2,
+                                        &dev2,
+                                        &tx2,
+                                        &alive2,
+                                        &tok2,
+                                        &mut uni,
+                                        inbound2,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                    }
                     res = c.accept_uni() => match res {
-                        Ok(mut uni) => {
-                            let s2 = Arc::clone(&s);
-                            let dev2 = dev.clone();
-                            let tx2 = tx.clone();
-                            let inbound2 = Arc::clone(&inbound_ms);
-                            tokio::spawn(async move {
-                                let mut kind = [0u8; 1];
-                                if uni.read_exact(&mut kind).await.is_err() {
-                                    return;
-                                }
-                                inbound2.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
-                                match kind[0] {
-                                    UNI_STREAM_LIVE_FRAME => {
-                                        handle_live_frame_stream(&s2, &dev2, &tx2, &mut uni).await;
-                                    }
-                                    UNI_STREAM_BACKFILL => {
-                                        handle_backfill_stream(&s2, &dev2, &tx2, &mut uni, inbound2).await;
-                                    }
-                                    _ => {}
-                                }
+                        Ok(uni) => {
+                            if pending_uni.len() >= MAX_PENDING_LIVE_UNI_STREAMS {
+                                pending_uni.remove(0);
+                            }
+                            pending_uni.push(PendingUniStream {
+                                stream: uni,
+                                kind_read: false,
+                                buf: Vec::new(),
                             });
                         }
                         Err(_) => break,
-                    }
+                    },
+                    Some(_) = backfill_set.join_next(), if !backfill_set.is_empty() => {}
                 }
             }
+            backfill_set.abort_all();
         })
     };
 
@@ -1807,15 +1888,14 @@ async fn run_active_peer_session(
             res = read_ctrl_msg::<_, ClientMsg>(&mut ctrl_recv) => match res {
                 Ok(Some(msg)) => {
                     last_inbound_mono_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
-                    if !handle_client_ctrl_msg(&shared, &conn, &ctrl_tx, &device_id, &alias, msg) {
+                    if !alive.load(Ordering::Acquire)
+                        || !handle_client_ctrl_msg(&shared, &conn, &ctrl_tx, &device_id, &alias, msg)
+                    {
                         break;
                     }
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    if is_ctrl_wire_format_error(&err) {
-                        shared.arm_protocol_err_cooldown(&device_id);
-                    }
                     debug!(%device_id, "host ctrl read error: {err}");
                     break;
                 }
@@ -1846,6 +1926,102 @@ async fn run_active_peer_session(
         shared.emit(NetHostEvent::DeviceDisconnected { device_id });
     }
     Ok(())
+}
+
+struct PendingUniStream {
+    stream: RecvStream,
+    kind_read: bool,
+    buf: Vec<u8>,
+}
+
+enum ReadyUni {
+    Live(Vec<u8>),
+    Backfill(RecvStream),
+}
+
+async fn poll_next_ready_uni(pending: &mut Vec<PendingUniStream>) -> ReadyUni {
+    if pending.is_empty() {
+        return std::future::pending().await;
+    }
+    std::future::poll_fn(|cx| {
+        let mut idx = 0usize;
+        let mut tmp = [0u8; 16 * 1024];
+        while idx < pending.len() {
+            let item = &mut pending[idx];
+            if !item.kind_read {
+                let mut kind_byte = [0u8; 1];
+                let mut rbuf = ReadBuf::new(&mut kind_byte);
+                match Pin::new(&mut item.stream).poll_read(cx, &mut rbuf) {
+                    Poll::Pending => {
+                        idx += 1;
+                        continue;
+                    }
+                    Poll::Ready(Ok(())) => {
+                        if rbuf.filled().is_empty() {
+                            pending.remove(idx);
+                            continue;
+                        }
+                        match kind_byte[0] {
+                            UNI_STREAM_BACKFILL => {
+                                let ready = pending.remove(idx);
+                                return Poll::Ready(ReadyUni::Backfill(ready.stream));
+                            }
+                            UNI_STREAM_LIVE_FRAME => {
+                                item.kind_read = true;
+                                item.buf.reserve(4096);
+                            }
+                            _ => {
+                                pending.remove(idx);
+                                continue;
+                            }
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        pending.remove(idx);
+                        continue;
+                    }
+                }
+            }
+
+            let mut drop_stream = false;
+            let mut finished = false;
+            loop {
+                let mut rbuf = ReadBuf::new(&mut tmp);
+                match Pin::new(&mut item.stream).poll_read(cx, &mut rbuf) {
+                    Poll::Pending => break,
+                    Poll::Ready(Ok(())) => {
+                        let filled = rbuf.filled();
+                        if filled.is_empty() {
+                            finished = true;
+                            break;
+                        }
+                        if item.buf.len().saturating_add(filled.len())
+                            > LTP_FRAME_HEADER_LEN + MAX_MEDIA_FRAME_BYTES
+                        {
+                            drop_stream = true;
+                            break;
+                        }
+                        item.buf.extend_from_slice(filled);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        drop_stream = true;
+                        break;
+                    }
+                }
+            }
+            if finished {
+                let ready = pending.remove(idx);
+                return Poll::Ready(ReadyUni::Live(ready.buf));
+            }
+            if drop_stream {
+                pending.remove(idx);
+                continue;
+            }
+            idx += 1;
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 fn handle_client_ctrl_msg(
@@ -1914,32 +2090,28 @@ fn handle_client_ctrl_msg(
         ClientMsg::Heartbeat
         | ClientMsg::LanPresence
         | ClientMsg::BindResponse { .. }
-        | ClientMsg::Hello { .. }
-        | ClientMsg::HelloAck { .. } => {}
+        | ClientMsg::Hello { .. } => {}
     }
     true
 }
 
-async fn handle_live_frame_stream(
+async fn dispatch_live_frame_bytes(
     shared: &Arc<HostShared>,
     device_id: &str,
     ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
-    uni: &mut RecvStream,
+    alive: &Arc<AtomicBool>,
+    raw_frame: Vec<u8>,
 ) {
-    let mut hdr_buf = [0u8; crate::protocol::LTP_FRAME_HEADER_LEN];
-    if uni.read_exact(&mut hdr_buf).await.is_err() {
+    if raw_frame.len() < LTP_FRAME_HEADER_LEN || !alive.load(Ordering::Acquire) {
         return;
     }
-    let Ok(hdr) = LtpFrameHeader::decode(&hdr_buf) else {
+    let Ok(hdr) = LtpFrameHeader::decode(&raw_frame[..LTP_FRAME_HEADER_LEN]) else {
         return;
     };
     let Ok(spec) = hdr.track_spec() else {
         return;
     };
-    let Ok(payload) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
-        return;
-    };
-    let mut annexb = Some(Bytes::from(payload));
+    let mut annexb = Some(Bytes::from(raw_frame).slice(LTP_FRAME_HEADER_LEN..));
     let active_epoch = shared.active_epoch.load(Ordering::Acquire);
     let frame_epoch = u64::from(hdr.epoch);
     let record_store = if hdr.is_mode_record() {
@@ -1949,15 +2121,8 @@ async fn handle_live_frame_stream(
     };
     let need_store = record_store.is_some();
 
-    // Gate live display strictly to the host's authoritative active_epoch so neither trailing
-    // old-epoch streams nor stale higher-epoch frames from a prior host session poison NVDEC.
-    if frame_epoch == active_epoch {
-        shared
-            .track_specs
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(device_id.to_string(), spec);
-
+    // Gate live display strictly to the host's authoritative active_epoch and live session.
+    if frame_epoch == active_epoch && alive.load(Ordering::Acquire) {
         let sink_opt = shared
             .live_frame_sink
             .read()
@@ -2023,40 +2188,27 @@ async fn handle_live_frame_stream(
     }
 
     if let Some(st) = record_store
+        && alive.load(Ordering::Acquire)
         && let Some(store_bytes) = annexb.take()
     {
-        let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
-        if let Ok((_, inserted, progress)) = st.append_frame_with_status(
-            IngestFrame {
-                device_id,
-                group_key: u64::from(hdr.gop_idr_frame_id),
-                frame_id: hdr.frame_id,
-                gop_idr_frame_id: hdr.gop_idr_frame_id,
-                pts_us: hdr.capture_utc_us,
-                capture_utc_us: hdr.capture_utc_us,
-                flags,
-                annexb_bytes: store_bytes,
-            },
-            Some(spec),
-        ) && inserted
+        let job = HostIngestCmd::Frame(Box::new(HostIngestJob {
+            store: st,
+            device_id: device_id.to_string(),
+            epoch: frame_epoch,
+            spec,
+            frame_id: hdr.frame_id,
+            gop_idr_frame_id: hdr.gop_idr_frame_id,
+            capture_utc_us: hdr.capture_utc_us,
+            flags: if hdr.is_irap() { FLAG_KEYFRAME } else { 0 },
+            annexb: store_bytes,
+            is_backfill: false,
+            ctrl_tx: ctrl_tx.clone(),
+            alive: Arc::clone(alive),
+        }));
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(job)) =
+            shared.ingest_tx.try_send(job)
         {
-            let complete = progress.track_finished
-                && progress
-                    .expected_total_frames
-                    .is_some_and(|exp| progress.contiguous_frames >= exp);
-            if complete {
-                let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
-                    epoch: u64::from(hdr.epoch),
-                    contiguous_frames: progress.contiguous_frames,
-                    complete: true,
-                });
-            }
-            shared.emit(NetHostEvent::SessionWriteAdvanced {
-                session_id: st.session_id().to_string(),
-                epoch: u64::from(hdr.epoch),
-                device_id: device_id.to_string(),
-                progress,
-            });
+            let _ = shared.ingest_tx.send(job).await;
         }
     }
 }
@@ -2065,30 +2217,49 @@ async fn handle_backfill_stream(
     shared: &Arc<HostShared>,
     device_id: &str,
     ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
+    alive: &Arc<AtomicBool>,
+    session_cancel: &CancellationToken,
     uni: &mut RecvStream,
     inbound_ms: Arc<AtomicU64>,
 ) {
-    let mut last_watermark_emit: HashMap<u64, Instant> = HashMap::new();
+    let mut last_drained_sent: HashMap<u64, Instant> = HashMap::new();
     let mut len_buf = [0u8; 4];
-    let mut hdr_buf = [0u8; crate::protocol::LTP_FRAME_HEADER_LEN];
+    let mut hdr_buf = [0u8; LTP_FRAME_HEADER_LEN];
 
     loop {
-        match uni.read_exact(&mut len_buf).await {
-            Ok(()) => {}
-            Err(_) => break,
+        if !alive.load(Ordering::Acquire) {
+            break;
+        }
+        let read_len = tokio::select! {
+            _ = session_cancel.cancelled() => break,
+            res = uni.read_exact(&mut len_buf) => res,
+        };
+        if read_len.is_err() {
+            break;
         }
         let payload_len = u32::from_le_bytes(len_buf) as usize;
         if payload_len == 0 || payload_len > MAX_MEDIA_FRAME_BYTES {
             break;
         }
-        if uni.read_exact(&mut hdr_buf).await.is_err() {
+        let read_hdr = tokio::select! {
+            _ = session_cancel.cancelled() => break,
+            res = uni.read_exact(&mut hdr_buf) => res,
+        };
+        if read_hdr.is_err() {
             break;
         }
         let mut payload = vec![0u8; payload_len];
-        if uni.read_exact(&mut payload).await.is_err() {
+        let read_payload = tokio::select! {
+            _ = session_cancel.cancelled() => break,
+            res = uni.read_exact(&mut payload) => res,
+        };
+        if read_payload.is_err() {
             break;
         }
         inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
+        if !alive.load(Ordering::Acquire) {
+            break;
+        }
 
         let Ok(hdr) = LtpFrameHeader::decode(&hdr_buf) else {
             continue;
@@ -2098,45 +2269,124 @@ async fn handle_backfill_stream(
         };
         let epoch = u64::from(hdr.epoch);
         let Some(st) = shared.store_for_epoch(epoch) else {
+            let now = Instant::now();
+            if last_drained_sent
+                .get(&epoch)
+                .is_none_or(|prev| now.saturating_duration_since(*prev) >= STALE_BACKFILL_DRAINED_COOLDOWN)
+            {
+                last_drained_sent.insert(epoch, now);
+                let _ = ctrl_tx.send(HostMsg::ArchiveDrained { epoch });
+            }
             continue;
         };
 
-        let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
-        if let Ok((_, _, progress)) = st.append_frame_with_status(
+        let job = HostIngestCmd::Frame(Box::new(HostIngestJob {
+            store: st,
+            device_id: device_id.to_string(),
+            epoch,
+            spec,
+            frame_id: hdr.frame_id,
+            gop_idr_frame_id: hdr.gop_idr_frame_id,
+            capture_utc_us: hdr.capture_utc_us,
+            flags: if hdr.is_irap() { FLAG_KEYFRAME } else { 0 },
+            annexb: Bytes::from(payload),
+            is_backfill: true,
+            ctrl_tx: ctrl_tx.clone(),
+            alive: Arc::clone(alive),
+        }));
+        tokio::select! {
+            _ = session_cancel.cancelled() => break,
+            res = shared.ingest_tx.send(job) => {
+                if res.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated blocking OS worker executing host tempfile writes outside the Tokio async executor,
+/// throttling live `SessionWriteAdvanced` to 250ms, and surfacing disk write errors via
+/// `NetHostEvent::HostStorageError`.
+fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<HostIngestCmd>) {
+    let mut last_progress_emit: HashMap<(u64, String), Instant> = HashMap::new();
+    let mut storage_err_epochs: HashSet<u64> = HashSet::new();
+
+    while let Some(cmd) = rx.blocking_recv() {
+        let HostIngestCmd::Frame(job) = cmd else {
+            break;
+        };
+        let Some(shared) = shared_weak.upgrade() else {
+            break;
+        };
+        if !job.alive.load(Ordering::Acquire) {
+            continue;
+        }
+        match job.store.append_frame_with_status(
             IngestFrame {
-                device_id,
-                group_key: u64::from(hdr.gop_idr_frame_id),
-                frame_id: hdr.frame_id,
-                gop_idr_frame_id: hdr.gop_idr_frame_id,
-                pts_us: hdr.capture_utc_us,
-                capture_utc_us: hdr.capture_utc_us,
-                flags,
-                annexb_bytes: Bytes::from(payload),
+                device_id: &job.device_id,
+                frame_id: job.frame_id,
+                gop_idr_frame_id: job.gop_idr_frame_id,
+                pts_us: job.capture_utc_us,
+                capture_utc_us: job.capture_utc_us,
+                flags: job.flags,
+                annexb_bytes: job.annexb,
             },
-            Some(spec),
+            Some(job.spec),
         ) {
-            let complete = progress.track_finished
-                && progress
-                    .expected_total_frames
-                    .is_some_and(|exp| progress.contiguous_frames >= exp);
-            let now = Instant::now();
-            let due = complete
-                || last_watermark_emit
-                    .get(&epoch)
-                    .is_none_or(|prev| now.saturating_duration_since(*prev) >= ARCHIVE_WATERMARK_INTERVAL);
-            if due {
-                last_watermark_emit.insert(epoch, now);
-                let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
-                    epoch,
-                    contiguous_frames: progress.contiguous_frames,
-                    complete,
-                });
-                shared.emit(NetHostEvent::SessionWriteAdvanced {
-                    session_id: st.session_id().to_string(),
-                    epoch,
-                    device_id: device_id.to_string(),
-                    progress,
-                });
+            Ok((_, inserted, progress)) => {
+                if !inserted && !job.is_backfill {
+                    continue;
+                }
+                let complete = progress.track_finished
+                    && progress
+                        .expected_total_frames
+                        .is_some_and(|exp| progress.contiguous_frames >= exp);
+                let now = Instant::now();
+                let key = (job.epoch, job.device_id.clone());
+                let due = complete
+                    || progress.total_received_frames == 1
+                    || last_progress_emit
+                        .get(&key)
+                        .is_none_or(|prev| now.saturating_duration_since(*prev) >= ARCHIVE_WATERMARK_INTERVAL);
+                if complete {
+                    let _ = job.ctrl_tx.send(HostMsg::ArchiveWatermark {
+                        epoch: job.epoch,
+                        contiguous_frames: progress.contiguous_frames,
+                        complete: true,
+                    });
+                } else if job.is_backfill && due {
+                    let _ = job.ctrl_tx.send(HostMsg::ArchiveWatermark {
+                        epoch: job.epoch,
+                        contiguous_frames: progress.contiguous_frames,
+                        complete: false,
+                    });
+                }
+                if due {
+                    last_progress_emit.insert(key, now);
+                    shared.emit(NetHostEvent::SessionWriteAdvanced {
+                        session_id: job.store.session_id().to_string(),
+                        epoch: job.epoch,
+                        device_id: job.device_id,
+                        progress,
+                    });
+                }
+            }
+            Err(err) => {
+                warn!(
+                    device_id = %job.device_id,
+                    epoch = job.epoch,
+                    frame_id = job.frame_id,
+                    %err,
+                    "host tempfile store append failed"
+                );
+                if storage_err_epochs.insert(job.epoch) {
+                    shared.emit(NetHostEvent::HostStorageError {
+                        session_id: job.store.session_id().to_string(),
+                        epoch: job.epoch,
+                        reason: err,
+                    });
+                }
             }
         }
     }
@@ -2200,7 +2450,10 @@ fn resolve_effective_udp_relay_str(iroh_relay_mode: IrohRelayMode, raw: &str) ->
     }
 }
 
-fn resolve_udp_relay_socket_addr(iroh_relay_mode: IrohRelayMode, raw: &str) -> Option<SocketAddr> {
+async fn resolve_udp_relay_socket_addr(
+    iroh_relay_mode: IrohRelayMode,
+    raw: &str,
+) -> Option<SocketAddr> {
     let eff = resolve_effective_udp_relay_str(iroh_relay_mode, raw);
     if eff.is_empty() || eff.eq_ignore_ascii_case("disabled") {
         return None;
@@ -2208,7 +2461,8 @@ fn resolve_udp_relay_socket_addr(iroh_relay_mode: IrohRelayMode, raw: &str) -> O
     if let Ok(sa) = eff.parse::<SocketAddr>() {
         return Some(canonical_socket_addr(sa));
     }
-    eff.to_socket_addrs()
+    tokio::net::lookup_host(&eff)
+        .await
         .ok()
         .and_then(|mut it| it.next())
         .map(canonical_socket_addr)
@@ -2239,21 +2493,6 @@ pub fn parse_paired_store_bytes(
 pub fn save_paired_store_file(path: &Path, store: &PersistedPairedStore) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(store).map_err(|e| format!("encode paired store: {e}"))?;
     write_file_atomic(path, &json)
-}
-
-pub fn bump_next_cam_seq(path: Option<&Path>, min_next_seq: u64) {
-    let Some(p) = path else {
-        return;
-    };
-    let mut store = std::fs::read(p)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<PersistedPairedStore>(&b).ok())
-        .filter(|s| s.schema_version == PAIRED_STORE_SCHEMA_VERSION)
-        .unwrap_or_default();
-    if store.next_cam_seq < min_next_seq {
-        store.next_cam_seq = min_next_seq;
-        let _ = save_paired_store_file(p, &store);
-    }
 }
 
 fn load_paired_store_file(
@@ -2290,57 +2529,5 @@ mod tests {
         assert!(map.is_empty());
         assert!(reset_reason.is_some());
         assert!(!path.exists());
-    }
-
-    #[tokio::test]
-    async fn protocol_error_cooldown_arms_expires_clears_and_prunes_on_unpair() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cfg = LumaHostConfig {
-            host_name: "TestHost".to_string(),
-            secret_key: Some(SecretKey::generate()),
-            paired_db_path: Some(tmp.path().join("paired.json")),
-            iroh_relay_mode: IrohRelayMode::Disabled,
-            udp_relay_addr: "disabled".to_string(),
-            loopback_only: true,
-            enable_mdns: false,
-            ..Default::default()
-        };
-        let host = LumaHost::bind(cfg, None).await.expect("bind host");
-        let dev_id = "cam-proto-err";
-
-        assert!(
-            host.shared
-                .active_protocol_err_cooldown(dev_id, Instant::now())
-                .is_none()
-        );
-        host.shared.arm_protocol_err_cooldown(dev_id);
-        let now = Instant::now();
-        let until = host
-            .shared
-            .active_protocol_err_cooldown(dev_id, now)
-            .expect("cooldown active");
-        assert!(until >= now + Duration::from_secs(14));
-        assert!(
-            host.shared
-                .active_protocol_err_cooldown(dev_id, until)
-                .is_none()
-        );
-
-        host.shared.clear_protocol_err_cooldown(dev_id);
-        assert!(
-            host.shared
-                .active_protocol_err_cooldown(dev_id, Instant::now())
-                .is_none()
-        );
-
-        host.shared.arm_protocol_err_cooldown(dev_id);
-        host.shared.remove_paired_entry(dev_id);
-        assert!(
-            host.shared
-                .active_protocol_err_cooldown(dev_id, Instant::now())
-                .is_none()
-        );
-
-        host.shutdown().await;
     }
 }

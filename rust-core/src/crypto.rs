@@ -150,16 +150,28 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Loads a 32-byte `iroh::SecretKey` from `path`, or generates one from OS CSPRNG and persists it atomically.
+/// Loads a 32-byte `iroh::SecretKey` from `path`, or generates and atomically persists a new key
+/// exclusively when `path` does not exist. Any corrupt file size or I/O error returns `Err` rather
+/// than silently regenerating and clobbering paired device identity.
 pub fn load_or_create_secret_key(path: &Path) -> Result<SecretKey, String> {
-    if let Ok(bytes) = std::fs::read(path)
-        && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
-    {
-        return Ok(SecretKey::from_bytes(&arr));
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                format!(
+                    "corrupt secret key '{}' (expected 32 bytes, got {})",
+                    path.display(),
+                    bytes.len()
+                )
+            })?;
+            Ok(SecretKey::from_bytes(&arr))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key = SecretKey::generate();
+            write_file_atomic_inner(path, &key.to_bytes(), true)?;
+            Ok(key)
+        }
+        Err(e) => Err(format!("read secret key '{}': {e}", path.display())),
     }
-    let key = SecretKey::generate();
-    write_file_atomic_inner(path, &key.to_bytes(), true)?;
-    Ok(key)
 }
 
 /// Atomically writes `bytes` to `path` via a sibling temporary file + rename.
@@ -285,6 +297,21 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(leftovers.len(), 1, "no temporary files should remain");
+    }
+
+    #[test]
+    fn load_or_create_secret_key_refuses_to_overwrite_corrupt_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("iroh_secret");
+        let corrupt = vec![0xABu8; 16];
+        std::fs::write(&path, &corrupt).expect("write corrupt key");
+        let err = load_or_create_secret_key(&path).expect_err("corrupt key must fail");
+        assert!(err.contains("corrupt secret key"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read(&path).expect("read back"),
+            corrupt,
+            "corrupt secret key file must not be overwritten"
+        );
     }
 
     #[test]

@@ -21,8 +21,11 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.luma.network.discovery", qos: .utility)
 
     private var pathMonitor: NWPathMonitor?
+    private var wifiPathMonitor: NWPathMonitor?
     private var cellularStandbyMonitor: NWPathMonitor?
     private var cellularStandbyConn: NWConnection?
+    private var cellularStandbyRetryWorkItem: DispatchWorkItem?
+    private var cellularStandbyRetryAttempt: Int = 0
     private var cellularStandbyEnabled: Bool = false
     private var lastCellularStandbySatisfied: Bool?
     private var boundCellularIfIndex: Int64 = 0
@@ -40,6 +43,12 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     private var lastUsesWiredEthernet: Bool = false
     private var lastUsesWifi: Bool = false
     private var lastUsesCellular: Bool = false
+    private var lastDefaultLanUp: Bool = false
+    private var lastDefaultInterfaces: Set<String> = []
+    private var lastDefaultLanInterfaces: Set<String> = []
+    private var lastDefaultGateways: Set<String> = []
+    private var lastWifiLanUp: Bool = false
+    private var lastWifiLanInterfaces: Set<String> = []
     private var lastReportedNetworkKind: MobileNetworkKind = .unknown
     private var hasLanPath: Bool = false
     private var isStarted: Bool = false
@@ -65,6 +74,8 @@ final class LanDiscoveryBridge: @unchecked Sendable {
 
     deinit {
         pathMonitor?.cancel()
+        wifiPathMonitor?.cancel()
+        cellularStandbyRetryWorkItem?.cancel()
         cellularStandbyMonitor?.cancel()
         cellularStandbyConn?.cancel()
         #if canImport(CoreTelephony)
@@ -102,11 +113,19 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.lastUsesWiredEthernet = false
             self.lastUsesWifi = false
             self.lastUsesCellular = false
+            self.lastDefaultLanUp = false
+            self.lastDefaultInterfaces.removeAll()
+            self.lastDefaultLanInterfaces.removeAll()
+            self.lastDefaultGateways.removeAll()
+            self.lastWifiLanUp = false
+            self.lastWifiLanInterfaces.removeAll()
             self.lastReportedNetworkKind = .unknown
             self.hasLanPath = false
             self.cellularStandbyEnabled = false
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
+            self.wifiPathMonitor?.cancel()
+            self.wifiPathMonitor = nil
             self.stopCellularStandbyMonitor()
             #if canImport(CoreTelephony)
             if let radioObserver = self.radioObserver {
@@ -126,6 +145,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             guard changed else { return }
             self.isConnected = connected
             self.pathKind = pathKind
+            self.refreshNetworkKindFromCurrentPath()
             if self.shouldBrowseLan {
                 if self.browser == nil {
                     self.startBonjourBrowser()
@@ -160,6 +180,12 @@ final class LanDiscoveryBridge: @unchecked Sendable {
                 let prev = self.lastCellularStandbySatisfied
                 self.lastCellularStandbySatisfied = satisfied
                 self.updateCellularInterface(from: path)
+                if satisfied && self.cellularStandbyConn == nil {
+                    self.cellularStandbyRetryWorkItem?.cancel()
+                    self.cellularStandbyRetryWorkItem = nil
+                    self.cellularStandbyRetryAttempt = 0
+                    self.ensureCellularStandbyConn()
+                }
                 self.refreshNetworkKindFromCurrentPath()
                 if let prev, prev != satisfied {
                     self.client.notifyNetworkChange(clearLanAddrs: false)
@@ -168,27 +194,64 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             monitor.start(queue: queue)
             cellularStandbyMonitor = monitor
         }
-        if cellularStandbyConn == nil,
-           let target = parseUdpRelayHostPort(client.effectiveUdpRelayAddr())
-        {
-            // Bring up the cellular PDP interface (`pdp_ip0`) alongside Wi-Fi so `IP_BOUND_IF` /
-            // `IPV6_BOUND_IF` on the LUMAUDP2 socket has an active routed cellular interface.
-            let params = NWParameters.udp
-            params.requiredInterfaceType = .cellular
-            let conn = NWConnection(host: target.host, port: target.port, using: params)
-            conn.pathUpdateHandler = { [weak self] path in
-                guard let self, self.cellularStandbyEnabled else { return }
-                self.updateCellularInterface(from: path)
-            }
-            conn.stateUpdateHandler = { [weak self, weak conn] state in
-                guard let self, let conn, self.cellularStandbyEnabled else { return }
-                if case .ready = state, let path = conn.currentPath {
+        ensureCellularStandbyConn()
+    }
+
+    private func ensureCellularStandbyConn() {
+        guard cellularStandbyEnabled,
+              isStarted,
+              cellularStandbyConn == nil,
+              let target = parseUdpRelayHostPort(client.effectiveUdpRelayAddr())
+        else {
+            return
+        }
+        // Bring up the cellular PDP interface (`pdp_ip0`) alongside Wi-Fi so `IP_BOUND_IF` /
+        // `IPV6_BOUND_IF` on the LUMAUDP2 socket has an active routed cellular interface.
+        let params = NWParameters.udp
+        params.requiredInterfaceType = .cellular
+        let conn = NWConnection(host: target.host, port: target.port, using: params)
+        conn.pathUpdateHandler = { [weak self, weak conn] path in
+            guard let self, let conn, self.cellularStandbyConn === conn, self.cellularStandbyEnabled else { return }
+            self.updateCellularInterface(from: path)
+        }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn, self.cellularStandbyConn === conn else { return }
+            switch state {
+            case .ready:
+                self.cellularStandbyRetryAttempt = 0
+                self.cellularStandbyRetryWorkItem?.cancel()
+                self.cellularStandbyRetryWorkItem = nil
+                if self.cellularStandbyEnabled, let path = conn.currentPath {
                     self.updateCellularInterface(from: path)
                 }
+            case .failed:
+                conn.cancel()
+                self.cellularStandbyConn = nil
+                self.syncCellularBackupInterface(0)
+                if self.cellularStandbyEnabled && self.lastCellularStandbySatisfied != false {
+                    self.scheduleCellularStandbyRetry()
+                }
+            default:
+                break
             }
-            conn.start(queue: queue)
-            cellularStandbyConn = conn
         }
+        conn.start(queue: queue)
+        cellularStandbyConn = conn
+    }
+
+    private func scheduleCellularStandbyRetry() {
+        guard cellularStandbyEnabled, isStarted, cellularStandbyConn == nil else { return }
+        cellularStandbyRetryWorkItem?.cancel()
+        let attempt = min(cellularStandbyRetryAttempt, 3)
+        cellularStandbyRetryAttempt = attempt + 1
+        let delaySec = Double(1 << attempt)
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.cellularStandbyRetryWorkItem = nil
+            self.ensureCellularStandbyConn()
+        }
+        cellularStandbyRetryWorkItem = item
+        queue.asyncAfter(deadline: .now() + delaySec, execute: item)
     }
 
     private func updateCellularInterface(from path: NWPath) {
@@ -208,9 +271,13 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         guard nextIdx != boundCellularIfIndex else { return }
         boundCellularIfIndex = nextIdx
         client.setCellularBackupInterface(target: nextIdx)
+        refreshNetworkKindFromCurrentPath()
     }
 
     private func stopCellularStandbyMonitor() {
+        cellularStandbyRetryWorkItem?.cancel()
+        cellularStandbyRetryWorkItem = nil
+        cellularStandbyRetryAttempt = 0
         cellularStandbyConn?.cancel()
         cellularStandbyConn = nil
         cellularStandbyMonitor?.cancel()
@@ -282,12 +349,14 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     private func refreshNetworkKindFromCurrentPath(forceReport: Bool = false) {
+        let usingCellularBackupRelay = (pathKind == .udpRelay && boundCellularIfIndex > 0)
         let resolved = resolveNetworkAccess(
             satisfied: lastPathSatisfied,
             usesWiredEthernet: lastUsesWiredEthernet,
             usesWifi: lastUsesWifi,
             usesCellular: lastUsesCellular,
-            radioAccessTechnology: currentRadioAccessTechnology()
+            radioAccessTechnology: currentRadioAccessTechnology(),
+            usingCellularBackupRelay: usingCellularBackupRelay
         )
         let nextKind: MobileNetworkKind = switch resolved {
         case .unknown: .unknown
@@ -303,6 +372,39 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         onNetworkKindChanged?(nextKind)
     }
 
+    private func reconcileNetworkPathState() {
+        let lanUp = lastDefaultLanUp || lastWifiLanUp
+        let lanInterfaces = lastDefaultLanInterfaces.union(lastWifiLanInterfaces)
+        let interfaces = lastDefaultInterfaces.union(lastWifiLanInterfaces)
+        let nextFp = PathFingerprint(
+            satisfied: lastPathSatisfied || lastWifiLanUp,
+            lanUp: lanUp,
+            cellularUp: lastUsesCellular,
+            interfaces: interfaces,
+            lanInterfaces: lanInterfaces,
+            gateways: lastDefaultGateways
+        )
+        let prevFp = lastPathFingerprint
+        let isInitial = (prevFp == nil)
+        refreshNetworkKindFromCurrentPath(forceReport: isInitial)
+        guard prevFp != nextFp else { return }
+        let lanRouteChanged = (lanUp != hasLanPath)
+            || (prevFp?.lanInterfaces != lanInterfaces)
+            || (prevFp?.gateways != lastDefaultGateways)
+        lastPathFingerprint = nextFp
+        hasLanPath = lanUp
+
+        if !isInitial {
+            client.notifyNetworkChange(clearLanAddrs: !lanUp || lanRouteChanged)
+        }
+        if !lanUp {
+            stopBonjourBrowser()
+        } else if (isInitial || lanRouteChanged) && shouldBrowseLan {
+            stopBonjourBrowser()
+            startBonjourBrowser()
+        }
+    }
+
     private func startPathMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -310,49 +412,38 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             let satisfied = (path.status == .satisfied)
             let usesEth = satisfied && path.usesInterfaceType(.wiredEthernet)
             let usesWifi = satisfied && path.usesInterfaceType(.wifi)
-            let lanUp = usesWifi || usesEth
             let cellularUp = satisfied && path.usesInterfaceType(.cellular)
             self.lastPathSatisfied = satisfied
             self.lastUsesWiredEthernet = usesEth
             self.lastUsesWifi = usesWifi
             self.lastUsesCellular = cellularUp
-            let interfaces = Set(path.availableInterfaces.map(\.name))
-            let lanInterfaces = Set(
+            self.lastDefaultLanUp = usesWifi || usesEth
+            self.lastDefaultInterfaces = Set(path.availableInterfaces.map(\.name))
+            self.lastDefaultLanInterfaces = Set(
                 path.availableInterfaces
                     .filter { $0.type == .wifi || $0.type == .wiredEthernet }
                     .map(\.name)
             )
-            let gateways = Set(path.gateways.map { "\($0)" })
-            let nextFp = PathFingerprint(
-                satisfied: satisfied,
-                lanUp: lanUp,
-                cellularUp: cellularUp,
-                interfaces: interfaces,
-                lanInterfaces: lanInterfaces,
-                gateways: gateways
-            )
-            let prevFp = self.lastPathFingerprint
-            let isInitial = (prevFp == nil)
-            self.refreshNetworkKindFromCurrentPath(forceReport: isInitial)
-            guard prevFp != nextFp else { return }
-            let lanRouteChanged = (lanUp != self.hasLanPath)
-                || (prevFp?.lanInterfaces != lanInterfaces)
-                || (prevFp?.gateways != gateways)
-            self.lastPathFingerprint = nextFp
-            self.hasLanPath = lanUp
-
-            if !isInitial {
-                self.client.notifyNetworkChange(clearLanAddrs: !lanUp || lanRouteChanged)
-            }
-            if !lanUp {
-                self.stopBonjourBrowser()
-            } else if (isInitial || lanRouteChanged) && self.shouldBrowseLan {
-                self.stopBonjourBrowser()
-                self.startBonjourBrowser()
-            }
+            self.lastDefaultGateways = Set(path.gateways.map { "\($0)" })
+            self.reconcileNetworkPathState()
         }
         monitor.start(queue: queue)
         self.pathMonitor = monitor
+
+        // Dedicated Wi-Fi monitor ensures offline local Wi-Fi routers still drive Bonjour LAN
+        // discovery even when iOS selects 5G cellular as the default Internet route.
+        let wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
+        wifiMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let wifiUp = (path.status == .satisfied)
+            self.lastWifiLanUp = wifiUp
+            self.lastWifiLanInterfaces = wifiUp
+                ? Set(path.availableInterfaces.filter { $0.type == .wifi }.map(\.name))
+                : []
+            self.reconcileNetworkPathState()
+        }
+        wifiMonitor.start(queue: queue)
+        self.wifiPathMonitor = wifiMonitor
     }
 
     private func startBonjourBrowser() {

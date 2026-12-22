@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,9 @@ pub const LUMAUDP2_REG_ACK_LEN: usize = 18;
 pub const LUMAUDP2_FWD_HDR_LEN: usize = 10;
 pub const LUMAUDP2_REBIND_LEN: usize = 2;
 const REBIND_CLIENT_COOLDOWN_US: u64 = 200_000; // 200ms
+const UDP_RELAY_LEASE_US: u64 = 60_000_000; // 60s registration lease
+const CUSTOM_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+const CUSTOM_MAX_TRANSMIT_SEGMENTS: usize = 64;
 
 const HYSTERESIS_NS: i128 = 5_000_000; // 5ms
 const UDP_RELAY_BIAS_NS: i128 = 15_000_000; // +15ms
@@ -223,6 +226,7 @@ fn send_target_addr(is_v6: bool, canonical_dst: SocketAddr) -> SocketAddr {
 }
 
 fn bind_nonblocking_udp(
+    rt: &tokio::runtime::Handle,
     loopback_only: bool,
     lan_handle: u64,
 ) -> io::Result<(Arc<tokio::net::UdpSocket>, SocketAddr, bool)> {
@@ -255,6 +259,8 @@ fn bind_nonblocking_udp(
     if is_v6 {
         let _ = sock.set_only_v6(false);
     }
+    let _ = sock.set_recv_buffer_size(CUSTOM_UDP_SOCKET_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(CUSTOM_UDP_SOCKET_BUF_BYTES);
     sock.set_nonblocking(true)?;
     let bind_addr: SocketAddr = if loopback_only {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
@@ -265,7 +271,10 @@ fn bind_nonblocking_udp(
     };
     sock.bind(&bind_addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
-    let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)?;
+    let tokio_sock = {
+        let _rt_guard = rt.enter();
+        tokio::net::UdpSocket::from_std(std_sock)?
+    };
     if lan_handle > 0 {
         apply_android_setsocknetwork_socket(&tokio_sock, lan_handle);
     }
@@ -275,6 +284,7 @@ fn bind_nonblocking_udp(
 
 #[derive(Debug)]
 struct LanSocketState {
+    rt_handle: tokio::runtime::Handle,
     socket: RwLock<(Arc<tokio::net::UdpSocket>, bool, u64)>,
     local_addrs: Watchable<Vec<CustomAddr>>,
     recv_waker: Mutex<Option<std::task::Waker>>,
@@ -282,26 +292,27 @@ struct LanSocketState {
 }
 
 impl LanSocketState {
-    fn sync_handle_if_needed(&self) {
-        let desired = current_lan_network_handle();
-        let current = self.socket.read().unwrap_or_else(|e| e.into_inner()).2;
-        if desired == current {
-            return;
-        }
-        let sock = Arc::clone(&self.socket.read().unwrap_or_else(|e| e.into_inner()).0);
-        apply_android_setsocknetwork_socket(&sock, desired);
-        self.socket.write().unwrap_or_else(|e| e.into_inner()).2 = desired;
-    }
-
     fn current_socket(&self) -> (Arc<tokio::net::UdpSocket>, bool) {
-        self.sync_handle_if_needed();
-        let guard = self.socket.read().unwrap_or_else(|e| e.into_inner());
+        let desired = current_lan_network_handle();
+        {
+            let guard = self.socket.read().unwrap_or_else(|e| e.into_inner());
+            if guard.2 == desired {
+                return (Arc::clone(&guard.0), guard.1);
+            }
+        }
+        let mut guard = self.socket.write().unwrap_or_else(|e| e.into_inner());
+        let desired = current_lan_network_handle();
+        if guard.2 != desired {
+            apply_android_setsocknetwork_socket(&guard.0, desired);
+            guard.2 = desired;
+        }
         (Arc::clone(&guard.0), guard.1)
     }
 
     fn rebind(&self) -> io::Result<()> {
         let desired = current_lan_network_handle();
-        let (new_sock, local_sa, is_v6) = bind_nonblocking_udp(self.loopback_only, desired)?;
+        let (new_sock, local_sa, is_v6) =
+            bind_nonblocking_udp(&self.rt_handle, self.loopback_only, desired)?;
         *self.socket.write().unwrap_or_else(|e| e.into_inner()) = (new_sock, is_v6, desired);
         let _ = self
             .local_addrs
@@ -347,10 +358,12 @@ impl LumaLanTransport {
 
 impl CustomTransport for LumaLanTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+        let rt_handle = tokio::runtime::Handle::current();
         let handle = current_lan_network_handle();
-        let (sock, local_sa, is_v6) = bind_nonblocking_udp(self.loopback_only, handle)?;
+        let (sock, local_sa, is_v6) = bind_nonblocking_udp(&rt_handle, self.loopback_only, handle)?;
         let custom_local = encode_lumalan0_addr(local_sa, handle as u32);
         let state = Arc::new(LanSocketState {
+            rt_handle,
             socket: RwLock::new((sock, is_v6, handle)),
             local_addrs: Watchable::new(vec![custom_local]),
             recv_waker: Mutex::new(None),
@@ -377,6 +390,10 @@ impl CustomEndpoint for LumaLanEndpoint {
         })
     }
 
+    fn max_transmit_segments(&self) -> NonZeroUsize {
+        NonZeroUsize::new(CUSTOM_MAX_TRANSMIT_SEGMENTS).expect("non-zero")
+    }
+
     fn poll_recv(
         &mut self,
         cx: &mut Context,
@@ -384,6 +401,9 @@ impl CustomEndpoint for LumaLanEndpoint {
         metas: &mut [noq_udp::RecvMeta],
         recv_infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         // Register the recv waker BEFORE sampling `current_socket` so a concurrent `rebind()` can
         // never slip between socket acquisition and `Poll::Pending` without waking us.
         *self
@@ -393,11 +413,15 @@ impl CustomEndpoint for LumaLanEndpoint {
             .unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
         let (sock, _) = self.state.current_socket();
         let local_custom = self.state.local_addrs.get().into_iter().next();
+        let max_attempts = bufs.len().saturating_mul(4).max(16);
+        let mut attempts = 0usize;
         let mut count = 0usize;
-        while count < bufs.len() {
+        while count < bufs.len() && attempts < max_attempts {
+            attempts += 1;
             match sock.try_recv_from(&mut bufs[count]) {
                 Ok((n, from_sa)) => {
                     let remote_sa = canonical_socket_addr(from_sa);
+                    metas[count] = noq_udp::RecvMeta::default();
                     metas[count].len = n;
                     metas[count].stride = n;
                     recv_infos[count] =
@@ -423,7 +447,12 @@ impl CustomEndpoint for LumaLanEndpoint {
                 }
             }
         }
-        Poll::Ready(Ok(count))
+        if count > 0 {
+            Poll::Ready(Ok(count))
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
     }
 }
 
@@ -496,14 +525,29 @@ pub struct LumaUdp2RegReq {
     pub client_tag: u64,
 }
 
-/// Computes the 16-byte keyed BLAKE3 token authentication proof over `header[0..52]` of `RegReq`.
+/// Derives the 32-byte BLAKE3 MAC key for `LUMAUDP2` `RegReq` token proofs once at startup.
 #[inline]
-pub fn compute_lumaudp2_token_proof(token: &str, header_52: &[u8]) -> [u8; 16] {
-    let key = blake3::derive_key("luma-udp2-reg-token-v1", token.as_bytes());
-    let digest = blake3::keyed_hash(&key, header_52);
+pub fn derive_lumaudp2_token_key(token: &str) -> [u8; 32] {
+    blake3::derive_key("luma-udp2-reg-token-v1", token.as_bytes())
+}
+
+/// Computes the 16-byte keyed BLAKE3 token authentication proof using a pre-derived 32-byte key.
+#[inline]
+pub fn compute_lumaudp2_token_proof_with_key(
+    derived_key: &[u8; 32],
+    header_52: &[u8],
+) -> [u8; 16] {
+    let digest = blake3::keyed_hash(derived_key, header_52);
     digest.as_bytes()[..16]
         .try_into()
         .expect("32B blake3 digest")
+}
+
+/// Computes the 16-byte keyed BLAKE3 token authentication proof over `header[0..52]` of `RegReq`.
+#[inline]
+pub fn compute_lumaudp2_token_proof(token: &str, header_52: &[u8]) -> [u8; 16] {
+    let key = derive_lumaudp2_token_key(token);
+    compute_lumaudp2_token_proof_with_key(&key, header_52)
 }
 
 /// Encodes and Ed25519-signs a 132-byte token-authenticated `0x01 RegReq` packet:
@@ -530,17 +574,17 @@ pub fn encode_lumaudp2_reg_req(
     pkt
 }
 
-/// Decodes and verifies a 132-byte `0x01 RegReq` packet.
+/// Decodes and verifies a 132-byte `0x01 RegReq` packet using a pre-derived BLAKE3 key.
 /// Enforces constant-time `token_proof` verification BEFORE Ed25519 verification for anti-DoS.
-pub fn decode_lumaudp2_reg_req(
+pub fn decode_lumaudp2_reg_req_with_key(
     pkt: &[u8],
-    expected_token: &str,
+    derived_key: &[u8; 32],
 ) -> Result<LumaUdp2RegReq, String> {
     if pkt.len() != LUMAUDP2_REG_REQ_LEN || pkt[0] != LUMAUDP2_MAGIC || pkt[1] != LUMAUDP2_MSG_REG_REQ
     {
         return Err("invalid LUMAUDP2 RegReq framing".to_string());
     }
-    let expected_proof = compute_lumaudp2_token_proof(expected_token, &pkt[0..52]);
+    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..52]);
     if !crate::crypto::constant_time_eq(&expected_proof, &pkt[52..68]) {
         return Err("RegReq token_proof invalid".to_string());
     }
@@ -561,6 +605,15 @@ pub fn decode_lumaudp2_reg_req(
         nonce_ms,
         client_tag,
     })
+}
+
+/// Decodes and verifies a 132-byte `0x01 RegReq` packet.
+pub fn decode_lumaudp2_reg_req(
+    pkt: &[u8],
+    expected_token: &str,
+) -> Result<LumaUdp2RegReq, String> {
+    let derived_key = derive_lumaudp2_token_key(expected_token);
+    decode_lumaudp2_reg_req_with_key(pkt, &derived_key)
 }
 
 pub fn encode_lumaudp2_reg_ack(conn_tag: u64, echo_nonce_ms: u64) -> [u8; LUMAUDP2_REG_ACK_LEN] {
@@ -624,6 +677,7 @@ pub fn decode_lumaudp2_addr(addr: &CustomAddr) -> Option<(SocketAddr, u64)> {
 #[derive(Debug)]
 struct UdpRelayInner {
     secret_key: SecretKey,
+    rt_handle: OnceLock<tokio::runtime::Handle>,
     relay_addr: RwLock<Option<SocketAddr>>,
     relay_token: RwLock<String>,
     socket: RwLock<Option<(Arc<tokio::net::UdpSocket>, bool)>>,
@@ -632,20 +686,51 @@ struct UdpRelayInner {
     cellular_bind_target: AtomicU64,
     conn_tag: AtomicU64,
     last_nonce_ms: AtomicU64,
+    min_valid_nonce: AtomicU64,
+    last_ack_mono_us: AtomicU64,
     last_ping_sent_nonce: AtomicU64,
     last_ping_sent_mono_us: AtomicU64,
     last_rebind_mono_us: AtomicU64,
     rtt_us: AtomicU64,
-    connected: AtomicBool,
     loopback_only: bool,
 }
 
 impl UdpRelayInner {
+    fn invalidate_lease(&self) {
+        let next_min = self.last_nonce_ms.load(Ordering::Acquire).saturating_add(1);
+        self.min_valid_nonce.fetch_max(next_min, Ordering::AcqRel);
+        self.last_ack_mono_us.store(0, Ordering::Release);
+        self.conn_tag.store(0, Ordering::Release);
+        self.rtt_us.store(0, Ordering::Release);
+    }
+
+    fn is_connected(&self) -> bool {
+        let now_us = (clock_mono_us().max(0) as u64).max(1);
+        self.is_connected_at(now_us)
+    }
+
+    fn is_connected_at(&self, now_us: u64) -> bool {
+        if self
+            .relay_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            return false;
+        }
+        let last_ack = self.last_ack_mono_us.load(Ordering::Acquire);
+        if last_ack == 0 {
+            return false;
+        }
+        now_us.saturating_sub(last_ack) < UDP_RELAY_LEASE_US
+    }
+
     fn next_nonce_ms(&self) -> u64 {
         let now_ms = (clock_utc_us() / 1_000).max(1) as u64;
+        let floor = self.min_valid_nonce.load(Ordering::Acquire);
         loop {
             let prev = self.last_nonce_ms.load(Ordering::Acquire);
-            let next = now_ms.max(prev.saturating_add(1));
+            let next = now_ms.max(prev.saturating_add(1)).max(floor);
             if self
                 .last_nonce_ms
                 .compare_exchange(prev, next, Ordering::AcqRel, Ordering::Acquire)
@@ -657,13 +742,15 @@ impl UdpRelayInner {
     }
 
     fn bind_fresh_socket(&self, cellular_target: u64) -> io::Result<()> {
-        let (sock, _, is_v6) = bind_nonblocking_udp(self.loopback_only, 0)?;
+        let rt = self
+            .rt_handle
+            .get()
+            .ok_or_else(|| io::Error::other("LUMAUDP2 runtime handle not initialized"))?;
+        let (sock, _, is_v6) = bind_nonblocking_udp(rt, self.loopback_only, 0)?;
         if cellular_target > 0 {
             apply_cellular_bind_socket(&sock, is_v6, cellular_target);
         }
-        self.conn_tag.store(0, Ordering::Release);
-        self.connected.store(false, Ordering::Release);
-        self.rtt_us.store(0, Ordering::Release);
+        self.invalidate_lease();
         *self.socket.write().unwrap_or_else(|e| e.into_inner()) = Some((sock, is_v6));
         if let Some(waker) = self
             .recv_waker
@@ -698,7 +785,7 @@ impl UdpRelayInner {
         let pkt = encode_lumaudp2_reg_req(&self.secret_key, nonce_ms, client_tag, 0, &token);
         self.last_ping_sent_nonce.store(nonce_ms, Ordering::Release);
         self.last_ping_sent_mono_us
-            .store(clock_mono_us().max(0) as u64, Ordering::Release);
+            .store((clock_mono_us().max(0) as u64).max(1), Ordering::Release);
         if let Err(err) =
             sock.try_send_to(&pkt, send_target_addr(is_v6, canonical_socket_addr(relay_sa)))
             && err.kind() != io::ErrorKind::WouldBlock
@@ -718,7 +805,7 @@ impl UdpRelayInner {
             .compare_exchange(prev, now_us, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.connected.store(false, Ordering::Release);
+            self.invalidate_lease();
             self.send_register_now();
         }
     }
@@ -745,6 +832,7 @@ impl LumaUdpRelayTransport {
         Self {
             inner: Arc::new(UdpRelayInner {
                 secret_key,
+                rt_handle: OnceLock::new(),
                 relay_addr: RwLock::new(relay_addr),
                 relay_token: RwLock::new(relay_token),
                 socket: RwLock::new(None),
@@ -753,11 +841,12 @@ impl LumaUdpRelayTransport {
                 cellular_bind_target: AtomicU64::new(0),
                 conn_tag: AtomicU64::new(0),
                 last_nonce_ms: AtomicU64::new(0),
+                min_valid_nonce: AtomicU64::new(0),
+                last_ack_mono_us: AtomicU64::new(0),
                 last_ping_sent_nonce: AtomicU64::new(0),
                 last_ping_sent_mono_us: AtomicU64::new(0),
                 last_rebind_mono_us: AtomicU64::new(0),
                 rtt_us: AtomicU64::new(0),
-                connected: AtomicBool::new(false),
                 loopback_only,
             }),
         }
@@ -779,7 +868,7 @@ impl LumaUdpRelayTransport {
             cur_addr == canon && *cur_tok == relay_token
         };
         if unchanged {
-            if canon.is_some() && !self.inner.connected.load(Ordering::Acquire) {
+            if canon.is_some() && !self.inner.is_connected() {
                 self.inner.send_register_now();
             }
             return;
@@ -794,9 +883,7 @@ impl LumaUdpRelayTransport {
             .relay_token
             .write()
             .unwrap_or_else(|e| e.into_inner()) = relay_token;
-        self.inner.conn_tag.store(0, Ordering::Release);
-        self.inner.connected.store(false, Ordering::Release);
-        self.inner.rtt_us.store(0, Ordering::Release);
+        self.inner.invalidate_lease();
         let next_addrs = canon
             .map(|sa| {
                 vec![encode_lumaudp2_addr(
@@ -839,9 +926,7 @@ impl LumaUdpRelayTransport {
                 {
                     apply_cellular_bind_socket(&sock, is_v6, val);
                 }
-                self.inner.conn_tag.store(0, Ordering::Release);
-                self.inner.connected.store(false, Ordering::Release);
-                self.inner.rtt_us.store(0, Ordering::Release);
+                self.inner.invalidate_lease();
             }
             self.inner.send_register_now();
         }
@@ -872,7 +957,7 @@ impl LumaUdpRelayTransport {
 
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.inner.connected.load(Ordering::Acquire) && self.relay_addr().is_some()
+        self.inner.is_connected()
     }
 
     #[must_use]
@@ -883,18 +968,11 @@ impl LumaUdpRelayTransport {
         let us = self.inner.rtt_us.load(Ordering::Acquire);
         (us > 0).then_some(((us + 500) / 1_000) as u32)
     }
-
-    #[must_use]
-    pub fn rtt_us(&self) -> u64 {
-        if !self.is_connected() {
-            return 0;
-        }
-        self.inner.rtt_us.load(Ordering::Acquire)
-    }
 }
 
 impl CustomTransport for LumaUdpRelayTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+        let _ = self.inner.rt_handle.set(tokio::runtime::Handle::current());
         let target = self.inner.cellular_bind_target.load(Ordering::Acquire);
         self.inner.bind_fresh_socket(target)?;
         self.inner.send_register_now();
@@ -922,6 +1000,10 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
         })
     }
 
+    fn max_transmit_segments(&self) -> NonZeroUsize {
+        NonZeroUsize::new(CUSTOM_MAX_TRANSMIT_SEGMENTS).expect("non-zero")
+    }
+
     fn poll_recv(
         &mut self,
         cx: &mut Context,
@@ -929,6 +1011,9 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
         metas: &mut [noq_udp::RecvMeta],
         recv_infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         // Register the recv waker BEFORE sampling `socket` so a concurrent cellular rebind never
         // misses waking `poll_recv`.
         *self
@@ -951,8 +1036,11 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let local_custom = self.inner.local_addrs.get().into_iter().next();
+        let max_attempts = bufs.len().saturating_mul(4).max(16);
+        let mut attempts = 0usize;
         let mut count = 0usize;
-        while count < bufs.len() {
+        while count < bufs.len() && attempts < max_attempts {
+            attempts += 1;
             match sock.try_recv_from(&mut self.scratch) {
                 Ok((n, from_sa)) => {
                     let from_sa = canonical_socket_addr(from_sa);
@@ -962,13 +1050,15 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                             LUMAUDP2_MSG_REG_ACK => {
                                 if configured_relay == Some(from_sa)
                                     && let Some((tag, echo_nonce)) = decode_lumaudp2_reg_ack(pkt)
+                                    && echo_nonce
+                                        >= self.inner.min_valid_nonce.load(Ordering::Acquire)
                                 {
+                                    let now_us = (clock_mono_us().max(0) as u64).max(1);
                                     self.inner.conn_tag.store(tag, Ordering::Release);
-                                    self.inner.connected.store(true, Ordering::Release);
+                                    self.inner.last_ack_mono_us.store(now_us, Ordering::Release);
                                     if self.inner.last_ping_sent_nonce.load(Ordering::Acquire)
                                         == echo_nonce
                                     {
-                                        let now_us = clock_mono_us().max(0) as u64;
                                         let sent_us = self
                                             .inner
                                             .last_ping_sent_mono_us
@@ -987,12 +1077,16 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                     self.inner.handle_server_rebind_nudge();
                                 }
                             }
-                            LUMAUDP2_MSG_FWD_DATA if n > LUMAUDP2_FWD_HDR_LEN => {
+                            LUMAUDP2_MSG_FWD_DATA
+                                if n > LUMAUDP2_FWD_HDR_LEN
+                                    && configured_relay == Some(from_sa) =>
+                            {
                                 let src_short_id =
                                     u64::from_le_bytes(pkt[2..10].try_into().expect("8B"));
                                 let payload = &pkt[LUMAUDP2_FWD_HDR_LEN..n];
                                 if payload.len() <= bufs[count].len() {
                                     bufs[count][..payload.len()].copy_from_slice(payload);
+                                    metas[count] = noq_udp::RecvMeta::default();
                                     metas[count].len = payload.len();
                                     metas[count].stride = payload.len();
                                     recv_infos[count] = RecvInfo::new(
@@ -1025,7 +1119,12 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                 }
             }
         }
-        Poll::Ready(Ok(count))
+        if count > 0 {
+            Poll::Ready(Ok(count))
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
     }
 }
 
@@ -1048,6 +1147,18 @@ impl LumaUdpRelaySender {
                 "invalid LUMAUDP2 address",
             )));
         };
+        let canonical_relay = canonical_socket_addr(relay_sa);
+        let configured_relay = *self
+            .inner
+            .relay_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if configured_relay != Some(canonical_relay) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "LUMAUDP2 target does not match configured relay",
+            )));
+        }
         let Some((sock, is_v6)) = self
             .inner
             .socket
@@ -1057,7 +1168,7 @@ impl LumaUdpRelaySender {
         else {
             return Poll::Ready(Err(io::Error::other("LUMAUDP2 socket not bound")));
         };
-        let relay_sa = send_target_addr(is_v6, canonical_socket_addr(relay_sa));
+        let relay_sa = send_target_addr(is_v6, canonical_relay);
         let seg_size = segment_size.unwrap_or(contents.len()).max(1);
         let mut stack_pkt = [0u8; 1536];
         let mut heap_pkt: Vec<u8> = Vec::new();
@@ -1099,7 +1210,15 @@ impl LumaUdpRelaySender {
 
 impl CustomSender for LumaUdpRelaySender {
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        decode_lumaudp2_addr(addr).is_some()
+        let Some((relay_sa, _)) = decode_lumaudp2_addr(addr) else {
+            return false;
+        };
+        *self
+            .inner
+            .relay_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            == Some(canonical_socket_addr(relay_sa))
     }
 
     fn poll_send(
@@ -1403,8 +1522,14 @@ impl CustomEndpoint for SimImpairedEndpoint {
         metas: &mut [noq_udp::RecvMeta],
         recv_infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let max_attempts = bufs.len().saturating_mul(4).max(16);
+        let mut attempts = 0usize;
         let mut count = 0usize;
-        while count < bufs.len() {
+        while count < bufs.len() && attempts < max_attempts {
+            attempts += 1;
             match self.rx.poll_recv(cx) {
                 Poll::Pending => {
                     return if count > 0 {
@@ -1426,6 +1551,7 @@ impl CustomEndpoint for SimImpairedEndpoint {
                 Poll::Ready(Some(pkt)) => {
                     if pkt.data.len() <= bufs[count].len() {
                         bufs[count][..pkt.data.len()].copy_from_slice(&pkt.data);
+                        metas[count] = noq_udp::RecvMeta::default();
                         metas[count].len = pkt.data.len();
                         metas[count].stride = pkt.data.len();
                         recv_infos[count] = RecvInfo::new(pkt.from, Some(encode_sim_addr(self.id)));
@@ -1434,7 +1560,12 @@ impl CustomEndpoint for SimImpairedEndpoint {
                 }
             }
         }
-        Poll::Ready(Ok(count))
+        if count > 0 {
+            Poll::Ready(Ok(count))
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
     }
 }
 
@@ -1540,6 +1671,7 @@ impl CustomSender for SimImpairedSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn path_selector_bias_hysteresis_backup_and_force_relay() {
@@ -1797,5 +1929,99 @@ mod tests {
         .await
         .unwrap();
         relay_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_tokio_thread_rebind_spoof_rejection_and_lease_expiry() {
+        crate::crypto::ensure_rustls_crypto_provider();
+        const TEST_TOK: &str = "spoof-lease-test-token";
+
+        // 1. Bind custom transports on Tokio (loopback-only), then call rebind hooks from a bare OS std::thread (zero panic!).
+        let lan = LumaLanTransport::new(true);
+        let _lan_ep = lan.bind().expect("bind lan");
+
+        let mock_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_sa = mock_relay.local_addr().unwrap();
+        let spoof_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let sk = SecretKey::from_bytes(&[0x5Bu8; 32]);
+        let udp_tr = LumaUdpRelayTransport::new(sk, Some(mock_sa), TEST_TOK.to_string(), true);
+        let mut udp_ep = udp_tr.bind().expect("bind udp relay");
+
+        let lan_bg = lan.clone();
+        let udp_bg = udp_tr.clone();
+        std::thread::spawn(move || {
+            set_lan_network_handle(0);
+            lan_bg.notify_network_change();
+            udp_bg.set_cellular_bind_target(0);
+        })
+        .join()
+        .expect("bare OS thread calling custom transport rebind must never panic");
+
+        // 2. Complete registration with mock_relay so lease is active.
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
+            let req = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
+            let ack = encode_lumaudp2_reg_ack(0xCAFE_BABE, req.nonce_ms);
+            mock_relay.send_to(&ack, peer).await.unwrap();
+            peer
+        });
+
+        let udp_dst = encode_lumaudp2_addr(mock_sa, 0x1122);
+        let mut storage = [0u8; 2048];
+        let mut metas = [noq_udp::RecvMeta::default()];
+        let mut infos = [RecvInfo::new(udp_dst.clone(), None)];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut retry = tokio::time::interval(Duration::from_millis(25));
+            retry.tick().await;
+            loop {
+                tokio::select! {
+                    _ = std::future::poll_fn(|cx| {
+                        let mut slice = [IoSliceMut::new(&mut storage)];
+                        let _ = udp_ep.poll_recv(cx, &mut slice, &mut metas, &mut infos);
+                        if udp_tr.is_connected() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }) => break,
+                    _ = retry.tick() => udp_tr.refresh_registration(),
+                }
+            }
+        })
+        .await
+        .expect("register with mock relay");
+        let client_bound_sa = relay_task.await.unwrap();
+        assert!(udp_tr.is_connected());
+
+        // 3. Spoofed FwdData from a non-relay 127.0.0.1 socket MUST be silently dropped by poll_recv.
+        let mut spoof_pkt = Vec::with_capacity(LUMAUDP2_FWD_HDR_LEN + 12);
+        spoof_pkt.push(LUMAUDP2_MAGIC);
+        spoof_pkt.push(LUMAUDP2_MSG_FWD_DATA);
+        spoof_pkt.extend_from_slice(&0x1122u64.to_le_bytes());
+        spoof_pkt.extend_from_slice(b"spoofed_quic");
+        spoof_sock.send_to(&spoof_pkt, client_bound_sa).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let spoof_received = std::future::poll_fn(|cx| {
+            let mut slice = [IoSliceMut::new(&mut storage)];
+            match udp_ep.poll_recv(cx, &mut slice, &mut metas, &mut infos) {
+                Poll::Ready(Ok(n)) => Poll::Ready(n),
+                _ => Poll::Ready(0),
+            }
+        })
+        .await;
+        assert_eq!(spoof_received, 0, "spoofed non-relay FwdData must be dropped");
+
+        // 4. Lease boundary: active just before UDP_RELAY_LEASE_US, disconnected at/after expiry.
+        let ack_us = udp_tr.inner.last_ack_mono_us.load(Ordering::Acquire);
+        assert!(ack_us > 0);
+        assert!(udp_tr.inner.is_connected_at(ack_us + UDP_RELAY_LEASE_US - 1));
+        assert!(
+            !udp_tr.inner.is_connected_at(ack_us + UDP_RELAY_LEASE_US),
+            "expired LUMAUDP2 lease must report disconnected"
+        );
+        udp_tr.inner.last_ack_mono_us.store(0, Ordering::Release);
+        assert!(!udp_tr.is_connected());
     }
 }

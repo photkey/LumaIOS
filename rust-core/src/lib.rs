@@ -528,7 +528,7 @@ mod tests {
         use crate::protocol::{FLAG_KEYFRAME, SessionStoreReader, TrackSpec};
         use crate::unified_store::{IngestFrame, UnifiedSessionStore};
 
-        let store = UnifiedSessionStore::with_limits("sess-pageout", 1, 128 * 1024, 64 * 1024);
+        let store = UnifiedSessionStore::with_limits("sess-pageout", 1, 128 * 1024);
         let spec = TrackSpec {
             width: 1440,
             height: 1080,
@@ -559,7 +559,6 @@ mod tests {
                 .append_frame(
                     IngestFrame {
                         device_id,
-                        group_key: gop_idr as u64,
                         frame_id: idx,
                         gop_idr_frame_id: gop_idr,
                         pts_us: (idx as i64) * 16_666,

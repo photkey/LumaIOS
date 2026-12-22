@@ -160,11 +160,10 @@ struct ProfilePriorityKey: Equatable, Sendable {
 func shouldEnableCellularHotStandby(
     mode: CaptureMode,
     isPaired: Bool,
-    postStopDraining: Bool,
-    unackedFrames: UInt32
+    postStopDraining: Bool
 ) -> Bool {
     guard isPaired else { return false }
-    return mode == .record || (postStopDraining && unackedFrames > 0)
+    return mode == .record || postStopDraining
 }
 
 struct EffectivePipelineTarget: Equatable, Sendable {
