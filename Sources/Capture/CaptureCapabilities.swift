@@ -30,8 +30,12 @@ private extension MediaProfile {
 extension CaptureEngine {
     // MARK: - Open Gate Priority Policy, Format Scoring & Capability Discovery
 
-    static func profileHigherPriority(_ lhs: MediaProfile, _ rhs: MediaProfile) -> Bool {
-        ProfilePriorityKey.isHigherPriority(lhs.priorityKey, rhs.priorityKey)
+    static func liveProfileHigherPriority(_ lhs: MediaProfile, _ rhs: MediaProfile) -> Bool {
+        ProfilePriorityKey.isHigherLivePriority(lhs.priorityKey, rhs.priorityKey)
+    }
+
+    static func recordProfileHigherPriority(_ lhs: MediaProfile, _ rhs: MediaProfile) -> Bool {
+        ProfilePriorityKey.isHigherRecordPriority(lhs.priorityKey, rhs.priorityKey)
     }
 
     static func safeDurationNs(_ time: CMTime, fallback: Int64) -> Int64 {
@@ -371,8 +375,8 @@ extension CaptureEngine {
                     }
                 }
             }
-            lensLive.sort(by: profileHigherPriority)
-            lensRecord.sort(by: profileHigherPriority)
+            lensLive.sort(by: liveProfileHigherPriority)
+            lensRecord.sort(by: recordProfileHigherPriority)
             liveProfiles.append(contentsOf: lensLive)
             recordProfiles.append(contentsOf: lensRecord)
         }
@@ -398,14 +402,14 @@ extension CaptureEngine {
             liveProfileId: defaultLive?.profileId ?? "",
             liveBitrateBps: defaultLive?.bitrateBps ?? computeDefaultBitrateBps(
                 mode: CaptureMode.live.rawValue,
-                width: 1280,
-                height: 720,
-                fps: 30
+                width: 1440,
+                height: 1080,
+                fps: 60
             ),
             recordProfileId: defaultRecord?.profileId ?? "",
             recordBitrateBps: defaultRecord?.bitrateBps ?? computeDefaultBitrateBps(
                 mode: CaptureMode.record.rawValue,
-                width: 1920,
+                width: 1440,
                 height: 1080,
                 fps: 120
             ),

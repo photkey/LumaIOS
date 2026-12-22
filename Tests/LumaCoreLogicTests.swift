@@ -175,49 +175,106 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(csd, expected)
     }
 
-    func testProfilePriorityKeyOrdering() {
-        let full4k60 = ProfilePriorityKey(
-            isFullFrame: true, width: 3840, height: 2160, framesPerSecond: 60,
+    func testLiveAndRecordProfilePriorityOrdering() {
+        let full12Mp30 = ProfilePriorityKey(
+            isFullFrame: true, width: 4032, height: 3024, framesPerSecond: 30,
+            constrainedHighSpeed: false, bitrateBps: 25_000_000
+        )
+        let cropped4k60 = ProfilePriorityKey(
+            isFullFrame: false, width: 3840, height: 2160, framesPerSecond: 60,
             constrainedHighSpeed: false, bitrateBps: 20_000_000
         )
-        let full1080p240 = ProfilePriorityKey(
-            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 240,
-            constrainedHighSpeed: false, bitrateBps: 30_000_000
+        let full4x3_1440_120 = ProfilePriorityKey(
+            isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 120,
+            constrainedHighSpeed: false, bitrateBps: 24_000_000
         )
-        let full1080p120Unconstrained = ProfilePriorityKey(
-            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 120,
+        let full4x3_1080_120 = ProfilePriorityKey(
+            isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 120,
             constrainedHighSpeed: false, bitrateBps: 18_000_000
         )
-        let full1080p120Constrained = ProfilePriorityKey(
-            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 120,
-            constrainedHighSpeed: true, bitrateBps: 22_000_000
-        )
-        let full1080p120LowBitrate = ProfilePriorityKey(
-            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 120,
+        let full4x3_1440_60 = ProfilePriorityKey(
+            isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 60,
             constrainedHighSpeed: false, bitrateBps: 12_000_000
         )
-        let cropped4k240 = ProfilePriorityKey(
-            isFullFrame: false, width: 3840, height: 2160, framesPerSecond: 240,
-            constrainedHighSpeed: false, bitrateBps: 40_000_000
+        let full4x3_1080_60 = ProfilePriorityKey(
+            isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 60,
+            constrainedHighSpeed: false, bitrateBps: 10_000_000
+        )
+        let full4x3_1080_30 = ProfilePriorityKey(
+            isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 30,
+            constrainedHighSpeed: false, bitrateBps: 6_000_000
+        )
+        let cropped1080p240 = ProfilePriorityKey(
+            isFullFrame: false, width: 1920, height: 1080, framesPerSecond: 240,
+            constrainedHighSpeed: false, bitrateBps: 30_000_000
         )
 
-        let sorted = [
-            cropped4k240,
-            full1080p120Constrained,
-            full1080p120LowBitrate,
-            full1080p240,
-            full4k60,
-            full1080p120Unconstrained,
-        ].sorted(by: ProfilePriorityKey.isHigherPriority)
+        let liveSorted = [
+            full12Mp30,
+            cropped4k60,
+            full4x3_1440_120,
+            full4x3_1080_60,
+            full4x3_1440_60,
+            full4x3_1080_30,
+            cropped1080p240,
+        ].sorted(by: ProfilePriorityKey.isHigherLivePriority)
 
-        XCTAssertEqual(sorted, [
-            full4k60,
-            full1080p240,
-            full1080p120Unconstrained,
-            full1080p120LowBitrate,
-            full1080p120Constrained,
-            cropped4k240,
+        XCTAssertEqual(liveSorted, [
+            full4x3_1080_60,
+            full4x3_1440_60,
+            full4x3_1080_30,
+            cropped4k60,
+            full12Mp30,
+            full4x3_1440_120,
+            cropped1080p240,
         ])
+
+        let recordSorted = [
+            full12Mp30,
+            cropped4k60,
+            full4x3_1440_120,
+            full4x3_1080_120,
+            full4x3_1440_60,
+            full4x3_1080_30,
+            cropped1080p240,
+        ].sorted(by: ProfilePriorityKey.isHigherRecordPriority)
+
+        XCTAssertEqual(recordSorted, [
+            full4x3_1080_120,
+            full4x3_1440_120,
+            full4x3_1440_60,
+            full4x3_1080_30,
+            cropped1080p240,
+            full12Mp30,
+            cropped4k60,
+        ])
+    }
+
+    func testShouldEnableCellularHotStandby() {
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: .standby, isPaired: true, postStopDraining: false, unackedFrames: 0
+        ))
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: .standby, isPaired: true, postStopDraining: false, unackedFrames: 12
+        ))
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: .live, isPaired: true, postStopDraining: false, unackedFrames: 0
+        ))
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: .live, isPaired: true, postStopDraining: true, unackedFrames: 0
+        ))
+        XCTAssertTrue(shouldEnableCellularHotStandby(
+            mode: .record, isPaired: true, postStopDraining: false, unackedFrames: 0
+        ))
+        XCTAssertTrue(shouldEnableCellularHotStandby(
+            mode: .standby, isPaired: true, postStopDraining: true, unackedFrames: 5
+        ))
+        XCTAssertTrue(shouldEnableCellularHotStandby(
+            mode: .live, isPaired: true, postStopDraining: true, unackedFrames: 1
+        ))
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: .record, isPaired: false, postStopDraining: true, unackedFrames: 10
+        ))
     }
 
     func testResolveEffectivePipelineTarget() {
@@ -478,12 +535,12 @@ final class LumaCoreLogicTests: XCTestCase {
     }
 
     func testSelectBestLensId() {
-        let full4k60 = ProfilePriorityKey(
-            isFullFrame: true, width: 3840, height: 2160, framesPerSecond: 60,
-            constrainedHighSpeed: false, bitrateBps: 20_000_000
+        let full1080p60 = ProfilePriorityKey(
+            isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 60,
+            constrainedHighSpeed: false, bitrateBps: 12_000_000
         )
         let full1080p120 = ProfilePriorityKey(
-            isFullFrame: true, width: 1920, height: 1080, framesPerSecond: 120,
+            isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 120,
             constrainedHighSpeed: false, bitrateBps: 18_000_000
         )
         let cropped1080p240 = ProfilePriorityKey(
@@ -503,24 +560,24 @@ final class LumaCoreLogicTests: XCTestCase {
             "ultra"
         )
 
-        // 2. Wide wins full-frame tie even when another lens has higher-res full-frame profile.
+        // 2. Wide wins full-frame tie even when another lens has higher-fps full-frame profile.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full4k60),
-                    LensCandidateRankInput(lensId: "wide", bestRecordProfile: full1080p120),
+                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full1080p120),
+                    LensCandidateRankInput(lensId: "wide", bestRecordProfile: full1080p60),
                 ],
                 preferredWideLensId: "wide"
             ),
             "wide"
         )
 
-        // 3. ProfilePriorityKey breaks ties when neither candidate is preferredWideLensId.
+        // 3. ProfilePriorityKey.isHigherRecordPriority breaks ties when neither candidate is preferredWideLensId.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "tele", bestRecordProfile: full1080p120),
-                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full4k60),
+                    LensCandidateRankInput(lensId: "tele", bestRecordProfile: full1080p60),
+                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full1080p120),
                 ],
                 preferredWideLensId: "wide"
             ),

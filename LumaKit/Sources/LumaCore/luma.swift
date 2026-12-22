@@ -683,6 +683,8 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     
     func beginTrack(params: TrackBeginParams) throws 
     
+    func connectSavedHost() throws 
+    
     /**
      * Returns Luma's canonical 52-char lowercase Base32 device code derived from the persisted Ed25519 identity.
      */
@@ -707,20 +709,18 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     
     func pushHvccFrame(hvccData: Data, csdAnnexb: Data, nalLenSize: UInt8, captureMonoUs: Int64, isKeyframe: Bool) throws 
     
-    /**
-     * Delivers the mobile user's decision (`accept = true` for Allow, `false` for Reject)
-     * for a pending first-time `BindRequestReceived` dialog.
-     */
     func respondBindRequest(requestId: UInt64, accept: Bool) throws 
+    
+    /**
+     * Sets the Android `Network.networkHandle` (`TRANSPORT_WIFI` / `TRANSPORT_ETHERNET`) used
+     * exclusively by `LUMALAN0` sockets via `android_setsocknetwork`.
+     */
+    func setLanNetworkHandle(handle: Int64) 
     
     func setMemoryPressure(underPressure: Bool) 
     
     func setNetworkKind(networkKind: MobileNetworkKind) 
     
-    /**
-     * Starts the persistent dual-stack `iroh::Endpoint` + `Router`, registers on the domestic `iroh-relay`
-     * to accept incoming PC bind requests or reconnects, and arms active redial if already paired.
-     */
     func start(capabilities: DeviceCapabilities) throws 
     
     func unpair() throws 
@@ -810,6 +810,14 @@ open func beginTrack(params: TrackBeginParams)throws   {try rustCallWithError(Ff
     uniffi_luma_fn_method_lumamobileclient_begin_track(
             self.uniffiCloneHandle(),
         FfiConverterTypeTrackBeginParams_lower(params),uniffiCallStatus
+    )
+}
+}
+    
+open func connectSavedHost()throws   {try rustCallWithError(FfiConverterTypeClientError_lift) {
+        uniffiCallStatus in
+    uniffi_luma_fn_method_lumamobileclient_connect_saved_host(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -914,16 +922,25 @@ open func pushHvccFrame(hvccData: Data, csdAnnexb: Data, nalLenSize: UInt8, capt
 }
 }
     
-    /**
-     * Delivers the mobile user's decision (`accept = true` for Allow, `false` for Reject)
-     * for a pending first-time `BindRequestReceived` dialog.
-     */
 open func respondBindRequest(requestId: UInt64, accept: Bool)throws   {try rustCallWithError(FfiConverterTypeClientError_lift) {
         uniffiCallStatus in
     uniffi_luma_fn_method_lumamobileclient_respond_bind_request(
             self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(requestId),
         FfiConverterBool.lower(accept),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Sets the Android `Network.networkHandle` (`TRANSPORT_WIFI` / `TRANSPORT_ETHERNET`) used
+     * exclusively by `LUMALAN0` sockets via `android_setsocknetwork`.
+     */
+open func setLanNetworkHandle(handle: Int64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_method_lumamobileclient_set_lan_network_handle(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(handle),uniffiCallStatus
     )
 }
 }
@@ -946,10 +963,6 @@ open func setNetworkKind(networkKind: MobileNetworkKind)  {try! rustCall() {
 }
 }
     
-    /**
-     * Starts the persistent dual-stack `iroh::Endpoint` + `Router`, registers on the domestic `iroh-relay`
-     * to accept incoming PC bind requests or reconnects, and arms active redial if already paired.
-     */
 open func start(capabilities: DeviceCapabilities)throws   {try rustCallWithError(FfiConverterTypeClientError_lift) {
         uniffiCallStatus in
     uniffi_luma_fn_method_lumamobileclient_start(
@@ -1051,49 +1064,51 @@ public struct ClientConfig: Equatable, Hashable {
     public var osVersion: String
     public var secretPath: String
     public var pairedHostPath: String
+    /**
+     * Directory storing `epoch_<epoch>.bin` spool files during `MODE_RECORD`.
+     * Empty defaults to a `spool` directory beside `paired_host_path`.
+     */
+    public var spoolDir: String
     public var ramBudgetBytes: UInt64
     /**
-     * Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()` (no relay if unset); `"disabled"` disables relays (loopback tests).
+     * Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()`; `"disabled"` disables relays.
      */
     public var irohRelayUrl: String
     /**
-     * Bearer token for `iroh-relay`. Empty uses `default_relay_token()` when configured.
+     * Bearer token for `iroh-relay`. Empty uses `default_relay_token()`.
      */
     public var irohRelayToken: String
     /**
-     * Primary `luma-relay` MoQ URL (`iroh://<endpoint_id>?addr=...&relay=...`). Empty uses `default_moq_relay_url()`; `"disabled"` disables relay.
+     * Stateless `LUMAUDP2` UDP relay `ip:port` address. Empty uses `default_udp_relay_addr()`; `"disabled"` disables UDP relay.
      */
-    public var moqRelayUrl: String
-    /**
-     * Bearer token for `luma-relay` MoQ. Empty uses `default_relay_token()` when configured.
-     */
-    public var moqRelayToken: String
+    public var udpRelayAddr: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(deviceModel: String, os: String, osVersion: String, secretPath: String, pairedHostPath: String, ramBudgetBytes: UInt64, 
+    public init(deviceModel: String, os: String, osVersion: String, secretPath: String, pairedHostPath: String, 
         /**
-         * Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()` (no relay if unset); `"disabled"` disables relays (loopback tests).
+         * Directory storing `epoch_<epoch>.bin` spool files during `MODE_RECORD`.
+         * Empty defaults to a `spool` directory beside `paired_host_path`.
+         */spoolDir: String, ramBudgetBytes: UInt64, 
+        /**
+         * Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()`; `"disabled"` disables relays.
          */irohRelayUrl: String, 
         /**
-         * Bearer token for `iroh-relay`. Empty uses `default_relay_token()` when configured.
+         * Bearer token for `iroh-relay`. Empty uses `default_relay_token()`.
          */irohRelayToken: String, 
         /**
-         * Primary `luma-relay` MoQ URL (`iroh://<endpoint_id>?addr=...&relay=...`). Empty uses `default_moq_relay_url()`; `"disabled"` disables relay.
-         */moqRelayUrl: String, 
-        /**
-         * Bearer token for `luma-relay` MoQ. Empty uses `default_relay_token()` when configured.
-         */moqRelayToken: String) {
+         * Stateless `LUMAUDP2` UDP relay `ip:port` address. Empty uses `default_udp_relay_addr()`; `"disabled"` disables UDP relay.
+         */udpRelayAddr: String) {
         self.deviceModel = deviceModel
         self.os = os
         self.osVersion = osVersion
         self.secretPath = secretPath
         self.pairedHostPath = pairedHostPath
+        self.spoolDir = spoolDir
         self.ramBudgetBytes = ramBudgetBytes
         self.irohRelayUrl = irohRelayUrl
         self.irohRelayToken = irohRelayToken
-        self.moqRelayUrl = moqRelayUrl
-        self.moqRelayToken = moqRelayToken
+        self.udpRelayAddr = udpRelayAddr
     }
 
     
@@ -1117,11 +1132,11 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
                 osVersion: FfiConverterString.read(from: &buf), 
                 secretPath: FfiConverterString.read(from: &buf), 
                 pairedHostPath: FfiConverterString.read(from: &buf), 
+                spoolDir: FfiConverterString.read(from: &buf), 
                 ramBudgetBytes: FfiConverterUInt64.read(from: &buf), 
                 irohRelayUrl: FfiConverterString.read(from: &buf), 
                 irohRelayToken: FfiConverterString.read(from: &buf), 
-                moqRelayUrl: FfiConverterString.read(from: &buf), 
-                moqRelayToken: FfiConverterString.read(from: &buf)
+                udpRelayAddr: FfiConverterString.read(from: &buf)
         )
     }
 
@@ -1131,11 +1146,11 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
         FfiConverterString.write(value.osVersion, into: &buf)
         FfiConverterString.write(value.secretPath, into: &buf)
         FfiConverterString.write(value.pairedHostPath, into: &buf)
+        FfiConverterString.write(value.spoolDir, into: &buf)
         FfiConverterUInt64.write(value.ramBudgetBytes, into: &buf)
         FfiConverterString.write(value.irohRelayUrl, into: &buf)
         FfiConverterString.write(value.irohRelayToken, into: &buf)
-        FfiConverterString.write(value.moqRelayUrl, into: &buf)
-        FfiConverterString.write(value.moqRelayToken, into: &buf)
+        FfiConverterString.write(value.udpRelayAddr, into: &buf)
     }
 }
 
@@ -1157,7 +1172,7 @@ public func FfiConverterTypeClientConfig_lift(_ buf: RustBuffer) throws -> Clien
 
 /**
  * Authoritative video colorimetry, range, and 4:2:0 chroma siting packed into
- * `Lmf1Header.flags` bits `2..=5` and written to ISO BMFF `colr` (`nclx`) boxes.
+ * `LtpFrameHeader.color_spec` and written to ISO BMFF `colr` (`nclx`) boxes.
  */
 public struct ColorSpec: Equatable, Hashable {
     public var matrix: ColorMatrix
@@ -1588,7 +1603,7 @@ public struct TelemetrySnapshot: Equatable, Hashable {
     public var encodedFrames: UInt64
     public var bitrateBps: UInt32
     public var ramBufferBytes: UInt64
-    public var unackedGroups: UInt32
+    public var unackedFrames: UInt32
     public var srttUs: UInt64
     public var pathKind: LinkPathKind
     public var networkKind: MobileNetworkKind
@@ -1599,14 +1614,14 @@ public struct TelemetrySnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(mode: UInt8, epoch: UInt64, actualFpsX10: UInt16, encodedFrames: UInt64, bitrateBps: UInt32, ramBufferBytes: UInt64, unackedGroups: UInt32, srttUs: UInt64, pathKind: LinkPathKind, networkKind: MobileNetworkKind, batteryPercent: UInt8, bluetoothAudio: Bool, thermalState: ThermalState, cameraHealthCode: String) {
+    public init(mode: UInt8, epoch: UInt64, actualFpsX10: UInt16, encodedFrames: UInt64, bitrateBps: UInt32, ramBufferBytes: UInt64, unackedFrames: UInt32, srttUs: UInt64, pathKind: LinkPathKind, networkKind: MobileNetworkKind, batteryPercent: UInt8, bluetoothAudio: Bool, thermalState: ThermalState, cameraHealthCode: String) {
         self.mode = mode
         self.epoch = epoch
         self.actualFpsX10 = actualFpsX10
         self.encodedFrames = encodedFrames
         self.bitrateBps = bitrateBps
         self.ramBufferBytes = ramBufferBytes
-        self.unackedGroups = unackedGroups
+        self.unackedFrames = unackedFrames
         self.srttUs = srttUs
         self.pathKind = pathKind
         self.networkKind = networkKind
@@ -1638,7 +1653,7 @@ public struct FfiConverterTypeTelemetrySnapshot: FfiConverterRustBuffer {
                 encodedFrames: FfiConverterUInt64.read(from: &buf), 
                 bitrateBps: FfiConverterUInt32.read(from: &buf), 
                 ramBufferBytes: FfiConverterUInt64.read(from: &buf), 
-                unackedGroups: FfiConverterUInt32.read(from: &buf), 
+                unackedFrames: FfiConverterUInt32.read(from: &buf), 
                 srttUs: FfiConverterUInt64.read(from: &buf), 
                 pathKind: FfiConverterTypeLinkPathKind.read(from: &buf), 
                 networkKind: FfiConverterTypeMobileNetworkKind.read(from: &buf), 
@@ -1656,7 +1671,7 @@ public struct FfiConverterTypeTelemetrySnapshot: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.encodedFrames, into: &buf)
         FfiConverterUInt32.write(value.bitrateBps, into: &buf)
         FfiConverterUInt64.write(value.ramBufferBytes, into: &buf)
-        FfiConverterUInt32.write(value.unackedGroups, into: &buf)
+        FfiConverterUInt32.write(value.unackedFrames, into: &buf)
         FfiConverterUInt64.write(value.srttUs, into: &buf)
         FfiConverterTypeLinkPathKind.write(value.pathKind, into: &buf)
         FfiConverterTypeMobileNetworkKind.write(value.networkKind, into: &buf)
@@ -2335,7 +2350,7 @@ public enum LinkPathKind: UInt8, Equatable, Hashable {
     case lan = 1
     case directP2p = 2
     case irohRelay = 3
-    case moqRelay = 4
+    case udpRelay = 4
 
 
 
@@ -2365,7 +2380,7 @@ public struct FfiConverterTypeLinkPathKind: FfiConverterRustBuffer {
         
         case 4: return .irohRelay
         
-        case 5: return .moqRelay
+        case 5: return .udpRelay
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2391,7 +2406,7 @@ public struct FfiConverterTypeLinkPathKind: FfiConverterRustBuffer {
             writeInt(&buf, Int32(4))
         
         
-        case .moqRelay:
+        case .udpRelay:
             writeInt(&buf, Int32(5))
         
         }
@@ -2525,6 +2540,8 @@ public enum MobileEvent: Equatable, Hashable {
     )
     case unpaired(reason: String
     )
+    case storageFull(epoch: UInt64
+    )
 
 
 
@@ -2574,6 +2591,9 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         )
         
         case 10: return .unpaired(reason: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 11: return .storageFull(epoch: try FfiConverterUInt64.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -2642,6 +2662,11 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         case let .unpaired(reason):
             writeInt(&buf, Int32(10))
             FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .storageFull(epoch):
+            writeInt(&buf, Int32(11))
+            FfiConverterUInt64.write(epoch, into: &buf)
             
         }
     }
@@ -2912,6 +2937,79 @@ public func FfiConverterTypeThermalState_lift(_ buf: RustBuffer) throws -> Therm
 
 
 
+public enum TrackStopReason: Equatable, Hashable {
+    
+    case normal
+    case preempted
+    case storageFull
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension TrackStopReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrackStopReason: FfiConverterRustBuffer {
+    typealias SwiftType = TrackStopReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrackStopReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .normal
+        
+        case 2: return .preempted
+        
+        case 3: return .storageFull
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TrackStopReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .normal:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .preempted:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .storageFull:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrackStopReason_lift(_ buf: RustBuffer) throws -> TrackStopReason {
+    return try FfiConverterTypeTrackStopReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTrackStopReason_lower(_ value: TrackStopReason) -> RustBuffer {
+    return FfiConverterTypeTrackStopReason.lower(value)
+}
+
+
+
+
 
 public protocol MobileEventListener: AnyObject, Sendable {
     
@@ -3122,8 +3220,41 @@ fileprivate struct FfiConverterSequenceTypeAntibandingMode: FfiConverterRustBuff
     }
 }
 /**
+ * Returns the default `iroh-relay` HTTPS URL (`LUMA_IROH_RELAY_URL` or compile-time default;
+ * empty when unconfigured).
+ */
+public func defaultIrohRelayUrl() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_func_default_iroh_relay_url(uniffiCallStatus
+    )
+})
+}
+/**
+ * Returns the default relay Bearer token (`LUMA_RELAY_TOKEN` or compile-time default;
+ * empty when unconfigured).
+ */
+public func defaultRelayToken() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_func_default_relay_token(uniffiCallStatus
+    )
+})
+}
+/**
+ * Returns the default `LUMAUDP2` UDP relay socket address (`LUMA_UDP_RELAY_ADDR` or compile-time default;
+ * empty when unconfigured).
+ */
+public func defaultUdpRelayAddr() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_func_default_udp_relay_addr(uniffiCallStatus
+    )
+})
+}
+/**
  * Single-source-of-truth HEVC bitrate estimator scaling continuously by pixel count and frame rate
- * across all hardware-probed resolutions (360p..4K+) and frame rates (15..240fps).
+ * across all hardware-probed resolutions and frame rates.
  */
 public func computeDefaultBitrateBps(mode: UInt8, width: Int32, height: Int32, fps: Int32) -> Int32  {
     return try!  FfiConverterInt32.lift(try! rustCall() {
@@ -3136,6 +3267,11 @@ public func computeDefaultBitrateBps(mode: UInt8, width: Int32, height: Int32, f
     )
 })
 }
+/**
+ * Computes deterministic hardware encoder GOP length in frames:
+ * - `MODE_LIVE`: `(nominal_fps * 2).clamp(30, 120)`
+ * - `MODE_RECORD`: `nominal_fps.clamp(15, 60)`
+ */
 public func computeGopFrames(mode: UInt8, nominalFps: UInt16) -> UInt16  {
     return try!  FfiConverterUInt16.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3171,8 +3307,7 @@ public func formatLinkLabel(networkKind: MobileNetworkKind, pathKind: LinkPathKi
 }
 /**
  * Returns `true` when `(width, height)` matches the physical sensor's native aspect ratio
- * within 3% tolerance (covering even/macroblock alignment while rejecting `16:9`/`3:2`/`1:1`
- * crops on a `4:3` sensor).
+ * within 3% tolerance.
  */
 public func isFullFrameAspect(width: Int32, height: Int32, sensorWidth: Int32, sensorHeight: Int32) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
@@ -3186,8 +3321,7 @@ public func isFullFrameAspect(width: Int32, height: Int32, sensorWidth: Int32, s
 })
 }
 /**
- * Returns `true` for standard ~16:9 widescreen aspect ratios (`[1.70, 1.86]`, covering exact 16:9
- * and macroblock-aligned ~16:9 sizes such as 864x480 / 3280x1856 without any resolution whitelist).
+ * Returns `true` for standard ~16:9 widescreen aspect ratios (`[1.70, 1.86]`).
  */
 public func isStandardWidescreen(width: Int32, height: Int32) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
@@ -3214,10 +3348,19 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_luma_checksum_func_compute_default_bitrate_bps() != 54609) {
+    if (uniffi_luma_checksum_func_default_iroh_relay_url() != 59936) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_func_compute_gop_frames() != 28142) {
+    if (uniffi_luma_checksum_func_default_relay_token() != 48073) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_func_default_udp_relay_addr() != 2279) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_func_compute_default_bitrate_bps() != 12806) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_func_compute_gop_frames() != 6009) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_func_format_device_code_short() != 34066) {
@@ -3226,16 +3369,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_func_format_link_label() != 57924) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_func_is_full_frame_aspect() != 10422) {
+    if (uniffi_luma_checksum_func_is_full_frame_aspect() != 29409) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_func_is_standard_widescreen() != 17067) {
+    if (uniffi_luma_checksum_func_is_standard_widescreen() != 65128) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_add_lan_addr() != 52600) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_begin_track() != 64240) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_method_lumamobileclient_connect_saved_host() != 17904) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_device_code() != 57950) {
@@ -3265,7 +3411,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_method_lumamobileclient_push_hvcc_frame() != 54304) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_respond_bind_request() != 11188) {
+    if (uniffi_luma_checksum_method_lumamobileclient_respond_bind_request() != 41581) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_method_lumamobileclient_set_lan_network_handle() != 1178) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_set_memory_pressure() != 56493) {
@@ -3274,7 +3423,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_method_lumamobileclient_set_network_kind() != 20928) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_start() != 31107) {
+    if (uniffi_luma_checksum_method_lumamobileclient_start() != 51635) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_unpair() != 56402) {

@@ -21,7 +21,7 @@ LumaIOS/
     ├── App/                     # 应用入口、全局状态中枢、前后台生命周期与排空保活
     ├── Capture/                 # 相机设备探测、高帧率选档与降级、会话热切换、时钟同步与原生扫码
     ├── Codec/                   # VideoToolbox 硬件编码封装与零拷贝帧输出
-    ├── Network/                 # Network.framework 局域网发现桥接
+    ├── Network/                 # Network.framework 局域网发现桥接与按需 5G 热备门控
     └── UI/                      # SwiftUI 控制台、共享相机预览桥接层与 OLED 纯黑省电层
 ```
 
@@ -35,7 +35,7 @@ LumaIOS/
    - 遵循现代 Swift 严格并发安全模型与闭包回调 API，严禁使用 `@preconcurrency` 垫片绕过并发检查，也不使用手工非托管指针引用计数传递回调上下文。
 3. **单一采集管线与零拷贝热路径**：
    - 视频采集、辅助预览与二维码扫描统一复用单一相机采集管线，未连接且无预览需求时保持待机停机省电；相机帧率、曝光与对焦参数设置必须严格钳制在当前激活格式的合法区间内。
-   - 高帧率编码输出直推 Rust 核心时保持底层内存块指针直读，避免逐帧内存拷贝；录制及尾流回传切入后台时须申请后台任务保活防止数据截断。
+   - 高帧率编码输出直推 Rust 核心时保持底层内存块指针直读，避免逐帧内存拷贝；录制及断点续传尾流排空切入后台时须申请后台任务保活防止数据截断，且 5G 蜂窝热备严格门控至 `MODE_RECORD` 及排空未完期间。
 4. **GitHub Actions 唯一远程编译验证与公开仓隔离红线**：
    - Windows 开发机无 Xcode/Swift 工具链，**所有 Swift 语法校验、`LumaTests` 单元测试与 iOS IPA 构建验证必须通过 GitHub Actions（`.github/workflows/ios.yml`）在 macOS runner 执行**，并在完成后通过 `.\build_ios_ci.ps1`（或 `gh run download`）将 `Luma-unsigned.ipa` 下载回本地 `build/ipa/`（已加入 `.gitignore`）。
    - **仅 `LumaIOS` 允许推送至 GitHub（Public 仓库）**；严禁将关联仓库 `../Luma` 或 `../LumaAndroid` 上传/推送至 GitHub。

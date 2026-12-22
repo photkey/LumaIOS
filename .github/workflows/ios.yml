@@ -49,13 +49,13 @@ jobs:
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "17.5"
           LUMA_DEFAULT_IROH_RELAY_URL: ${{ secrets.LUMA_DEFAULT_IROH_RELAY_URL }}
-          LUMA_DEFAULT_MOQ_RELAY_URL: ${{ secrets.LUMA_DEFAULT_MOQ_RELAY_URL }}
+          LUMA_DEFAULT_UDP_RELAY_ADDR: ${{ secrets.LUMA_DEFAULT_UDP_RELAY_ADDR }}
           LUMA_DEFAULT_RELAY_TOKEN: ${{ secrets.LUMA_DEFAULT_RELAY_TOKEN }}
           LUMA_DEFAULT_RELAY_CA_PEM: ${{ secrets.LUMA_DEFAULT_RELAY_CA_PEM }}
         run: |
           cargo clippy --no-default-features --features mobile -- -D warnings
-          cargo build --release --target aarch64-apple-ios --no-default-features --features mobile
-          cargo build --lib --no-default-features --features mobile
+          cargo rustc --lib --release --target aarch64-apple-ios --crate-type staticlib --no-default-features --features mobile
+          cargo rustc --lib --crate-type cdylib --no-default-features --features mobile
           cargo run --no-default-features --features uniffi-cli --bin uniffi-bindgen -- \
             generate --library target/debug/libluma.dylib \
             --language swift --out-dir ../generated-swift

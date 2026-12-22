@@ -12,7 +12,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     private let onColorSpecChanged: @Sendable (ColorSpec) -> Void
     private let onEncoderError: (@Sendable (VideoToolboxEncoder, OSStatus) -> Void)?
 
-    private static let pliCooldownSeconds: TimeInterval = 1.0
+    private static let pliCooldownSeconds: TimeInterval = 0.12
 
     // Lock hierarchy: `sessionLock` serializes VTCompressionSession API calls (encode/reconfigure/stop)
     // and may briefly acquire `stateLock`; VideoToolbox output callbacks only ever acquire `stateLock`
@@ -94,6 +94,13 @@ final class VideoToolboxEncoder: @unchecked Sendable {
             key: kVTCompressionPropertyKey_ExpectedFrameRate,
             value: NSNumber(value: fps)
         )
+        if fps >= 30 {
+            VTSessionSetProperty(
+                createdSession,
+                key: kVTCompressionPropertyKey_BaseLayerFrameRateFraction,
+                value: NSNumber(value: 0.5)
+            )
+        }
         applyBitrateProperties(to: createdSession, bitrateBps: bitrateBps)
         VTSessionSetProperty(
             createdSession,

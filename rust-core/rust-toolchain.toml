@@ -1,4 +1,4 @@
-[toolchain]
+﻿[toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]
 targets = ["aarch64-apple-ios"]

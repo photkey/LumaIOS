@@ -60,7 +60,11 @@ struct LumaDashboardView: View {
                     if !controller.statusMessage.isEmpty {
                         Text(controller.statusMessage)
                             .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(LumaPalette.amberBorder)
+                            .foregroundStyle(
+                                controller.statusMessage.contains("存储空间不足")
+                                    ? LumaPalette.redText
+                                    : LumaPalette.amberBorder
+                            )
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
@@ -215,14 +219,20 @@ struct LumaDashboardView: View {
                     : LumaPalette.textPrimary
             )
             telemetryRow(
-                label: "纯内存容灾池",
+                label: "断点续传缓存",
                 value: {
                     let ramMb = controller.ramBufferBytes / (1024 * 1024)
-                    let capMb: UInt64 = (isRecordMode || controller.unackedGroups > 0) ? 512 : 4
-                    if controller.unackedGroups == 0 && ramMb == 0 {
-                        return "空闲 (0 / \(capMb) MB · 0 闪存写)"
+                    let isRecordOrDrain = isRecordMode || controller.unackedFrames > 0
+                    let capMb: UInt64 = isRecordOrDrain ? 16 : 4
+                    if controller.unackedFrames == 0 && ramMb == 0 {
+                        return isRecordMode
+                            ? "0 帧待传 (0 / 16 MB · 磁盘续传)"
+                            : "空闲 (0 / \(capMb) MB · 0 闪存写)"
                     }
-                    return "缓冲 \(controller.unackedGroups) 组 (\(ramMb) / \(capMb) MB · 0 闪存写)"
+                    if isRecordOrDrain {
+                        return "待传 \(controller.unackedFrames) 帧 (\(ramMb) / 16 MB · 磁盘续传)"
+                    }
+                    return "实时队列 (\(ramMb) / 4 MB · 0 闪存写)"
                 }(),
                 valueColor: LumaPalette.textMuted
             )

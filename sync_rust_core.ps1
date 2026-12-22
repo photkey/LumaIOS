@@ -56,7 +56,7 @@ if (-not $SkipBindings) {
     $tmpOut = $null
     Push-Location $Source
     try {
-        cargo build --lib --no-default-features --features mobile
+        cargo rustc --lib --crate-type cdylib --no-default-features --features mobile
         if ($LASTEXITCODE -ne 0) { throw "cargo build host debug lib 失败" }
 
         $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Source "target" }

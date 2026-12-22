@@ -7,17 +7,19 @@ use std::time::Duration;
 use iroh::address_lookup::AddrFilter;
 #[cfg(not(feature = "host"))]
 use iroh::endpoint::PortmapperConfig;
+use iroh::endpoint::transports::{CustomTransport, PathSelector};
 use iroh::endpoint::{
-    BindOpts, IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, VarInt, presets,
+    BindOpts, Connection, IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, VarInt, presets,
 };
 use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
-use noq_proto::congestion::{ControllerFactory, CubicConfig};
+use noq_proto::congestion::{Bbr3Config, ControllerFactory};
 
 use crate::crypto::{
     default_iroh_relay_url, default_relay_ca_tls_config, default_relay_token,
     ensure_rustls_crypto_provider,
 };
-use crate::protocol::IrohRelayMode;
+use crate::protocol::{IrohRelayMode, LinkPathKind};
+use crate::transport_iroh::custom::{LUMALAN0_TRANSPORT_ID, LUMAUDP2_TRANSPORT_ID};
 
 /// Returns true for local proxy/TUN virtual interfaces, link-local APIPA/IPv6 addresses,
 /// and carrier IMS/vgate point-to-point tunnels (`vgate0` `172.30.244.0/24`) that must never
@@ -27,8 +29,6 @@ pub fn is_filtered_candidate_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, c, d] = v4.octets();
-            // Karing/sing-box default TUN 10.20.0.0/30, FakeIP 198.18.0.0/15,
-            // APIPA 169.254.0.0/16, or carrier vgate0 tunnel 172.30.244.0/24.
             (a == 10 && b == 20 && c == 0 && d <= 3)
                 || (a == 198 && (b == 18 || b == 19))
                 || (a == 169 && b == 254)
@@ -36,7 +36,6 @@ pub fn is_filtered_candidate_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
-            // Karing TUN ULA prefix fdfe:dcba:9876::/48 or IPv6 link-local fe80::/10.
             (segs[0] == 0xfdfe && segs[1] == 0xdcba && segs[2] == 0x9876)
                 || (segs[0] & 0xffc0) == 0xfe80
         }
@@ -44,9 +43,8 @@ pub fn is_filtered_candidate_ip(ip: IpAddr) -> bool {
 }
 
 /// Filters invalid TUN/link-local/vgate candidates AND deterministically collapses multiple
-/// global unicast IPv6 addresses sharing the same `(port, /64 prefix)` (e.g. Windows temporary
-/// privacy `/128` + permanent SLAAC `/64`) down to a single canonical IPv6 address so `iroh`'s
-/// 60s holepunch check never flip-flops `selected_path` between two local IPv6 aliases.
+/// global unicast IPv6 addresses sharing the same `(port, /64 prefix)` down to a single
+/// canonical IPv6 address.
 #[allow(clippy::ptr_arg)]
 pub fn filter_candidate_addrs(addrs: &Vec<TransportAddr>) -> Cow<'_, Vec<TransportAddr>> {
     let mut best_global_v6: Vec<(u16, [u16; 4], Ipv6Addr)> = Vec::new();
@@ -121,43 +119,107 @@ pub fn filter_candidate_addrs(addrs: &Vec<TransportAddr>) -> Cow<'_, Vec<Transpo
 
 #[inline]
 pub(crate) fn build_quic_congestion_factory() -> Arc<dyn ControllerFactory + Send + Sync> {
-    Arc::new(CubicConfig::default())
+    let mut bbr3 = Bbr3Config::default();
+    bbr3.initial_window(65_536);
+    Arc::new(bbr3)
 }
 
-/// Builds a `QuicTransportConfig` tuned for ultra-low-latency, bufferbloat-free HEVC streaming
-/// over 4G/5G cellular and LAN:
-/// - **CUBIC** congestion control (production default, immune to experimental BBR3 `#873`/`#939`
-///   pacer deadlock and periodic 5s `ProbeRTT` pauses; lossless cellular bufferbloat is gated by
-///   application-layer GCC delay + `StreamError::Old` backpressure in `rate.rs`)
-/// - **1352B** MTU cap (fits 1400B cellular IPv6 MTU without PMTU blackholes)
-/// - BDP-sized **4 MiB** send window, **8 MiB** connection receive window, **2 MiB** stream receive window
-///   (supports >300 Mbps at 50ms RTT while keeping `moq-net` stream backpressure & stale-group resets crisp)
-/// - **4s** keep-alive + **15s** idle timeout
+/// Builds the canonical LTP v2 `QuicTransportConfig` using BBR3 (`initial_window = 65_536`),
+/// per-path PMTUD from 1200B, 1s keep-alive, 3s path idle, 30s conn idle, 1024 uni streams,
+/// 4 MiB stream receive window, 32 MiB connection receive window, and 8 MiB send window.
 pub fn build_quic_transport_config() -> QuicTransportConfig {
-    let mut mtu_cfg = MtuDiscoveryConfig::default();
-    mtu_cfg.upper_bound(1352);
-
-    let mut builder = QuicTransportConfig::builder()
+    let builder = QuicTransportConfig::builder()
         .congestion_controller_factory(build_quic_congestion_factory())
-        .mtu_discovery_config(Some(mtu_cfg))
-        .send_window(4 * 1024 * 1024)
-        .max_concurrent_uni_streams(VarInt::from_u32(4096))
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
+        .keep_alive_interval(Duration::from_secs(1))
+        .default_path_keep_alive_interval(Duration::from_secs(1))
+        .default_path_max_idle_timeout(Duration::from_secs(3))
+        .max_idle_timeout(Some(
+            IdleTimeout::try_from(Duration::from_secs(30)).expect("30s fits IdleTimeout"),
+        ))
+        .max_concurrent_uni_streams(VarInt::from_u32(1024))
         .max_concurrent_bidi_streams(VarInt::from_u32(128))
-        .keep_alive_interval(Duration::from_secs(4));
-    if let Ok(recv_win) = VarInt::try_from(8u64 * 1024 * 1024) {
-        builder = builder.receive_window(recv_win);
-    }
-    if let Ok(stream_win) = VarInt::try_from(2u64 * 1024 * 1024) {
-        builder = builder.stream_receive_window(stream_win);
-    }
-    if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(15)) {
-        builder = builder.max_idle_timeout(Some(idle));
-    }
+        .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .send_window(8 * 1024 * 1024);
     #[cfg(feature = "qlog")]
-    {
-        builder = builder.qlog_from_env("luma");
-    }
+    let builder = builder.qlog_from_env("luma");
     builder.build()
+}
+
+/// Extracts `(LinkPathKind, rtt_us)` from an `iroh` connection's selected path.
+pub fn inspect_connection_path(
+    conn: &Connection,
+    local_ep: Option<&Endpoint>,
+) -> (LinkPathKind, u64) {
+    let local_v6_prefixes: Vec<[u16; 4]> = local_ep
+        .map(|ep| {
+            ep.addr()
+                .ip_addrs()
+                .filter_map(|sa| match sa.ip() {
+                    IpAddr::V6(v6) if is_global_unicast_v6(v6) => Some(v6_prefix64(v6)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let paths = conn.paths();
+    let selected = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next());
+    match selected {
+        Some(path) => {
+            let rtt_us = path.rtt().as_micros() as u64;
+            let kind = match path.remote_addr() {
+                TransportAddr::Custom(c) if c.id() == LUMALAN0_TRANSPORT_ID => LinkPathKind::Lan,
+                TransportAddr::Custom(c) if c.id() == LUMAUDP2_TRANSPORT_ID => {
+                    LinkPathKind::UdpRelay
+                }
+                TransportAddr::Custom(_) => LinkPathKind::DirectP2p,
+                TransportAddr::Relay(_) => LinkPathKind::IrohRelay,
+                TransportAddr::Ip(addr) => {
+                    if is_lan_ip_with_local_prefixes(addr.ip(), &local_v6_prefixes) {
+                        LinkPathKind::Lan
+                    } else {
+                        LinkPathKind::DirectP2p
+                    }
+                }
+                _ => LinkPathKind::DirectP2p,
+            };
+            (kind, rtt_us)
+        }
+        None => (LinkPathKind::Disconnected, 0),
+    }
+}
+
+#[inline]
+fn v6_prefix64(v6: Ipv6Addr) -> [u16; 4] {
+    let s = v6.segments();
+    [s[0], s[1], s[2], s[3]]
+}
+
+#[inline]
+fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xe000) == 0x2000
+}
+
+fn is_lan_ip_with_local_prefixes(ip: IpAddr, local_v6_prefixes: &[[u16; 4]]) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            {
+                return true;
+            }
+            is_global_unicast_v6(v6) && local_v6_prefixes.contains(&v6_prefix64(v6))
+        }
+    }
 }
 
 /// Converts typed `IrohRelayMode`, optional custom URLs, and Bearer token into `iroh::RelayMap`.
@@ -224,9 +286,6 @@ pub fn resolve_relay_map(
 }
 
 /// Converts typed `IrohRelayMode`, optional custom URLs, and Bearer token into `iroh::RelayMode`.
-///
-/// `IrohRelayMode::Default` uses the configured self-hosted `iroh-relay` (`LUMA_IROH_RELAY_URL` /
-/// `LUMA_DEFAULT_IROH_RELAY_URL`, with UDP QAD and Bearer Token auth) or disables relay when unset.
 pub fn resolve_relay_mode(
     mode: IrohRelayMode,
     custom_urls: &[String],
@@ -266,14 +325,25 @@ pub async fn apply_endpoint_relay_map(
     }
 }
 
+#[derive(Default)]
+pub struct EndpointBindOptions {
+    pub custom_transports: Vec<Arc<dyn CustomTransport>>,
+    pub path_selector: Option<Arc<dyn PathSelector>>,
+    pub clear_ip_transports: bool,
+}
+
 async fn bind_endpoint_with_ips(
     secret_key: Option<SecretKey>,
     alpns: Vec<Vec<u8>>,
     relay_mode: RelayMode,
     ip_bind: Option<(Ipv4Addr, Option<Ipv6Addr>, u16, bool)>,
+    opts: EndpointBindOptions,
     #[cfg(feature = "host")] enable_mdns_service: Option<&str>,
 ) -> Result<(Endpoint, Option<MdnsHandle>), String> {
     ensure_rustls_crypto_provider();
+    let custom_transports = opts.custom_transports;
+    let path_selector = opts.path_selector;
+    let force_clear_ip = opts.clear_ip_transports;
 
     let build_base_builder = || {
         let tun_filter = AddrFilter::new(filter_candidate_addrs);
@@ -283,6 +353,15 @@ async fn bind_endpoint_with_ips(
             .addr_filter(tun_filter)
             .transport_config(build_quic_transport_config())
             .alpns(alpns.clone());
+        if force_clear_ip {
+            builder = builder.clear_ip_transports();
+        }
+        for ct in &custom_transports {
+            builder = builder.add_custom_transport(Arc::clone(ct));
+        }
+        if let Some(ref ps) = path_selector {
+            builder = builder.path_selector(Arc::clone(ps));
+        }
         #[cfg(not(feature = "host"))]
         {
             builder = builder.portmapper_config(PortmapperConfig::Disabled);
@@ -299,7 +378,9 @@ async fn bind_endpoint_with_ips(
         builder
     };
 
-    let builder = if let Some((v4_ip, v6_ip, port, clear_existing)) = ip_bind {
+    let builder = if force_clear_ip {
+        build_base_builder()
+    } else if let Some((v4_ip, v6_ip, port, clear_existing)) = ip_bind {
         let make_v4_builder = || -> Result<iroh::endpoint::Builder, String> {
             let mut b = build_base_builder();
             if clear_existing {
@@ -310,7 +391,6 @@ async fn bind_endpoint_with_ips(
         };
         let b = make_v4_builder()?;
         if let Some(v6) = v6_ip {
-            // Bind matching IPv6 port opportunistically so dual-stack hole-punching stays symmetric.
             match b.bind_addr_with_opts((v6, port), BindOpts::default().set_is_required(false)) {
                 Ok(dual) => dual,
                 Err(err) => {
@@ -357,15 +437,15 @@ async fn bind_endpoint_with_ips(
     Ok((ep, mdns_handle))
 }
 
-/// Binds a persistent dual-stack `iroh::Endpoint` with `ring` crypto provider, CUBIC CC,
-/// pinned self-hosted Root CA (`CaTlsConfig::embedded().with_extra_roots`), TUN candidate filtering,
-/// configured relay mode, ALPNs, optional fixed dual-stack port, and optional mDNS discovery.
-pub async fn bind_endpoint(
+/// Binds a persistent dual-stack `iroh::Endpoint` with optional custom transports, `LumaPathSelector`,
+/// and mDNS discovery.
+pub async fn bind_endpoint_with_opts(
     secret_key: Option<SecretKey>,
     alpns: Vec<Vec<u8>>,
     relay_mode: RelayMode,
     bind_port: Option<u16>,
     loopback_only: bool,
+    opts: EndpointBindOptions,
     #[cfg(feature = "host")] enable_mdns_service: Option<&str>,
 ) -> Result<(Endpoint, Option<MdnsHandle>), String> {
     let ip_bind = if loopback_only {
@@ -385,14 +465,34 @@ pub async fn bind_endpoint(
         alpns,
         relay_mode,
         ip_bind,
+        opts,
         #[cfg(feature = "host")]
         enable_mdns_service,
     )
     .await
 }
 
-/// Binds a client or relay endpoint without mDNS, optionally pinning an explicit dual-stack UDP port
-/// or binding loopback-only (for offline unit/integration tests).
+pub async fn bind_endpoint(
+    secret_key: Option<SecretKey>,
+    alpns: Vec<Vec<u8>>,
+    relay_mode: RelayMode,
+    bind_port: Option<u16>,
+    loopback_only: bool,
+    #[cfg(feature = "host")] enable_mdns_service: Option<&str>,
+) -> Result<(Endpoint, Option<MdnsHandle>), String> {
+    bind_endpoint_with_opts(
+        secret_key,
+        alpns,
+        relay_mode,
+        bind_port,
+        loopback_only,
+        EndpointBindOptions::default(),
+        #[cfg(feature = "host")]
+        enable_mdns_service,
+    )
+    .await
+}
+
 pub async fn bind_client_endpoint_on_port(
     secret_key: Option<SecretKey>,
     alpns: Vec<Vec<u8>>,
@@ -400,18 +500,46 @@ pub async fn bind_client_endpoint_on_port(
     bind_port: Option<u16>,
     loopback_only: bool,
 ) -> Result<Endpoint, String> {
-    #[cfg(feature = "host")]
-    let (ep, _) = bind_endpoint(
+    bind_client_endpoint_with_opts(
         secret_key,
         alpns,
         relay_mode,
         bind_port,
         loopback_only,
+        EndpointBindOptions::default(),
+    )
+    .await
+}
+
+pub async fn bind_client_endpoint_with_opts(
+    secret_key: Option<SecretKey>,
+    alpns: Vec<Vec<u8>>,
+    relay_mode: RelayMode,
+    bind_port: Option<u16>,
+    loopback_only: bool,
+    opts: EndpointBindOptions,
+) -> Result<Endpoint, String> {
+    #[cfg(feature = "host")]
+    let (ep, _) = bind_endpoint_with_opts(
+        secret_key,
+        alpns,
+        relay_mode,
+        bind_port,
+        loopback_only,
+        opts,
         None,
     )
     .await?;
     #[cfg(not(feature = "host"))]
-    let (ep, _) = bind_endpoint(secret_key, alpns, relay_mode, bind_port, loopback_only).await?;
+    let (ep, _) = bind_endpoint_with_opts(
+        secret_key,
+        alpns,
+        relay_mode,
+        bind_port,
+        loopback_only,
+        opts,
+    )
+    .await?;
     Ok(ep)
 }
 
@@ -479,8 +607,7 @@ impl iroh::address_lookup::AddressLookup for LanMdnsAdvertiser {
             }
         }
 
-        // Reconcile per-interface IPv4 multicast sockets before publishing addresses so
-        // announcements egress on physical LAN adapters even when a TUN owns the default route.
+        // Reconcile per-interface IPv4 multicast sockets before publishing addresses.
         {
             let mut active = self.active_v4.lock().unwrap_or_else(|e| e.into_inner());
             for old_ip in active.difference(&next_v4) {
@@ -581,19 +708,21 @@ mod tests {
     }
 
     #[test]
-    fn quic_transport_config_uses_cubic_congestion_controller() {
-        let controller = build_quic_congestion_factory().build(std::time::Instant::now(), 1352);
+    fn quic_transport_config_uses_bbr3_and_ltp_v2_windows() {
+        let controller = build_quic_congestion_factory().build(std::time::Instant::now(), 1200);
         assert!(
             controller
                 .into_any()
-                .downcast_ref::<noq_proto::congestion::Cubic>()
+                .downcast_ref::<noq_proto::congestion::Bbr3>()
                 .is_some(),
-            "QUIC transport factory must construct production Cubic congestion controller"
+            "QUIC transport factory must construct Bbr3 congestion controller"
         );
         let cfg = build_quic_transport_config();
         let dbg = format!("{cfg:?}");
         assert!(
-            dbg.contains("upper_bound: 1352") && dbg.contains("send_window: 4194304"),
+            dbg.contains("send_window: 8388608")
+                && dbg.contains("receive_window: 33554432")
+                && dbg.contains("stream_receive_window: 4194304"),
             "unexpected QuicTransportConfig settings: {dbg}"
         );
     }
@@ -630,6 +759,7 @@ mod tests {
                 chosen_port,
                 true,
             )),
+            EndpointBindOptions::default(),
             #[cfg(feature = "host")]
             None,
         )
@@ -666,5 +796,23 @@ mod tests {
                 .expect("unconfigured default relay mode must succeed with empty map");
             assert!(map.is_empty());
         }
+    }
+
+    #[test]
+    fn lan_ip_recognizes_same_prefix64_global_v6_and_distinguishes_cellular_v6() {
+        let home_prefix = [0x2408, 0x8215, 0x2710, 0x6291];
+        let same_lan_phone: IpAddr = "2408:8215:2710:6291:d56c:3993:d11d:57e5".parse().unwrap();
+        let cellular_5g_phone: IpAddr = "2408:8418:27d1:4548:783a:30ff:fe05:b55a".parse().unwrap();
+        let lan_v4: IpAddr = "192.168.50.117".parse().unwrap();
+
+        assert!(is_lan_ip_with_local_prefixes(lan_v4, &[home_prefix]));
+        assert!(is_lan_ip_with_local_prefixes(
+            same_lan_phone,
+            &[home_prefix]
+        ));
+        assert!(!is_lan_ip_with_local_prefixes(
+            cellular_5g_phone,
+            &[home_prefix]
+        ));
     }
 }

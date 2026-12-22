@@ -1,11 +1,16 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 12-byte QUIC Datagram ping sent by mobile client for NTP-style clock sync.
-pub const CLOCK_PING_LEN: usize = 12;
-/// 28-byte QUIC Datagram pong returned immediately by desktop host.
-pub const CLOCK_PONG_LEN: usize = 28;
+/// Wire type tags for LTP v2 QUIC datagram clock sync.
+pub const CLOCK_PING_TAG: u8 = 0x10;
+pub const CLOCK_PONG_TAG: u8 = 0x11;
+
+/// 13-byte QUIC Datagram ping sent by mobile client: `[0x10][seq: u32 LE][t1_mono_us: i64 LE]`.
+pub const CLOCK_PING_LEN: usize = 13;
+/// 29-byte QUIC Datagram pong returned immediately by desktop host:
+/// `[0x11][seq: u32 LE][t1_mono_us: i64 LE][t2_host_utc_us: i64 LE][t3_host_utc_us: i64 LE]`.
+pub const CLOCK_PONG_LEN: usize = 29;
 /// Monotonic-vs-uptime divergence threshold (`50ms`) indicating an OS sleep jump.
 pub const CLOCK_SLEEP_JUMP_THRESHOLD_US: i64 = 50_000;
 
@@ -102,19 +107,20 @@ pub struct ClockPing {
 impl ClockPing {
     pub fn encode(&self) -> [u8; CLOCK_PING_LEN] {
         let mut out = [0u8; CLOCK_PING_LEN];
-        out[0..4].copy_from_slice(&self.seq.to_le_bytes());
-        out[4..12].copy_from_slice(&self.t1_mono_us.to_le_bytes());
+        out[0] = CLOCK_PING_TAG;
+        out[1..5].copy_from_slice(&self.seq.to_le_bytes());
+        out[5..13].copy_from_slice(&self.t1_mono_us.to_le_bytes());
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != CLOCK_PING_LEN {
+        if bytes.len() != CLOCK_PING_LEN || bytes[0] != CLOCK_PING_TAG {
             return None;
         }
         Some(Self {
-            seq: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            seq: u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]),
             t1_mono_us: i64::from_le_bytes([
-                bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+                bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
             ]),
         })
     }
@@ -131,29 +137,30 @@ pub struct ClockPong {
 impl ClockPong {
     pub fn encode(&self) -> [u8; CLOCK_PONG_LEN] {
         let mut out = [0u8; CLOCK_PONG_LEN];
-        out[0..4].copy_from_slice(&self.seq.to_le_bytes());
-        out[4..12].copy_from_slice(&self.t1_mono_us.to_le_bytes());
-        out[12..20].copy_from_slice(&self.t2_host_utc_us.to_le_bytes());
-        out[20..28].copy_from_slice(&self.t3_host_utc_us.to_le_bytes());
+        out[0] = CLOCK_PONG_TAG;
+        out[1..5].copy_from_slice(&self.seq.to_le_bytes());
+        out[5..13].copy_from_slice(&self.t1_mono_us.to_le_bytes());
+        out[13..21].copy_from_slice(&self.t2_host_utc_us.to_le_bytes());
+        out[21..29].copy_from_slice(&self.t3_host_utc_us.to_le_bytes());
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != CLOCK_PONG_LEN {
+        if bytes.len() != CLOCK_PONG_LEN || bytes[0] != CLOCK_PONG_TAG {
             return None;
         }
         Some(Self {
-            seq: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            seq: u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]),
             t1_mono_us: i64::from_le_bytes([
-                bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+                bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
             ]),
             t2_host_utc_us: i64::from_le_bytes([
-                bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18],
-                bytes[19],
+                bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
+                bytes[20],
             ]),
             t3_host_utc_us: i64::from_le_bytes([
-                bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26],
-                bytes[27],
+                bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27],
+                bytes[28],
             ]),
         })
     }
@@ -275,9 +282,145 @@ impl MasterClock {
     }
 }
 
+/// Snapshot of end-to-end display latency quantiles computed from [`LatencyHistogram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LatencyStats {
+    pub count: u64,
+    pub p50_ms: u32,
+    pub p95_ms: u32,
+    pub latest_ms: u32,
+}
+
+const LATENCY_BUCKET_COUNT: usize = 32;
+/// Inclusive upper bounds in milliseconds for the 32 lock-free buckets of [`LatencyHistogram`].
+const LATENCY_BUCKET_UPPER_MS: [u32; LATENCY_BUCKET_COUNT] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128,
+    160, 192, 256, 384, 512, u32::MAX,
+];
+
+/// Lock-free 32-bucket atomic end-to-end latency histogram (`display_utc_us - capture_utc_us`).
+pub struct LatencyHistogram {
+    buckets: [AtomicU64; LATENCY_BUCKET_COUNT],
+    count: AtomicU64,
+    latest_us: AtomicU64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyHistogram {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU64::new(0) }; LATENCY_BUCKET_COUNT],
+            count: AtomicU64::new(0),
+            latest_us: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn record_us(&self, latency_us: u64) {
+        let ms = (latency_us / 1_000).min(u64::from(u32::MAX)) as u32;
+        let idx = LATENCY_BUCKET_UPPER_MS
+            .iter()
+            .position(|&upper| ms <= upper)
+            .unwrap_or(LATENCY_BUCKET_COUNT - 1);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.latest_us.store(latency_us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn record_display_delta(&self, display_utc_us: i64, capture_utc_us: i64) {
+        let delta_us = display_utc_us.saturating_sub(capture_utc_us).max(0) as u64;
+        self.record_us(delta_us);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> LatencyStats {
+        let mut counts = [0u64; LATENCY_BUCKET_COUNT];
+        let mut total = 0u64;
+        for (dst, src) in counts.iter_mut().zip(&self.buckets) {
+            let v = src.load(Ordering::Relaxed);
+            *dst = v;
+            total = total.saturating_add(v);
+        }
+        if total == 0 {
+            return LatencyStats::default();
+        }
+        let latest_ms = ((self.latest_us.load(Ordering::Relaxed) + 500) / 1_000)
+            .min(u64::from(u32::MAX)) as u32;
+        let p50_target = total.div_ceil(2);
+        let p95_target = (total * 95).div_ceil(100);
+        let mut cum = 0u64;
+        let mut p50_ms = 0u32;
+        let mut p95_ms = 0u32;
+        let mut p50_done = false;
+
+        for (idx, &c) in counts.iter().enumerate() {
+            cum = cum.saturating_add(c);
+            let rep_ms = if idx == LATENCY_BUCKET_COUNT - 1 {
+                latest_ms.max(512)
+            } else {
+                LATENCY_BUCKET_UPPER_MS[idx]
+            };
+            if !p50_done && cum >= p50_target {
+                p50_ms = rep_ms;
+                p50_done = true;
+            }
+            if cum >= p95_target {
+                p95_ms = rep_ms;
+                break;
+            }
+        }
+        LatencyStats {
+            count: total,
+            p50_ms,
+            p95_ms,
+            latest_ms,
+        }
+    }
+
+    pub fn reset(&self) {
+        for b in &self.buckets {
+            b.store(0, Ordering::Relaxed);
+        }
+        self.latest_us.store(0, Ordering::Relaxed);
+        self.count.store(0, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_ping_pong_wire_roundtrip() {
+        let ping = ClockPing {
+            seq: 42,
+            t1_mono_us: 123_456_789,
+        };
+        let encoded_ping = ping.encode();
+        assert_eq!(encoded_ping.len(), 13);
+        assert_eq!(encoded_ping[0], 0x10);
+        assert_eq!(ClockPing::decode(&encoded_ping), Some(ping));
+        assert!(ClockPing::decode(&[0x11; 13]).is_none());
+
+        let pong = ClockPong {
+            seq: 42,
+            t1_mono_us: 123_456_789,
+            t2_host_utc_us: 1_700_000_000_010,
+            t3_host_utc_us: 1_700_000_000_020,
+        };
+        let encoded_pong = pong.encode();
+        assert_eq!(encoded_pong.len(), 29);
+        assert_eq!(encoded_pong[0], 0x11);
+        assert_eq!(ClockPong::decode(&encoded_pong), Some(pong));
+        assert!(ClockPong::decode(&[0x10; 29]).is_none());
+    }
 
     #[test]
     fn update_sample_survives_extreme_timestamps_without_overflow() {
@@ -306,15 +449,36 @@ mod tests {
         assert_eq!(rtt, 100);
         assert!(clock.is_synchronized());
 
-        // Once synchronized, seed_from_host_utc must not clobber the NTP offset.
         clock.seed_from_host_utc(9_999_999_999);
         assert_eq!(clock.offset_us(), synced_offset);
 
-        // After reset_filter, sample window is cleared and seeding works again.
         clock.reset_filter();
         assert!(!clock.is_synchronized());
         clock.seed_from_host_utc(5_000_000_000);
         let expected_approx = 5_000_000_000i64.saturating_sub(clock_mono_us());
         assert!((clock.offset_us() - expected_approx).abs() < 100_000);
+    }
+
+    #[test]
+    fn latency_histogram_quantiles_and_latest() {
+        let hist = LatencyHistogram::new();
+        assert_eq!(hist.snapshot(), LatencyStats::default());
+        for _ in 0..90 {
+            hist.record_us(12_000);
+        }
+        for _ in 0..5 {
+            hist.record_us(20_000);
+        }
+        for _ in 0..5 {
+            hist.record_us(64_000);
+        }
+        let stats = hist.snapshot();
+        assert_eq!(stats.count, 100);
+        assert_eq!(stats.p50_ms, 12);
+        assert_eq!(stats.p95_ms, 20);
+        assert_eq!(stats.latest_ms, 64);
+
+        hist.reset();
+        assert_eq!(hist.snapshot().count, 0);
     }
 }

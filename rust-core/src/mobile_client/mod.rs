@@ -1,7 +1,5 @@
-#![forbid(unsafe_code)]
-
-pub mod ingest;
 pub mod session;
+pub mod spool;
 
 use std::sync::Arc;
 
@@ -9,15 +7,15 @@ use std::sync::Arc;
 mod android_jni_bridge {
     use std::sync::{Arc, RwLock, Weak};
 
-    use crate::mobile_client::ingest::MediaIngestEngine;
+    use crate::mobile_client::session::MediaIngest;
 
-    static ACTIVE_INGEST: RwLock<Option<Weak<MediaIngestEngine>>> = RwLock::new(None);
+    static ACTIVE_INGEST: RwLock<Option<Weak<MediaIngest>>> = RwLock::new(None);
 
-    pub(crate) fn register_active_ingest(ingest: &Arc<MediaIngestEngine>) {
+    pub(crate) fn register_active_ingest(ingest: &Arc<MediaIngest>) {
         *ACTIVE_INGEST.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(ingest));
     }
 
-    pub(crate) fn unregister_active_ingest(ingest: &Arc<MediaIngestEngine>) {
+    pub(crate) fn unregister_active_ingest(ingest: &Arc<MediaIngest>) {
         let mut guard = ACTIVE_INGEST.write().unwrap_or_else(|e| e.into_inner());
         if let Some(ref weak) = *guard
             && weak.upgrade().is_none_or(|cur| Arc::ptr_eq(&cur, ingest))
@@ -26,7 +24,7 @@ mod android_jni_bridge {
         }
     }
 
-    pub(crate) fn active_ingest() -> Option<Arc<MediaIngestEngine>> {
+    pub(crate) fn active_ingest() -> Option<Arc<MediaIngest>> {
         ACTIVE_INGEST
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -76,16 +74,16 @@ impl LumaMobileClient {
         self.runner.is_paired()
     }
 
-    /// Starts the persistent dual-stack `iroh::Endpoint` + `Router`, registers on the domestic `iroh-relay`
-    /// to accept incoming PC bind requests or reconnects, and arms active redial if already paired.
     pub fn start(&self, capabilities: DeviceCapabilities) -> Result<(), ClientError> {
         self.runner.start(capabilities)
     }
 
-    /// Delivers the mobile user's decision (`accept = true` for Allow, `false` for Reject)
-    /// for a pending first-time `BindRequestReceived` dialog.
     pub fn respond_bind_request(&self, request_id: u64, accept: bool) -> Result<(), ClientError> {
         self.runner.respond_bind_request(request_id, accept)
+    }
+
+    pub fn connect_saved_host(&self) -> Result<(), ClientError> {
+        self.runner.connect_saved_host()
     }
 
     pub fn unpair(&self) -> Result<(), ClientError> {
@@ -159,6 +157,12 @@ impl LumaMobileClient {
         self.runner.set_network_kind(network_kind);
     }
 
+    /// Sets the Android `Network.networkHandle` (`TRANSPORT_WIFI` / `TRANSPORT_ETHERNET`) used
+    /// exclusively by `LUMALAN0` sockets via `android_setsocknetwork`.
+    pub fn set_lan_network_handle(&self, handle: i64) {
+        self.runner.set_lan_network_handle(handle);
+    }
+
     pub fn add_lan_addr(&self, host_endpoint_id: String, socket_addrs_csv: String) {
         self.runner.add_lan_addr(host_endpoint_id, socket_addrs_csv);
     }
@@ -177,8 +181,34 @@ impl LumaMobileClient {
 }
 
 impl LumaMobileClient {
-    /// Rust-only helper returning the live `EndpointAddr` of the persistent mobile node (for loopback tests).
+    /// Rust-only helper returning the live `EndpointAddr` of the persistent mobile node.
     pub fn endpoint_addr(&self) -> Option<iroh::EndpointAddr> {
         self.runner.endpoint_addr()
+    }
+
+    /// Rust-only test helper overriding available disk space reported to `MobileEpochSpool`.
+    pub fn set_free_space_override_for_test(&self, free_bytes: Option<u64>) {
+        self.runner.set_free_space_override_for_test(free_bytes);
+    }
+
+    /// Rust-only test helper injecting custom transports (e.g. `SimImpairedTransport`).
+    pub fn new_with_opts(
+        config: ClientConfig,
+        listener: Box<dyn MobileEventListener>,
+        extra_custom_transports: Vec<Arc<dyn iroh::endpoint::transports::CustomTransport>>,
+        clear_ip_transports: bool,
+    ) -> Result<Arc<Self>, ClientError> {
+        let runner = MobileSessionRunner::new_with_opts(
+            config,
+            listener,
+            extra_custom_transports,
+            clear_ip_transports,
+        )?;
+        Ok(Arc::new(Self { runner }))
+    }
+
+    /// Rust-only test helper to trigger an overlapping Make-Before-Break redial immediately.
+    pub fn trigger_mbb_redial_for_test(&self) {
+        self.runner.trigger_mbb_redial_for_test();
     }
 }

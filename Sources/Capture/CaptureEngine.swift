@@ -501,6 +501,9 @@ final class CaptureEngine: NSObject,
             // Only blacklist a profile when the camera hardware genuinely lacks a matching format;
             // transient background/preemption errors (`encoder_init_failed`, `device_lock_failed`, etc.)
             // must leave valid hardware profiles eligible for recovery.
+            if lastFailureCode == "track_begin_failed" {
+                break
+            }
             if mode == .record && lastFailureCode == "hs_config_failed" {
                 unsupportedProfileIds.insert(candidate.profileId)
             }
@@ -539,7 +542,7 @@ final class CaptureEngine: NSObject,
             if crossLens,
                let companionLive = capsSnapshot.liveProfiles
                 .filter({ $0.lensId == candidate.lensId })
-                .sorted(by: Self.profileHigherPriority)
+                .sorted(by: Self.liveProfileHigherPriority)
                 .first
             {
                 updatedSel.liveProfileId = companionLive.profileId
@@ -551,7 +554,7 @@ final class CaptureEngine: NSObject,
             if crossLens,
                let companionRecord = capsSnapshot.recordProfiles
                 .filter({ $0.lensId == candidate.lensId })
-                .sorted(by: Self.profileHigherPriority)
+                .sorted(by: Self.recordProfileHigherPriority)
                 .first
             {
                 updatedSel.recordProfileId = companionRecord.profileId
@@ -908,7 +911,7 @@ final class CaptureEngine: NSObject,
             }
             let sameLensSorted = pool
                 .filter { $0.lensId == selection.lensId }
-                .sorted(by: Self.profileHigherPriority)
+                .sorted(by: Self.recordProfileHigherPriority)
 
             if let exact {
                 appendUnique(exact)
@@ -925,11 +928,11 @@ final class CaptureEngine: NSObject,
             }
 
             if primaryLensId != selection.lensId {
-                for p in pool.filter({ $0.lensId == primaryLensId }).sorted(by: Self.profileHigherPriority) {
+                for p in pool.filter({ $0.lensId == primaryLensId }).sorted(by: Self.recordProfileHigherPriority) {
                     appendUnique(p)
                 }
             }
-            for p in pool.filter({ $0.lensId != selection.lensId && $0.lensId != primaryLensId }).sorted(by: Self.profileHigherPriority) {
+            for p in pool.filter({ $0.lensId != selection.lensId && $0.lensId != primaryLensId }).sorted(by: Self.recordProfileHigherPriority) {
                 appendUnique(p)
             }
             return ordered
@@ -941,10 +944,14 @@ final class CaptureEngine: NSObject,
         if let exact = livePool.first(where: { $0.profileId == selection.liveProfileId && $0.lensId == selection.lensId }) {
             ordered.append(exact)
         }
-        for p in livePool where p.lensId == selection.lensId && !ordered.contains(where: { $0.profileId == p.profileId }) {
+        for p in livePool.filter({ $0.lensId == selection.lensId }).sorted(by: Self.liveProfileHigherPriority)
+            where !ordered.contains(where: { $0.profileId == p.profileId })
+        {
             ordered.append(p)
         }
-        for p in livePool where !ordered.contains(where: { $0.profileId == p.profileId }) {
+        for p in livePool.sorted(by: Self.liveProfileHigherPriority)
+            where !ordered.contains(where: { $0.profileId == p.profileId })
+        {
             ordered.append(p)
         }
         return ordered

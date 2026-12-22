@@ -20,6 +20,9 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.luma.network.discovery", qos: .utility)
 
     private var pathMonitor: NWPathMonitor?
+    private var cellularStandbyMonitor: NWPathMonitor?
+    private var cellularStandbyEnabled: Bool = false
+    private var lastCellularStandbySatisfied: Bool?
     #if canImport(CoreTelephony)
     private var telephonyInfo: CTTelephonyNetworkInfo?
     private var radioObserver: NSObjectProtocol?
@@ -38,6 +41,11 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     private var hasLanPath: Bool = false
     private var isStarted: Bool = false
     private var isConnected: Bool = false
+    private var pathKind: LinkPathKind = .disconnected
+
+    private var shouldBrowseLan: Bool {
+        isStarted && hasLanPath && (!isConnected || pathKind == .irohRelay || pathKind == .udpRelay || pathKind == .disconnected)
+    }
 
     init(
         client: LumaMobileClient,
@@ -49,6 +57,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
 
     deinit {
         pathMonitor?.cancel()
+        cellularStandbyMonitor?.cancel()
         #if canImport(CoreTelephony)
         if let radioObserver {
             NotificationCenter.default.removeObserver(radioObserver)
@@ -67,6 +76,9 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.isStarted = true
             self.startRadioMonitor()
             self.startPathMonitor()
+            if self.cellularStandbyEnabled {
+                self.startCellularStandbyMonitor()
+            }
         }
     }
 
@@ -75,6 +87,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             guard let self, self.isStarted else { return }
             self.isStarted = false
             self.isConnected = false
+            self.pathKind = .disconnected
             self.lastPathFingerprint = nil
             self.lastPathSatisfied = false
             self.lastUsesWiredEthernet = false
@@ -82,8 +95,10 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.lastUsesCellular = false
             self.lastReportedNetworkKind = .unknown
             self.hasLanPath = false
+            self.cellularStandbyEnabled = false
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
+            self.stopCellularStandbyMonitor()
             #if canImport(CoreTelephony)
             if let radioObserver = self.radioObserver {
                 NotificationCenter.default.removeObserver(radioObserver)
@@ -95,16 +110,59 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         }
     }
 
-    func setConnected(_ connected: Bool) {
+    func updateLinkState(connected: Bool, pathKind: LinkPathKind) {
         queue.async { [weak self] in
-            guard let self, self.isConnected != connected else { return }
+            guard let self else { return }
+            let changed = (self.isConnected != connected) || (self.pathKind != pathKind)
+            guard changed else { return }
             self.isConnected = connected
-            if connected {
+            self.pathKind = pathKind
+            if self.shouldBrowseLan {
+                if self.browser == nil {
+                    self.startBonjourBrowser()
+                }
+            } else {
                 self.stopBonjourBrowser()
-            } else if self.isStarted && self.hasLanPath {
-                self.startBonjourBrowser()
             }
         }
+    }
+
+    /// Strictly gates 5G cellular hot-standby NWPathMonitor to `MODE_RECORD || (postStopDraining && unackedFrames > 0)`.
+    func setCellularHotStandbyEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.cellularStandbyEnabled != enabled else { return }
+            self.cellularStandbyEnabled = enabled
+            guard self.isStarted else { return }
+            if enabled {
+                self.startCellularStandbyMonitor()
+            } else {
+                self.stopCellularStandbyMonitor()
+            }
+        }
+    }
+
+    private func startCellularStandbyMonitor() {
+        guard cellularStandbyMonitor == nil else { return }
+        let monitor = NWPathMonitor(requiredInterfaceType: .cellular)
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self, self.cellularStandbyEnabled else { return }
+            let satisfied = (path.status == .satisfied)
+            let prev = self.lastCellularStandbySatisfied
+            self.lastCellularStandbySatisfied = satisfied
+            self.refreshNetworkKindFromCurrentPath()
+            if let prev, prev != satisfied {
+                self.client.notifyNetworkChange(clearLanAddrs: false)
+            }
+        }
+        monitor.start(queue: queue)
+        cellularStandbyMonitor = monitor
+    }
+
+    private func stopCellularStandbyMonitor() {
+        cellularStandbyMonitor?.cancel()
+        cellularStandbyMonitor = nil
+        lastCellularStandbySatisfied = nil
     }
 
     private func stopBonjourBrowser() {
@@ -121,12 +179,12 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     private func scheduleBonjourRetry() {
-        guard isStarted && hasLanPath && !isConnected && browser == nil else { return }
+        guard shouldBrowseLan && browser == nil else { return }
         browserRetryWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.browserRetryWorkItem = nil
-            guard self.isStarted && self.hasLanPath && !self.isConnected && self.browser == nil else {
+            guard self.shouldBrowseLan && self.browser == nil else {
                 return
             }
             self.startBonjourBrowser()
@@ -234,7 +292,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             }
             if !lanUp {
                 self.stopBonjourBrowser()
-            } else if (isInitial || lanRouteChanged) && self.isStarted && !self.isConnected {
+            } else if (isInitial || lanRouteChanged) && self.shouldBrowseLan {
                 self.stopBonjourBrowser()
                 self.startBonjourBrowser()
             }

@@ -3,41 +3,31 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Cross-platform ALPNs, MoQ handshake budget, and DNS-SD service name.
-pub const ALPN_CTRL: &[u8] = b"luma/ctrl/v1";
-pub const ALPN_MOQ: &[u8] = b"moq-lite-07";
-pub const MOQ_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Single unified LTP v2 QUIC ALPN and DNS-SD service name.
+pub const ALPN_LTP_V2: &[u8] = b"luma/v2";
+pub const LTP_PROTOCOL_VERSION: u16 = 2;
 pub const LUMA_MDNS_SERVICE_NAME: &str = "luma1";
 
-/// Returns the `moq-net` version set naming `moq-lite-07` alone so QUIC ALPN skips
-/// the 1-RTT bidirectional SETUP version negotiation stream and tokens stay out of URLs.
-#[must_use]
-pub fn moq_versions() -> moq_net::Versions {
-    moq_net::Version::ALL
-        .iter()
-        .filter(|v| v.alpn().as_bytes() == ALPN_MOQ)
-        .copied()
-        .collect::<Vec<_>>()
-        .into()
-}
+/// Default desktop LAN UDP port and stateless `LUMAUDP2` relay port.
+pub const LUMA_LAN_DEFAULT_PORT: u16 = 39410;
+pub const LUMA_UDP_RELAY_DEFAULT_PORT: u16 = 39411;
 
-/// Derives a deterministic non-zero 53-bit `moq_net::NodeId` from an authenticated `iroh::EndpointId`,
-/// attributing routes across reconnects and concurrent direct/relay links to the same peer identity.
-#[must_use]
-pub fn peer_node_id(id: &iroh::EndpointId) -> moq_net::NodeId {
-    let bytes: [u8; 8] = id.as_bytes()[..8]
-        .try_into()
-        .expect("EndpointId is 32 bytes");
-    let value = u64::from_le_bytes(bytes) & ((1u64 << 53) - 1);
-    moq_net::NodeId::new(value.max(1)).expect("at least 1")
-}
+/// Fixed 4-class QUIC unidirectional stream priorities (`set_incremental(false)`).
+pub const PRIO_CONTROL: i32 = 30;
+pub const PRIO_LIVE_BASE: i32 = 20;
+pub const PRIO_LIVE_ENH: i32 = 10;
+pub const PRIO_BACKFILL: i32 = 0;
 
-/// Monotonic process-wide connection generation counter replacing `Connection::stable_id()`,
-/// preventing heap pointer address reuse races when tracking active control/MoQ sessions.
+/// 1-byte QUIC uni-stream type preludes.
+pub const UNI_STREAM_CONTROL: u8 = 0x01;
+pub const UNI_STREAM_LIVE_FRAME: u8 = 0x02;
+pub const UNI_STREAM_BACKFILL: u8 = 0x03;
+
+/// Monotonic process-wide connection generation counter replacing `Connection::stable_id()`.
 #[inline]
 pub fn next_conn_gen() -> u64 {
     static NEXT_CONN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -49,12 +39,236 @@ pub const MODE_STANDBY: u8 = 0;
 pub const MODE_LIVE: u8 = 1;
 pub const MODE_RECORD: u8 = 2;
 
-/// Frame flag bits.
+/// Frame flag bits shared by `FrameMeta.flags` and `LtpFrameHeader.flags`.
 pub const FLAG_KEYFRAME: u32 = 1 << 0;
-pub const FLAG_MIRROR_H: u32 = 1 << 1;
-/// 4-bit `ColorSpec` packed into `Lmf1Header.flags` bits `2..=5`.
-pub const FLAG_COLOR_SPEC_SHIFT: u8 = 2;
-pub const FLAG_COLOR_SPEC_MASK: u32 = 0b0011_1100;
+pub const LTP_FLAG_IRAP: u8 = 1 << 0;
+pub const LTP_FLAG_MIRROR_H: u8 = 1 << 1;
+pub const LTP_FLAG_MODE_RECORD: u8 = 1 << 2;
+pub const LTP_FLAG_ROTATION_SHIFT: u8 = 3;
+pub const LTP_FLAG_ROTATION_MASK: u8 = 0b0001_1000;
+pub const LTP_FLAG_TID_SHIFT: u8 = 5;
+pub const LTP_FLAG_TID_MASK: u8 = 0b0110_0000;
+pub const LTP_FLAG_BACKFILL: u8 = 1 << 7;
+
+pub const LTP_FRAME_HEADER_LEN: usize = 32;
+
+/// Exact 32-byte little-endian LTP v2 media frame header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LtpFrameHeader {
+    pub epoch: u32,
+    pub frame_id: u32,
+    pub gop_idr_frame_id: u32,
+    pub base_seq: u32,
+    pub capture_utc_us: i64,
+    pub width: u16,
+    pub height: u16,
+    pub nominal_fps: u8,
+    pub flags: u8,
+    pub color_spec: u8,
+    pub reserved: u8,
+}
+
+impl LtpFrameHeader {
+    #[inline]
+    pub const fn is_irap(&self) -> bool {
+        (self.flags & LTP_FLAG_IRAP) != 0
+    }
+
+    #[inline]
+    pub const fn is_mirror_h(&self) -> bool {
+        (self.flags & LTP_FLAG_MIRROR_H) != 0
+    }
+
+    #[inline]
+    pub const fn is_mode_record(&self) -> bool {
+        (self.flags & LTP_FLAG_MODE_RECORD) != 0
+    }
+
+    #[inline]
+    pub const fn is_backfill(&self) -> bool {
+        (self.flags & LTP_FLAG_BACKFILL) != 0
+    }
+
+    #[inline]
+    pub fn rotation_90(&self) -> Rotation90 {
+        let bits = (self.flags & LTP_FLAG_ROTATION_MASK) >> LTP_FLAG_ROTATION_SHIFT;
+        Rotation90::try_from(bits).unwrap_or(Rotation90::Deg0)
+    }
+
+    #[inline]
+    pub const fn tid(&self) -> u8 {
+        (self.flags & LTP_FLAG_TID_MASK) >> LTP_FLAG_TID_SHIFT
+    }
+
+    #[inline]
+    pub fn decoded_color_spec(&self) -> Result<ColorSpec, String> {
+        ColorSpec::try_from(self.color_spec)
+    }
+
+    #[inline]
+    pub fn track_spec(&self) -> Result<TrackSpec, String> {
+        Ok(TrackSpec {
+            width: self.width,
+            height: self.height,
+            nominal_fps: u16::from(self.nominal_fps),
+            rotation_90: self.rotation_90(),
+            mirror_h: self.is_mirror_h(),
+            color_spec: self.decoded_color_spec()?,
+        })
+    }
+
+    #[inline]
+    pub const fn build_flags(
+        is_irap: bool,
+        mirror_h: bool,
+        mode_record: bool,
+        rotation_90: Rotation90,
+        tid: u8,
+        backfill: bool,
+    ) -> u8 {
+        let mut f = 0u8;
+        if is_irap {
+            f |= LTP_FLAG_IRAP;
+        }
+        if mirror_h {
+            f |= LTP_FLAG_MIRROR_H;
+        }
+        if mode_record {
+            f |= LTP_FLAG_MODE_RECORD;
+        }
+        f |= (rotation_90.as_u8() & 0x03) << LTP_FLAG_ROTATION_SHIFT;
+        let clamped_tid = if tid > 3 { 3 } else { tid };
+        f |= (clamped_tid & 0x03) << LTP_FLAG_TID_SHIFT;
+        if backfill {
+            f |= LTP_FLAG_BACKFILL;
+        }
+        f
+    }
+
+    #[inline]
+    pub fn with_backfill(mut self, backfill: bool) -> Self {
+        if backfill {
+            self.flags |= LTP_FLAG_BACKFILL;
+        } else {
+            self.flags &= !LTP_FLAG_BACKFILL;
+        }
+        self
+    }
+
+    #[inline]
+    pub fn encode(&self) -> [u8; LTP_FRAME_HEADER_LEN] {
+        let mut buf = [0u8; LTP_FRAME_HEADER_LEN];
+        buf[0..4].copy_from_slice(&self.epoch.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.frame_id.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.gop_idr_frame_id.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.base_seq.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.capture_utc_us.to_le_bytes());
+        buf[24..26].copy_from_slice(&self.width.to_le_bytes());
+        buf[26..28].copy_from_slice(&self.height.to_le_bytes());
+        buf[28] = self.nominal_fps;
+        buf[29] = self.flags;
+        buf[30] = self.color_spec;
+        buf[31] = self.reserved;
+        buf
+    }
+
+    #[inline]
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < LTP_FRAME_HEADER_LEN {
+            return Err(format!("LTP frame header too short: {}", bytes.len()));
+        }
+        let color_spec = bytes[30];
+        let _ = ColorSpec::try_from(color_spec)?;
+        Ok(Self {
+            epoch: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            frame_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            gop_idr_frame_id: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            base_seq: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            capture_utc_us: i64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            width: u16::from_le_bytes([bytes[24], bytes[25]]),
+            height: u16::from_le_bytes([bytes[26], bytes[27]]),
+            nominal_fps: bytes[28],
+            flags: bytes[29],
+            color_spec,
+            reserved: bytes[31],
+        })
+    }
+
+    /// Packs `[1B kind=0x02][32B LtpFrameHeader][Annex-B]` for a single live media uni stream.
+    #[inline]
+    pub fn pack_live_stream_frame(&self, annexb: &[u8]) -> Bytes {
+        let mut out = BytesMut::with_capacity(1 + LTP_FRAME_HEADER_LEN + annexb.len());
+        out.put_u8(UNI_STREAM_LIVE_FRAME);
+        out.put_slice(&self.encode());
+        out.put_slice(annexb);
+        out.freeze()
+    }
+
+    /// Packs `[32B LtpFrameHeader][Annex-B]` (for spool or zero-copy unpack testing).
+    #[inline]
+    pub fn pack_frame(&self, annexb: &[u8]) -> Bytes {
+        let mut out = BytesMut::with_capacity(LTP_FRAME_HEADER_LEN + annexb.len());
+        out.put_slice(&self.encode());
+        out.put_slice(annexb);
+        out.freeze()
+    }
+
+    /// Packs `[4B u32 LE payload_len][32B LtpFrameHeader][Annex-B]` for backfill uni streams.
+    #[inline]
+    pub fn pack_backfill_record(&self, annexb: &[u8]) -> Result<Bytes, String> {
+        let payload_len =
+            u32::try_from(annexb.len()).map_err(|_| "frame payload exceeds u32".to_string())?;
+        let mut out = BytesMut::with_capacity(4 + LTP_FRAME_HEADER_LEN + annexb.len());
+        out.put_u32_le(payload_len);
+        out.put_slice(&self.with_backfill(true).encode());
+        out.put_slice(annexb);
+        Ok(out.freeze())
+    }
+
+    /// Zero-copy unpack of `[32B LtpFrameHeader][Annex-B]`.
+    #[inline]
+    pub fn unpack_frame(packet: &Bytes) -> Result<(Self, Bytes), String> {
+        let header = Self::decode(packet)?;
+        Ok((header, packet.slice(LTP_FRAME_HEADER_LEN..)))
+    }
+}
+
+/// Extracts temporal layer ID (`tid = (nalu_hdr_byte1 & 0x07).saturating_sub(1)`) from the first
+/// VCL slice NALU in an HEVC Annex-B access unit.
+#[inline]
+pub fn extract_hevc_tid(annexb: &[u8]) -> u8 {
+    let mut i = 0usize;
+    let len = annexb.len();
+    while i + 3 < len {
+        let sc_len = if annexb[i] == 0 && annexb[i + 1] == 0 {
+            if annexb[i + 2] == 1 {
+                3
+            } else if i + 4 < len && annexb[i + 2] == 0 && annexb[i + 3] == 1 {
+                4
+            } else {
+                i += 1;
+                continue;
+            }
+        } else {
+            i += 1;
+            continue;
+        };
+        let hdr_pos = i + sc_len;
+        if hdr_pos + 1 >= len {
+            break;
+        }
+        let nal_type = (annexb[hdr_pos] >> 1) & 0x3f;
+        if nal_type <= 31 {
+            let tid_plus1 = annexb[hdr_pos + 1] & 0x07;
+            return tid_plus1.saturating_sub(1).min(3);
+        }
+        i = hdr_pos + 2;
+    }
+    0
+}
 
 #[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
 #[repr(u8)]
@@ -132,7 +346,7 @@ pub enum ChromaSiting {
 }
 
 /// Authoritative video colorimetry, range, and 4:2:0 chroma siting packed into
-/// `Lmf1Header.flags` bits `2..=5` and written to ISO BMFF `colr` (`nclx`) boxes.
+/// `LtpFrameHeader.color_spec` and written to ISO BMFF `colr` (`nclx`) boxes.
 #[cfg_attr(feature = "mobile", derive(uniffi::Record))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct ColorSpec {
@@ -145,16 +359,6 @@ impl ColorSpec {
     #[inline]
     pub const fn to_u8(self) -> u8 {
         (self.matrix as u8) | ((self.range as u8) << 1) | ((self.siting as u8) << 2)
-    }
-
-    #[inline]
-    pub const fn to_lmf1_flags_bits(self) -> u8 {
-        self.to_u8() << FLAG_COLOR_SPEC_SHIFT
-    }
-
-    #[inline]
-    pub fn from_lmf1_flags(flags: u8) -> Result<Self, String> {
-        Self::try_from((flags & (FLAG_COLOR_SPEC_MASK as u8)) >> FLAG_COLOR_SPEC_SHIFT)
     }
 
     /// Returns ISO/IEC 23091-2 (H.273) / ISO BMFF `colr` (`nclx`) tuple:
@@ -220,26 +424,24 @@ impl From<ColorSpec> for u8 {
     }
 }
 
-/// `LMF1` wire frame header constants (24-byte plaintext header, zero trailing AEAD tag).
-pub const LMF1_MAGIC: [u8; 4] = *b"LMF1";
-pub const LMF1_HEADER_LEN: usize = 24;
-
 /// Default timeout (seconds) for mobile first-time binding confirmation dialog.
 pub const BIND_CONFIRM_TIMEOUT_SECS: u32 = 30;
 
-/// Default mobile pure-RAM recording pool capacity (512 MiB; ~170s outage buffer at 1080p@240fps, 0 flash writes).
-pub const DEFAULT_MOBILE_RAM_BUDGET_BYTES: u64 = 512 << 20;
-/// Bounded mobile RAM pool target during `MODE_LIVE` / `MODE_STANDBY` once no recording track is draining (4 MiB).
+/// Minimum required free storage (512 MiB) on mobile `spool_dir` during `MODE_RECORD`.
+pub const MIN_SPOOL_FREE_BYTES: u64 = 512 << 20;
+/// Mobile `MODE_RECORD` hot tail RAM ring capacity (16 MiB, halved to 8 MiB under OS memory pressure).
+pub const MOBILE_HOT_TAIL_RING_BYTES: usize = 16 << 20;
+/// Mobile `MODE_LIVE` / `MODE_STANDBY` bounded in-memory send queue cap (4 MiB).
 pub const LIVE_MOBILE_RAM_BUDGET_BYTES: u64 = 4 << 20;
-/// Shared Live-mode MoQ group max-age tolerance enforced identically on mobile publisher (`TrackInfo::max_age`)
-/// and desktop subscriber (`Start::Live { max }`). Normal healthy links still abort older groups immediately
-/// on receiving a newer GOP's IDR (`STOP_SENDING`), adding 0 ms latency while eliminating 0 ms mid-flight
-/// `RESET_STREAM(Old)` cascades during transient 5G jitter.
-pub const LIVE_GROUP_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Minimum dynamic encoder target bitrate during `MODE_LIVE` cellular congestion adaptation (350 kbps).
 pub const MIN_LIVE_ABR_BITRATE_BPS: u32 = 350_000;
-/// Default host RAM slab budget (2 GiB).
+/// Per-camera host hot RAM cap (16 MiB) for live decode/DVR ring; overflow frames stay in anonymous tempfile.
+pub const HOST_TRACK_HOT_RAM_BYTES: usize = 16 << 20;
+/// Default global host hot RAM budget (2 GiB).
 pub const DEFAULT_HOST_RAM_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Post-stop backfill in-flight cap during live streaming vs post-stop drain.
+pub const BACKFILL_INFLIGHT_STREAMING_MAX_BYTES: usize = 2 << 20;
+pub const BACKFILL_INFLIGHT_DRAIN_MAX_BYTES: usize = 8 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -271,13 +473,13 @@ impl IrohRelayMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum MoqRouting {
+pub enum LumaRoutingMode {
     #[default]
     Auto,
     ForceRelay,
 }
 
-impl MoqRouting {
+impl LumaRoutingMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -303,7 +505,7 @@ pub enum LinkPathKind {
     Lan = 1,
     DirectP2p = 2,
     IrohRelay = 3,
-    MoqRelay = 4,
+    UdpRelay = 4,
 }
 
 impl LinkPathKind {
@@ -318,7 +520,7 @@ impl LinkPathKind {
             1 => Self::Lan,
             2 => Self::DirectP2p,
             3 => Self::IrohRelay,
-            4 => Self::MoqRelay,
+            4 => Self::UdpRelay,
             _ => Self::Disconnected,
         }
     }
@@ -365,7 +567,7 @@ pub fn format_link_label(network_kind: MobileNetworkKind, path_kind: LinkPathKin
     let path_str = match path_kind {
         LinkPathKind::Lan => "LAN",
         LinkPathKind::DirectP2p => "P2P",
-        LinkPathKind::IrohRelay | LinkPathKind::MoqRelay => "Relay",
+        LinkPathKind::IrohRelay | LinkPathKind::UdpRelay => "Relay",
         LinkPathKind::Disconnected => return "断开".to_string(),
     };
     let effective_net = match (path_kind, network_kind) {
@@ -400,6 +602,15 @@ pub enum MobileConnState {
     Connected,
     Reconnecting,
     Unpaired,
+}
+
+#[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackStopReason {
+    Normal,
+    Preempted,
+    StorageFull,
 }
 
 #[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
@@ -535,8 +746,6 @@ impl Default for VideoPostParams {
 }
 
 impl VideoPostParams {
-    /// Default out-of-box clarity baseline: zero secondary desktop denoise blur, neutral color,
-    /// gentle highlight protection, and light noise-cored CAS clarity restoration.
     pub const fn native_clear() -> Self {
         Self {
             denoise_strength: 0,
@@ -684,7 +893,7 @@ pub struct TelemetrySnapshot {
     pub encoded_frames: u64,
     pub bitrate_bps: u32,
     pub ram_buffer_bytes: u64,
-    pub unacked_groups: u32,
+    pub unacked_frames: u32,
     pub srtt_us: u64,
     pub path_kind: LinkPathKind,
     pub network_kind: MobileNetworkKind,
@@ -702,15 +911,16 @@ pub struct ClientConfig {
     pub os_version: String,
     pub secret_path: String,
     pub paired_host_path: String,
+    /// Directory storing `epoch_<epoch>.bin` spool files during `MODE_RECORD`.
+    /// Empty defaults to a `spool` directory beside `paired_host_path`.
+    pub spool_dir: String,
     pub ram_budget_bytes: u64,
-    /// Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()` (no relay if unset); `"disabled"` disables relays (loopback tests).
+    /// Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()`; `"disabled"` disables relays.
     pub iroh_relay_url: String,
-    /// Bearer token for `iroh-relay`. Empty uses `default_relay_token()` when configured.
+    /// Bearer token for `iroh-relay`. Empty uses `default_relay_token()`.
     pub iroh_relay_token: String,
-    /// Primary `luma-relay` MoQ URL (`iroh://<endpoint_id>?addr=...&relay=...`). Empty uses `default_moq_relay_url()`; `"disabled"` disables relay.
-    pub moq_relay_url: String,
-    /// Bearer token for `luma-relay` MoQ. Empty uses `default_relay_token()` when configured.
-    pub moq_relay_token: String,
+    /// Stateless `LUMAUDP2` UDP relay `ip:port` address. Empty uses `default_udp_relay_addr()`; `"disabled"` disables UDP relay.
+    pub udp_relay_addr: String,
 }
 
 #[cfg_attr(feature = "mobile", derive(uniffi::Record))]
@@ -768,6 +978,9 @@ pub enum MobileEvent {
     },
     Unpaired {
         reason: String,
+    },
+    StorageFull {
+        epoch: u64,
     },
 }
 
@@ -842,23 +1055,18 @@ pub fn parse_device_code(raw: &str) -> Result<iroh::EndpointId, String> {
         .map_err(|e| format!("无效的设备码（需 52 位 Base32 或 64 位 Hex 公钥）: {e}"))
 }
 
+/// Computes deterministic hardware encoder GOP length in frames:
+/// - `MODE_LIVE`: `(nominal_fps * 2).clamp(30, 120)`
+/// - `MODE_RECORD`: `nominal_fps.clamp(15, 60)`
 #[cfg_attr(feature = "mobile", uniffi::export)]
 pub fn compute_gop_frames(mode: u8, nominal_fps: u16) -> u16 {
     match mode {
-        MODE_LIVE => nominal_fps.saturating_mul(2).clamp(30, 120),
-        MODE_RECORD => {
-            if nominal_fps >= 120 {
-                60
-            } else {
-                ((nominal_fps as f32 * 0.5).round() as u16).max(15)
-            }
-        }
+        MODE_RECORD => nominal_fps.clamp(15, 60),
         _ => nominal_fps.saturating_mul(2).clamp(30, 120),
     }
 }
 
-/// Returns `true` for standard ~16:9 widescreen aspect ratios (`[1.70, 1.86]`, covering exact 16:9
-/// and macroblock-aligned ~16:9 sizes such as 864x480 / 3280x1856 without any resolution whitelist).
+/// Returns `true` for standard ~16:9 widescreen aspect ratios (`[1.70, 1.86]`).
 #[cfg_attr(feature = "mobile", uniffi::export)]
 #[must_use]
 pub fn is_standard_widescreen(width: i32, height: i32) -> bool {
@@ -872,8 +1080,7 @@ pub fn is_standard_widescreen(width: i32, height: i32) -> bool {
 }
 
 /// Returns `true` when `(width, height)` matches the physical sensor's native aspect ratio
-/// within 3% tolerance (covering even/macroblock alignment while rejecting `16:9`/`3:2`/`1:1`
-/// crops on a `4:3` sensor).
+/// within 3% tolerance.
 #[cfg_attr(feature = "mobile", uniffi::export)]
 #[must_use]
 pub fn is_full_frame_aspect(
@@ -895,7 +1102,7 @@ pub fn is_full_frame_aspect(
 }
 
 /// Single-source-of-truth HEVC bitrate estimator scaling continuously by pixel count and frame rate
-/// across all hardware-probed resolutions (360p..4K+) and frame rates (15..240fps).
+/// across all hardware-probed resolutions and frame rates.
 #[cfg_attr(feature = "mobile", uniffi::export)]
 #[must_use]
 pub fn compute_default_bitrate_bps(mode: u8, width: i32, height: i32, fps: i32) -> i32 {
@@ -913,31 +1120,60 @@ pub fn compute_default_bitrate_bps(mode: u8, width: i32, height: i32, fps: i32) 
     rounded.clamp(min_bps as i64, max_bps as i64) as i32
 }
 
+#[inline]
+fn near_1080p_tier(p: &MediaProfile) -> u8 {
+    let short = p.width.min(p.height).max(0);
+    let pixels = (p.width.max(1) as i64) * (p.height.max(1) as i64);
+    if short >= 1080 && pixels <= 2_800_000 {
+        2
+    } else if short >= 720 && pixels <= 2_800_000 {
+        1
+    } else {
+        0
+    }
+}
+
 /// Canonical ranking key for selecting a brand-new device's default `MODE_RECORD` profile:
-/// 1. 100% full-sensor Open Gate (`is_full_frame == true`) strictly beats cropped (`16:9`, cropped `120/240fps`)
-/// 2. Uncapped maximum pixel area (`width * height`)
-/// 3. Highest available frame rate (`frames_per_second`)
-/// 4. Regular full-3A/OIS session (`!constrained_high_speed`) beats constrained high-speed on ties
-/// 5. Default bitrate tie-break
+/// 1. Near-1080P budget (`short >= 1080 && pixels <= 2.8M` > `short >= 720 && pixels <= 2.8M` > 4K/12MP/tiny)
+/// 2. Full-FOV `4:3` sensor aspect (`is_full_frame == true`) beats cropped (`16:9`)
+/// 3. Highest supported frame rate (`120fps -> 60fps -> 30fps`)
+/// 4. Closest short-side to `1080` (`1440x1080` / `1920x1440`)
+/// 5. Regular session (`!constrained_high_speed`) on ties
+/// 6. Default bitrate tie-break
 #[must_use]
 #[inline]
-pub fn record_profile_priority_key(p: &MediaProfile) -> (bool, i64, i32, bool, i32) {
-    let area = (p.width.max(1) as i64) * (p.height.max(1) as i64);
+pub fn record_profile_priority_key(p: &MediaProfile) -> (u8, bool, i32, i32, bool, i32) {
+    let short = p.width.min(p.height).max(0);
     (
+        near_1080p_tier(p),
         p.is_full_frame,
-        area,
         p.frames_per_second,
+        -(short - 1080).abs(),
         !p.constrained_high_speed,
         p.bitrate_bps,
     )
 }
 
 /// Canonical ranking key for selecting a brand-new device's default `MODE_LIVE` profile:
-/// identical Open Gate full-frame, uncapped max-resolution, max-fps policy as `MODE_RECORD`.
+/// 1. `frames_per_second <= 60` (prefers `<= 60fps`, never selecting 120/240fps for live preview)
+/// 2. Near-1080P budget (`1440x1080` / `1920x1440` over 4K/12MP)
+/// 3. Full-FOV `4:3` sensor aspect (`is_full_frame == true`)
+/// 4. Highest frame rate within `<= 60fps` (`60fps` over `30fps`)
+/// 5. Regular session (`!constrained_high_speed`)
+/// 6. Closest short-side to `1080`, then bitrate
 #[must_use]
 #[inline]
-pub fn live_profile_priority_key(p: &MediaProfile) -> (bool, i64, i32, bool, i32) {
-    record_profile_priority_key(p)
+pub fn live_profile_priority_key(p: &MediaProfile) -> (bool, u8, bool, i32, bool, i32, i32) {
+    let short = p.width.min(p.height).max(0);
+    (
+        p.frames_per_second <= 60,
+        near_1080p_tier(p),
+        p.is_full_frame,
+        p.frames_per_second,
+        !p.constrained_high_speed,
+        -(short - 1080).abs(),
+        p.bitrate_bps,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1027,8 +1263,8 @@ pub struct PersistedPairedDevice {
 }
 
 /// Schema version for `state/paired_devices.json`.
-/// v3: Clean-room v4 schema; incompatible/older schemas reset cleanly and require re-pairing.
-pub const PAIRED_STORE_SCHEMA_VERSION: u32 = 3;
+/// v4: LTP v2 clean-break schema; incompatible/older schemas reset cleanly and require re-pairing.
+pub const PAIRED_STORE_SCHEMA_VERSION: u32 = 4;
 
 /// Single authoritative persisted paired-device store (`state/paired_devices.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1103,8 +1339,8 @@ pub enum NetHostEvent {
     },
     RelayStatusChanged {
         iroh_relay_online: bool,
-        moq_relay_connected: bool,
-        moq_relay_rtt_ms: Option<u32>,
+        udp_relay_connected: bool,
+        udp_relay_rtt_ms: Option<u32>,
     },
     DeviceConnected {
         device_id: String,
@@ -1128,6 +1364,9 @@ pub enum NetHostEvent {
         device_id: String,
         spec: TrackSpec,
         frame_id: u32,
+        gop_idr_frame_id: u32,
+        base_seq: u32,
+        tid: u8,
         is_keyframe: bool,
         capture_utc_us: i64,
         annexb: Bytes,
@@ -1137,6 +1376,11 @@ pub enum NetHostEvent {
         epoch: u64,
         device_id: String,
         progress: TrackDrainProgress,
+    },
+    StorageFull {
+        device_id: String,
+        alias: String,
+        epoch: u64,
     },
     PairedStoreReset {
         reason: String,
@@ -1151,7 +1395,15 @@ pub struct MobileIdentity {
     pub os_version: String,
 }
 
-/// Control plane messages sent from mobile client to desktop host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochSpoolSummary {
+    pub epoch: u64,
+    pub total_frames: Option<u32>,
+    pub received_watermark: u32,
+    pub complete: bool,
+}
+
+/// Control plane messages sent from mobile client to desktop host over `PRIO_CONTROL` uni stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMsg {
     BindResponse {
@@ -1164,6 +1416,8 @@ pub enum ClientMsg {
         protocol_version: u16,
         assigned_device_id: String,
         identity: MobileIdentity,
+        active_epoch: u64,
+        spooled_epochs: Vec<EpochSpoolSummary>,
     },
     HelloAck {
         accepted: bool,
@@ -1171,27 +1425,20 @@ pub enum ClientMsg {
         reason: String,
     },
     Capabilities(DeviceCapabilities),
-    TrackStarted {
+    TrackEnded {
         epoch: u64,
-        spec: TrackSpec,
-    },
-    TrackFinish {
-        epoch: u64,
-        total_groups: u32,
+        total_frames: u32,
+        stop_reason: TrackStopReason,
     },
     Telemetry(TelemetrySnapshot),
     Heartbeat,
     Unpair {
         reason: String,
     },
-    ClockSyncReq {
-        seq: u32,
-        t1_mono_us: i64,
-    },
     LanPresence,
 }
 
-/// Control plane messages sent from desktop host to mobile client.
+/// Control plane messages sent from desktop host to mobile client over `PRIO_CONTROL` uni stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostMsg {
     BindRequest {
@@ -1203,9 +1450,8 @@ pub enum HostMsg {
         iroh_relay_mode: IrohRelayMode,
         custom_iroh_relay_urls: Vec<String>,
         iroh_relay_token: String,
-        moq_relay_url: String,
-        moq_relay_token: String,
-        moq_routing: MoqRouting,
+        udp_relay_addr: String,
+        routing_mode: LumaRoutingMode,
     },
     Hello {
         protocol_version: u16,
@@ -1214,9 +1460,8 @@ pub enum HostMsg {
         iroh_relay_mode: IrohRelayMode,
         custom_iroh_relay_urls: Vec<String>,
         iroh_relay_token: String,
-        moq_relay_url: String,
-        moq_relay_token: String,
-        moq_routing: MoqRouting,
+        udp_relay_addr: String,
+        routing_mode: LumaRoutingMode,
     },
     HelloAck {
         accepted: bool,
@@ -1225,9 +1470,8 @@ pub enum HostMsg {
         iroh_relay_mode: IrohRelayMode,
         custom_iroh_relay_urls: Vec<String>,
         iroh_relay_token: String,
-        moq_relay_url: String,
-        moq_relay_token: String,
-        moq_routing: MoqRouting,
+        udp_relay_addr: String,
+        routing_mode: LumaRoutingMode,
     },
     SetCaptureState {
         hw_mode: u8,
@@ -1241,8 +1485,13 @@ pub enum HostMsg {
         norm_x_x10000: u16,
         norm_y_x10000: u16,
     },
-    RequestKeyframe {
+    KeyframeRequest {
         epoch: u64,
+    },
+    ArchiveWatermark {
+        epoch: u64,
+        contiguous_frames: u32,
+        complete: bool,
     },
     ArchiveDrained {
         epoch: u64,
@@ -1251,19 +1500,12 @@ pub enum HostMsg {
         iroh_relay_mode: IrohRelayMode,
         custom_iroh_relay_urls: Vec<String>,
         iroh_relay_token: String,
-        moq_relay_url: String,
-        moq_relay_token: String,
-        moq_routing: MoqRouting,
+        udp_relay_addr: String,
+        routing_mode: LumaRoutingMode,
     },
     Heartbeat,
     Unpair {
         reason: String,
-    },
-    ClockSyncResp {
-        seq: u32,
-        t1_mono_us: i64,
-        t2_host_utc_us: i64,
-        t3_host_utc_us: i64,
     },
 }
 
@@ -1320,28 +1562,12 @@ where
     Ok(Some(msg))
 }
 
-/// Computes the 16-lowercase-hex host namespace derived from `host_endpoint_id`'s first 8 bytes.
-pub fn host_namespace(host_endpoint_id: &iroh::EndpointId) -> String {
-    let bytes = host_endpoint_id.as_bytes();
-    let mut host_ns = String::with_capacity(16);
-    for b in &bytes[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut host_ns, "{b:02x}");
-    }
-    host_ns
-}
-
-/// Computes canonical MoQ namespace prefix `luma/{host_ns}` for relay scoping.
-pub fn moq_namespace_prefix(host_endpoint_id: &iroh::EndpointId) -> String {
-    format!("luma/{}", host_namespace(host_endpoint_id))
-}
-
-/// Computes canonical MoQ broadcast path `luma/{host_ns}/cam/{assigned_device_id}`.
-pub fn moq_broadcast_path(host_endpoint_id: &iroh::EndpointId, assigned_device_id: &str) -> String {
-    format!(
-        "{}/cam/{assigned_device_id}",
-        moq_namespace_prefix(host_endpoint_id)
-    )
+#[inline]
+#[must_use]
+pub fn is_ctrl_wire_format_error(err: &str) -> bool {
+    err.starts_with("ctrl decode:")
+        || err.starts_with("trailing ")
+        || err.starts_with("invalid ctrl payload length:")
 }
 
 /// Checks if Annex-B bytes already contain both SPS (NAL type 33) and PPS (NAL type 34)
@@ -1474,6 +1700,39 @@ pub fn hvcc_to_annexb(
         offset += nal_len;
     }
     Ok(out)
+}
+
+/// Single-allocation pre-validated `hvcC` to Annex-B converter into a caller-supplied `Vec<u8>`.
+pub fn hvcc_to_annexb_into(
+    hvcc_data: &[u8],
+    nal_len_size: u8,
+    annexb_csd: &[u8],
+    is_keyframe: bool,
+    validated: ValidatedHvcc,
+    out: &mut Vec<u8>,
+) {
+    let len_bytes = nal_len_size as usize;
+    let prepend_csd = is_keyframe && !annexb_csd.is_empty() && !validated.has_sps_pps;
+    let csd_len = if prepend_csd { annexb_csd.len() } else { 0 };
+    out.clear();
+    out.reserve(csd_len + validated.total_nal_bytes + validated.nalu_count * 4);
+    if prepend_csd {
+        out.extend_from_slice(annexb_csd);
+    }
+
+    let mut offset = 0usize;
+    while offset < hvcc_data.len() {
+        let mut nal_len = 0usize;
+        for &b in &hvcc_data[offset..offset + len_bytes] {
+            nal_len = (nal_len << 8) | (b as usize);
+        }
+        offset += len_bytes;
+        if nal_len > 0 {
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            out.extend_from_slice(&hvcc_data[offset..offset + nal_len]);
+        }
+        offset += nal_len;
+    }
 }
 
 /// Extracted HEVC parameter sets (raw NAL units without start codes).

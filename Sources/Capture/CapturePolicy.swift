@@ -82,7 +82,7 @@ func selectBestLensId(
             if rhs.lensId == preferredWideLensId { return true }
         }
         if let bestL = lhs.bestRecordProfile, let bestR = rhs.bestRecordProfile {
-            return ProfilePriorityKey.isHigherPriority(bestR, bestL)
+            return ProfilePriorityKey.isHigherRecordPriority(bestR, bestL)
         }
         return lhs.bestRecordProfile == nil && rhs.bestRecordProfile != nil
     }?.lensId ?? preferredWideLensId ?? ""
@@ -96,14 +96,53 @@ struct ProfilePriorityKey: Equatable, Sendable {
     let constrainedHighSpeed: Bool
     let bitrateBps: Int32
 
-    static func isHigherPriority(_ lhs: ProfilePriorityKey, _ rhs: ProfilePriorityKey) -> Bool {
+    var near1080pTier: UInt8 {
+        let short = max(0, min(width, height))
+        let pixels = Int64(max(1, width)) * Int64(max(1, height))
+        if short >= 1080 && pixels <= 2_800_000 {
+            return 2
+        } else if short >= 720 && pixels <= 2_800_000 {
+            return 1
+        } else {
+            return 0
+        }
+    }
+
+    private var shortSide1080Distance: Int32 {
+        let short = max(0, min(width, height))
+        return abs(short - 1080)
+    }
+
+    static func isHigherRecordPriority(_ lhs: ProfilePriorityKey, _ rhs: ProfilePriorityKey) -> Bool {
+        if lhs.near1080pTier != rhs.near1080pTier {
+            return lhs.near1080pTier > rhs.near1080pTier
+        }
         if lhs.isFullFrame != rhs.isFullFrame {
             return lhs.isFullFrame
         }
-        let pixelsL = Int64(max(1, lhs.width)) * Int64(max(1, lhs.height))
-        let pixelsR = Int64(max(1, rhs.width)) * Int64(max(1, rhs.height))
-        if pixelsL != pixelsR {
-            return pixelsL > pixelsR
+        if lhs.framesPerSecond != rhs.framesPerSecond {
+            return lhs.framesPerSecond > rhs.framesPerSecond
+        }
+        if lhs.shortSide1080Distance != rhs.shortSide1080Distance {
+            return lhs.shortSide1080Distance < rhs.shortSide1080Distance
+        }
+        if lhs.constrainedHighSpeed != rhs.constrainedHighSpeed {
+            return !lhs.constrainedHighSpeed
+        }
+        return lhs.bitrateBps > rhs.bitrateBps
+    }
+
+    static func isHigherLivePriority(_ lhs: ProfilePriorityKey, _ rhs: ProfilePriorityKey) -> Bool {
+        let lhsLe60 = lhs.framesPerSecond <= 60
+        let rhsLe60 = rhs.framesPerSecond <= 60
+        if lhsLe60 != rhsLe60 {
+            return lhsLe60
+        }
+        if lhs.near1080pTier != rhs.near1080pTier {
+            return lhs.near1080pTier > rhs.near1080pTier
+        }
+        if lhs.isFullFrame != rhs.isFullFrame {
+            return lhs.isFullFrame
         }
         if lhs.framesPerSecond != rhs.framesPerSecond {
             return lhs.framesPerSecond > rhs.framesPerSecond
@@ -111,8 +150,21 @@ struct ProfilePriorityKey: Equatable, Sendable {
         if lhs.constrainedHighSpeed != rhs.constrainedHighSpeed {
             return !lhs.constrainedHighSpeed
         }
+        if lhs.shortSide1080Distance != rhs.shortSide1080Distance {
+            return lhs.shortSide1080Distance < rhs.shortSide1080Distance
+        }
         return lhs.bitrateBps > rhs.bitrateBps
     }
+}
+
+func shouldEnableCellularHotStandby(
+    mode: CaptureMode,
+    isPaired: Bool,
+    postStopDraining: Bool,
+    unackedFrames: UInt32
+) -> Bool {
+    guard isPaired else { return false }
+    return mode == .record || (postStopDraining && unackedFrames > 0)
 }
 
 struct EffectivePipelineTarget: Equatable, Sendable {
@@ -132,7 +184,7 @@ func resolveEffectivePipelineTarget(
     isAlignmentPreviewActive: Bool
 ) -> EffectivePipelineTarget {
     // Keep hardware capture & encoder running across transient Wi-Fi/cellular drops while
-    // paired and recording so frames continue feeding the 512 MiB outage RAM pool.
+    // paired and recording so frames continue feeding the disk spool.
     let isRecordingOutage = isPaired && hostRequestedMode == .record && !isUnpaired
     if (isConnected && hostRequestedMode != .standby) || isRecordingOutage {
         return EffectivePipelineTarget(effectiveMode: hostRequestedMode, emitTrack: true)

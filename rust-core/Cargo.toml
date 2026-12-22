@@ -6,7 +6,7 @@ rust-version = "1.100"
 
 [lib]
 name = "luma"
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "uniffi-bindgen"
@@ -32,11 +32,14 @@ iroh = { version = "1", default-features = false, features = [
     "tls-ring-ml-kem",
     "fast-apple-datapath",
     "metrics",
+    "unstable-custom-transports",
 ] }
+iroh-base = "1.7.0"
+n0-watcher = "1.0.1"
 noq-proto = { version = "1", default-features = false }
+noq-udp = "1.7.0"
+socket2 = "0.6.7"
 data-encoding = "2"
-moq-net = { version = "0.22", features = ["async"] }
-kio = { version = "0.7", features = ["async", "runtime"] }
 kodecs-h265 = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 url = "2"

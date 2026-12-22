@@ -44,8 +44,10 @@ final class LumaController {
     var activeDisplayHeight: Int32 = 0
     var activeRotation90: Int = 1
     var activeMirrorH: Bool = false
-    var unackedGroups: UInt32 = 0
+    var unackedFrames: UInt32 = 0
     var ramBufferBytes: UInt64 = 0
+    private var postStopDraining: Bool = false
+    private var lastCellularStandbyWanted: Bool?
 
     var batteryPercent: UInt8 = 100
     var thermalState: ThermalState = .nominal
@@ -344,15 +346,19 @@ final class LumaController {
 
     private func resetToUnpairedState(message: String) {
         isPaired = false
+        postStopDraining = false
+        unackedFrames = 0
         connState = .unpaired
         assignedDeviceId = ""
         alias = ""
         pathKind = .disconnected
         srttUs = 0
         hostRequestedMode = .standby
+        lanBridge?.updateLinkState(connected: false, pathKind: .disconnected)
         closeAlignmentPreview()
         statusMessage = message
         syncEffectiveCapturePipeline()
+        syncCellularHotStandbyGating(unackedFrames: 0)
     }
 
     private func startBindCountdown(requestId: UInt64, hostName: String, hostEndpointId: String, timeoutSec: UInt32) {
@@ -422,16 +428,17 @@ final class LumaController {
             srttUs = rtt
 
             if state == .connected {
-                lanBridge?.setConnected(true)
+                lanBridge?.updateLinkState(connected: true, pathKind: path)
                 isPaired = client?.isPaired() ?? true
                 statusMessage = ""
                 if !deviceId.isEmpty && deviceId != previousDeviceId {
                     captureEngine?.invalidateClientTrack()
                 }
             } else {
-                lanBridge?.setConnected(false)
+                lanBridge?.updateLinkState(connected: false, pathKind: path)
                 if state == .unpaired {
                     isPaired = false
+                    postStopDraining = false
                     hostRequestedMode = .standby
                     captureEngine?.invalidateClientTrack()
                 } else if hostRequestedMode == .live {
@@ -439,17 +446,28 @@ final class LumaController {
                 }
             }
             syncEffectiveCapturePipeline()
+            syncCellularHotStandbyGating()
 
         case let .setCaptureState(newModeRaw, newEpoch):
+            let previousMode = hostRequestedMode
             let newMode = CaptureMode(rawValue: newModeRaw) ?? .standby
             hostRequestedMode = newMode
             epoch = newEpoch
             if newMode == .record {
+                postStopDraining = false
+                if statusMessage.contains("存储空间不足") {
+                    statusMessage = ""
+                }
                 closeAlignmentPreview()
                 unpairConfirmPending = false
                 unpairResetTask?.cancel()
+            } else if previousMode == .record {
+                let pending = client?.getTelemetry().unackedFrames ?? unackedFrames
+                unackedFrames = pending
+                postStopDraining = (isPaired && connState != .unpaired && pending > 0)
             }
             syncEffectiveCapturePipeline()
+            syncCellularHotStandbyGating()
 
         case let .applyMediaSelection(selection):
             if var caps = currentCapabilities {
@@ -484,8 +502,35 @@ final class LumaController {
             clearBindCountdown(requestId: requestId)
 
         case let .unpaired(reason):
+            postStopDraining = false
             let msg = (reason.isEmpty || reason == "local_unpair") ? "" : "已解绑: \(reason)"
             resetToUnpairedState(message: msg)
+
+        case let .storageFull(fullEpoch):
+            if hostRequestedMode == .record && (fullEpoch == epoch || fullEpoch == 0) {
+                hostRequestedMode = .standby
+            }
+            captureEngine?.invalidateClientTrack()
+            syncEffectiveCapturePipeline()
+            let pending = client?.getTelemetry().unackedFrames ?? unackedFrames
+            unackedFrames = pending
+            postStopDraining = (isPaired && connState != .unpaired && pending > 0)
+            syncCellularHotStandbyGating(unackedFrames: pending)
+            statusMessage = "存储空间不足 (<512MB)，已停止录制 (E#\(fullEpoch))"
+        }
+    }
+
+    private func syncCellularHotStandbyGating(unackedFrames framesOverride: UInt32? = nil) {
+        let pending = framesOverride ?? unackedFrames
+        let wanted = shouldEnableCellularHotStandby(
+            mode: activeCaptureMode,
+            isPaired: isPaired && connState != .unpaired,
+            postStopDraining: postStopDraining,
+            unackedFrames: pending
+        )
+        if lastCellularStandbyWanted != wanted {
+            lastCellularStandbyWanted = wanted
+            lanBridge?.setCellularHotStandbyEnabled(wanted)
         }
     }
 
@@ -543,7 +588,7 @@ final class LumaController {
         actualFpsX10 = snap.actualFpsX10
         bitrateBps = snap.bitrateBps
         ramBufferBytes = snap.ramBufferBytes
-        unackedGroups = snap.unackedGroups
+        unackedFrames = snap.unackedFrames
         if snap.pathKind == .disconnected {
             srttUs = 0
         } else if snap.srttUs > 0 {
@@ -551,6 +596,11 @@ final class LumaController {
         }
         pathKind = snap.pathKind
         networkKind = snap.networkKind
+        lanBridge?.updateLinkState(connected: connState == .connected, pathKind: snap.pathKind)
+        if activeCaptureMode != .record && snap.unackedFrames == 0 {
+            postStopDraining = false
+        }
+        syncCellularHotStandbyGating(unackedFrames: snap.unackedFrames)
     }
 
     private func pollTelemetryAndHealth() {
@@ -567,11 +617,15 @@ final class LumaController {
 
         // True zero-UI-refresh during OLED Blackout or Background.
         if isBlackoutActive || isInBackground {
-            if isInBackground && backgroundTaskId != .invalid {
+            if isInBackground || postStopDraining || backgroundTaskId != .invalid {
                 let snap = client.getTelemetry()
-                if snap.unackedGroups == 0 && activeCaptureMode != .record {
-                    endDrainBackgroundTask()
+                if snap.unackedFrames == 0 && activeCaptureMode != .record {
+                    postStopDraining = false
+                    if backgroundTaskId != .invalid {
+                        endDrainBackgroundTask()
+                    }
                 }
+                syncCellularHotStandbyGating(unackedFrames: snap.unackedFrames)
             }
             return
         }
@@ -658,7 +712,7 @@ final class LumaController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isInBackground = true
-                let pending = self.client?.getTelemetry().unackedGroups ?? self.unackedGroups
+                let pending = self.client?.getTelemetry().unackedFrames ?? self.unackedFrames
                 if pending > 0 || self.activeCaptureMode == .record {
                     self.beginDrainBackgroundTask()
                 }
@@ -750,7 +804,7 @@ final class LumaController {
 
     private func beginDrainBackgroundTask() {
         guard backgroundTaskId == .invalid else { return }
-        backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "LumaRamDrain") { [weak self] in
+        backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "LumaSpoolDrain") { [weak self] in
             MainActor.assumeIsolated {
                 self?.endDrainBackgroundTask()
             }
@@ -784,17 +838,20 @@ final class LumaController {
         resourceValues.isExcludedFromBackup = true
         try? lumaDir.setResourceValues(resourceValues)
 
+        let spoolDir = lumaDir.appendingPathComponent("spool", isDirectory: true)
+        try? fm.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+
         return ClientConfig(
             deviceModel: hardwareModelIdentifier(),
             os: "iOS",
             osVersion: UIDevice.current.systemVersion,
             secretPath: lumaDir.appendingPathComponent("iroh_secret").path,
             pairedHostPath: lumaDir.appendingPathComponent("paired_host.json").path,
-            ramBudgetBytes: 512 * 1024 * 1024,
+            spoolDir: spoolDir.path,
+            ramBudgetBytes: 16 * 1024 * 1024,
             irohRelayUrl: "",
             irohRelayToken: "",
-            moqRelayUrl: "",
-            moqRelayToken: ""
+            udpRelayAddr: defaultUdpRelayAddr()
         )
     }
 
