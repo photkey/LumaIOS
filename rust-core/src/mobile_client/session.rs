@@ -915,6 +915,14 @@ impl SessionShared {
         Ok(ep_clone)
     }
 
+    async fn reset_persistent_endpoint(&self) {
+        let old = self.node.lock().await.take();
+        if let Some(node) = old {
+            let _ = node.router.shutdown().await;
+            node.endpoint.close().await;
+        }
+    }
+
     fn record_verified_host_addrs(
         &self,
         host_id: EndpointId,
@@ -2768,23 +2776,23 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                             "switching active session to ForceRelay via clean relay redial"
                         );
                         shared.short_session_backoff_ms.store(0, Ordering::Release);
+                        shared.stop_reconnect_supervisor();
                         shared.teardown_session_only_sync(b"routing_policy_change");
                         let s = Arc::clone(shared);
                         shared.rt_handle.spawn(async move {
-                            // Ensure LUMAUDP2 RegAck is warmed up so QUIC Initial wins over LUMAUDP2
-                            // instead of falling back to higher-latency TCP iroh-relay.
-                            if s.udp_relay_transport.relay_addr().is_some()
-                                && !s.udp_relay_transport.is_connected()
+                            // Drop cached direct/LAN addresses from iroh 1.7.0's append-only
+                            // RemoteStateActor so QUIC Initial dials LUMAUDP2 directly instead of
+                            // racing a faster LAN IP and falling back to TCP iroh-relay.
+                            s.reset_persistent_endpoint().await;
+                            if s.ensure_persistent_endpoint().await.is_ok()
+                                && s.udp_relay_transport.relay_addr().is_some()
                             {
-                                s.udp_relay_transport.refresh_registration();
-                                for _ in 0..8 {
-                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                for _ in 0..25 {
                                     if s.udp_relay_transport.is_connected() {
                                         break;
                                     }
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
                                 }
-                            } else {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                             spawn_reconnect_supervisor_with_backoff(Arc::clone(&s), Duration::ZERO);
                             s.lan_notify.notify_waiters();

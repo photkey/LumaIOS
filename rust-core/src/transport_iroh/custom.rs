@@ -661,6 +661,9 @@ impl UdpRelayInner {
         if cellular_target > 0 {
             apply_cellular_bind_socket(&sock, is_v6, cellular_target);
         }
+        self.conn_tag.store(0, Ordering::Release);
+        self.connected.store(false, Ordering::Release);
+        self.rtt_us.store(0, Ordering::Release);
         *self.socket.write().unwrap_or_else(|e| e.into_inner()) = Some((sock, is_v6));
         if let Some(waker) = self
             .recv_waker
@@ -836,9 +839,10 @@ impl LumaUdpRelayTransport {
                 {
                     apply_cellular_bind_socket(&sock, is_v6, val);
                 }
+                self.inner.conn_tag.store(0, Ordering::Release);
+                self.inner.connected.store(false, Ordering::Release);
+                self.inner.rtt_us.store(0, Ordering::Release);
             }
-            self.inner.conn_tag.store(0, Ordering::Release);
-            self.inner.connected.store(false, Ordering::Release);
             self.inner.send_register_now();
         }
         true
