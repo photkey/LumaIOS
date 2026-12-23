@@ -114,6 +114,9 @@ struct ActiveTrackState {
     rotation_90: Rotation90,
     color_spec: ColorSpec,
     sps_has_sublayers: Option<bool>,
+    /// Locked MasterClock offset captured on the first keyframe of a `MODE_RECORD` epoch so
+    /// intra-epoch frame deltas remain strictly faithful to camera monotonic hardware timestamps.
+    record_offset_us: Option<i64>,
     has_irap: bool,
     next_frame_id: u32,
     gop_idr_frame_id: u32,
@@ -332,6 +335,7 @@ impl MediaIngest {
             rotation_90,
             color_spec: ColorSpec::default(),
             sps_has_sublayers: None,
+            record_offset_us: None,
             has_irap: false,
             next_frame_id: 0,
             gop_idr_frame_id: 0,
@@ -401,7 +405,6 @@ impl MediaIngest {
         } else {
             extract_hevc_tid(&annexb)
         };
-        let capture_utc_us = self.clock.mono_to_utc_us(capture_mono_us);
         let now_mono_us = clock_mono_us();
 
         // Serialize producer pushes so `spool.entries` stays strictly aligned with `frame_id`
@@ -409,7 +412,15 @@ impl MediaIngest {
         let _push_guard = self.push_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // Phase 1: snapshot candidate frame metadata without mutating sequence counters yet.
-        let (epoch, is_record, eff_sps_sublayers, next_gop_idr, next_base_seq, header) = {
+        let (
+            epoch,
+            is_record,
+            eff_sps_sublayers,
+            locked_record_offset,
+            next_gop_idr,
+            next_base_seq,
+            header,
+        ) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref tr) = guard.active_track else {
                 return Err(ClientError::InvalidState("no active track".into()));
@@ -438,6 +449,14 @@ impl MediaIngest {
                 tr.base_seq
             };
             let is_record = tr.params.mode == MODE_RECORD;
+            let (locked_record_offset, capture_utc_us) = if is_record {
+                let off = tr
+                    .record_offset_us
+                    .unwrap_or_else(|| self.clock.offset_us());
+                (Some(off), capture_mono_us.saturating_add(off))
+            } else {
+                (None, self.clock.mono_to_utc_us(capture_mono_us))
+            };
             let header = LtpFrameHeader {
                 epoch: tr.params.epoch as u32,
                 frame_id,
@@ -462,6 +481,7 @@ impl MediaIngest {
                 tr.params.epoch,
                 is_record,
                 eff_sps_sublayers,
+                locked_record_offset,
                 next_gop_idr,
                 next_base_seq,
                 header,
@@ -520,6 +540,9 @@ impl MediaIngest {
                 if let Some(ref mut tr) = g.active_track {
                     tr.has_irap = true;
                     tr.sps_has_sublayers = eff_sps_sublayers;
+                    if tr.record_offset_us.is_none() {
+                        tr.record_offset_us = locked_record_offset;
+                    }
                     tr.next_frame_id = header.frame_id.wrapping_add(1);
                     tr.gop_idr_frame_id = next_gop_idr;
                     tr.base_seq = next_base_seq;
@@ -2263,6 +2286,10 @@ async fn handle_incoming_ltp_v2(
             shared.stop_unpaired_presence_supervisor();
             shared.clock.seed_from_host_utc(host_utc_us);
             shared.sync_endpoint_relay_policy().await;
+            shared.emit_connection_changed(
+                MobileConnState::Connecting,
+                &encode_endpoint_id(&remote_id),
+            );
 
             if let Err(err) = write_ctrl_msg(
                 &mut ctrl_send,
@@ -2277,6 +2304,7 @@ async fn handle_incoming_ltp_v2(
             {
                 shared.rollback_pairing_record_async(remote_id).await;
                 shared.sync_endpoint_relay_policy().await;
+                shared.emit_connection_changed(MobileConnState::Unpaired, "");
                 if !shared.manual_disconnect.load(Ordering::Acquire) {
                     spawn_unpaired_presence_supervisor(Arc::clone(&shared));
                 }
@@ -2908,23 +2936,33 @@ fn activate_ltp_v2_session(
         };
 
         // Task 3: QUIC Datagram Clock Sync (`0x10 ClockPing` / `0x11 ClockPong`)
+        // Fires a 6x50ms rapid lock burst on session start before settling into 1Hz steady-state.
         let clock_task = {
             let s = Arc::clone(&shared);
             let tok = shutdown.clone();
             let c = conn.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                let mut burst_left: u8 = 6;
+                let next_ping = tokio::time::sleep(Duration::ZERO);
+                tokio::pin!(next_ping);
                 loop {
                     tokio::select! {
                         _ = tok.cancelled() => break,
-                        _ = interval.tick() => {
-                            let _ = s.clock.check_sleep_jump();
+                        _ = &mut next_ping => {
                             let seq = s.ping_seq.fetch_add(1, Ordering::Relaxed) as u32;
                             let ping = ClockPing {
                                 seq,
                                 t1_mono_us: clock_mono_us(),
                             };
                             let _ = c.send_datagram(Bytes::copy_from_slice(&ping.encode()));
+                            let delay = if burst_left > 1 {
+                                burst_left -= 1;
+                                Duration::from_millis(50)
+                            } else {
+                                burst_left = 0;
+                                Duration::from_secs(1)
+                            };
+                            next_ping.as_mut().reset(tokio::time::Instant::now() + delay);
                         }
                         res = c.read_datagram() => match res {
                             Ok(dgram) => {
@@ -3106,6 +3144,7 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                 rec.routing_mode = routing_mode;
                 if let Ok(true) = shared.persist_pairing_record_async(rec.clone(), true).await {
                     shared.sync_endpoint_relay_policy().await;
+                    spawn_device_code_acquire_supervisor(Arc::clone(shared));
                     let cur_pk = LinkPathKind::from_u8(shared.path_kind.load(Ordering::Acquire));
                     let udp_changed = prev_udp_relay_addr != rec.udp_relay_addr;
                     if routing_mode == LumaRoutingMode::ForceRelay
@@ -3883,6 +3922,7 @@ fn apply_remote_unpair(shared: &Arc<SessionShared>, reason: String, emit_unpaire
         .path_kind
         .store(LinkPathKind::Disconnected.to_u8(), Ordering::Release);
     shared.srtt_us.store(0, Ordering::Release);
+    shared.clock.reset_filter();
     shared.emit_connection_changed(MobileConnState::Unpaired, "");
     if emit_unpaired_ev {
         shared.listener.on_event(MobileEvent::Unpaired { reason });
@@ -4226,6 +4266,123 @@ mod tests {
                 ))),
             "5G failover dial must target LUMAUDP2"
         );
+        client.disconnect();
+    }
+
+    #[test]
+    fn record_track_locks_clock_offset_at_first_keyframe_with_zero_mid_epoch_jump() {
+        struct NoopListener;
+        impl MobileEventListener for NoopListener {
+            fn on_event(&self, _event: MobileEvent) {}
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = ClientConfig {
+            device_model: "ClockLockPhone".to_string(),
+            os: "Android".to_string(),
+            os_version: "16".to_string(),
+            device_seed: String::new(),
+            secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
+            paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
+            spool_dir: dir.path().join("spool").to_string_lossy().into_owned(),
+            ram_budget_bytes: 16 * 1024 * 1024,
+            iroh_relay_url: "disabled".to_string(),
+            iroh_relay_token: String::new(),
+            udp_relay_addr: "disabled".to_string(),
+        };
+        let client = MobileSessionRunner::new(cfg, Box::new(NoopListener)).expect("mobile client");
+
+        // Sync MasterClock to offset = +10_000_000us before recording starts.
+        let initial_off = 10_000_000i64;
+        client.shared.clock.update_sample(
+            &ClockPong {
+                seq: 1,
+                t1_mono_us: 1_000_000,
+                t2_host_utc_us: 1_000_000 + initial_off + 500,
+                t3_host_utc_us: 1_000_000 + initial_off + 600,
+            },
+            1_001_100,
+        );
+        assert_eq!(client.shared.clock.offset_us(), initial_off);
+
+        let params = TrackBeginParams {
+            mode: MODE_RECORD,
+            epoch: 7,
+            width: 1440,
+            height: 1080,
+            nominal_fps: 120,
+            bitrate_bps: 18_000_000,
+            rotation_90: 0,
+            mirror_h: false,
+        };
+        client.begin_track(params).expect("begin record track");
+
+        let idr = [0u8, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0, 0, 0, 1, 0x26, 0x01];
+        let pframe = [0u8, 0, 0, 1, 0x02, 0x01];
+        let step = 8_333i64;
+        client
+            .shared
+            .ingest
+            .push_annexb(&idr, &[], 2_000_000, true)
+            .expect("push f0");
+
+        // Mid-recording: violently jump MasterClock by -500ms (simulating host jump / congestion re-anchor).
+        let jumped_off = initial_off - 500_000;
+        client.shared.clock.update_sample(
+            &ClockPong {
+                seq: 2,
+                t1_mono_us: 2_500_000,
+                t2_host_utc_us: 2_500_000 + jumped_off + 500,
+                t3_host_utc_us: 2_500_000 + jumped_off + 600,
+            },
+            2_501_100,
+        );
+        assert_eq!(client.shared.clock.offset_us(), jumped_off);
+
+        // Same-epoch hot reconfig (e.g. rotation change) must ALSO keep the locked origin offset.
+        let mut reconf = params;
+        reconf.rotation_90 = 1;
+        client.begin_track(reconf).expect("hot reconfig same epoch");
+
+        client
+            .shared
+            .ingest
+            .push_annexb(&pframe, &[], 2_000_000 + step, false)
+            .expect("push f1");
+        client
+            .shared
+            .ingest
+            .push_annexb(&pframe, &[], 2_000_000 + 2 * step, false)
+            .expect("push f2");
+
+        let f0 = client.shared.ingest.pop_live_frame(false).expect("f0");
+        let f1 = client.shared.ingest.pop_live_frame(false).expect("f1");
+        let f2 = client.shared.ingest.pop_live_frame(false).expect("f2");
+        assert_eq!(f0.header.capture_utc_us, 2_000_000 + initial_off);
+        assert_eq!(f1.header.capture_utc_us - f0.header.capture_utc_us, step);
+        assert_eq!(f2.header.capture_utc_us - f1.header.capture_utc_us, step);
+
+        // Switching to MODE_LIVE uses the updated live MasterClock offset immediately.
+        client
+            .begin_track(TrackBeginParams {
+                mode: MODE_LIVE,
+                epoch: 8,
+                width: 1440,
+                height: 1080,
+                nominal_fps: 60,
+                bitrate_bps: 6_000_000,
+                rotation_90: 0,
+                mirror_h: false,
+            })
+            .expect("begin live track");
+        client
+            .shared
+            .ingest
+            .push_annexb(&idr, &[], 3_000_000, true)
+            .expect("push live f0");
+        let live0 = client.shared.ingest.pop_live_frame(false).expect("live0");
+        assert_eq!(live0.header.capture_utc_us, 3_000_000 + jumped_off);
+
         client.disconnect();
     }
 }

@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 pub use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::clock::{CLOCK_PING_LEN, ClockPing, ClockPong, clock_mono_us, clock_utc_us};
+use crate::clock::{CLOCK_PING_LEN, ClockPing, ClockPong, clock_mono_us, host_timeline_us};
 use crate::crypto::{
     default_iroh_relay_url, default_relay_token, default_udp_relay_addr, write_file_atomic,
 };
@@ -1029,7 +1029,7 @@ impl LumaHost {
             request_id,
             host_name,
             device_code: device_code.clone(),
-            host_utc_us: clock_utc_us(),
+            host_utc_us: host_timeline_us(),
             iroh_relay_mode,
             custom_iroh_relay_urls,
             iroh_relay_token,
@@ -1606,7 +1606,7 @@ async fn reject_hello(
         ctrl_send,
         &HostMsg::HelloAck {
             accepted: false,
-            host_utc_us: clock_utc_us(),
+            host_utc_us: host_timeline_us(),
             iroh_relay_mode: IrohRelayMode::Disabled,
             custom_iroh_relay_urls: Vec::new(),
             iroh_relay_token: String::new(),
@@ -1699,7 +1699,7 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
                 &mut ctrl_send,
                 &HostMsg::HelloAck {
                     accepted: true,
-                    host_utc_us: clock_utc_us(),
+                    host_utc_us: host_timeline_us(),
                     iroh_relay_mode,
                     custom_iroh_relay_urls,
                     iroh_relay_token,
@@ -1916,7 +1916,7 @@ async fn run_active_peer_session(
                     _ = tok.cancelled() => break,
                     res = c.read_datagram() => match res {
                         Ok(dgram) => {
-                            let t2 = clock_utc_us();
+                            let t2 = host_timeline_us();
                             if dgram.len() == CLOCK_PING_LEN
                                 && let Some(ping) = ClockPing::decode(&dgram)
                             {
@@ -1924,7 +1924,7 @@ async fn run_active_peer_session(
                                     seq: ping.seq,
                                     t1_mono_us: ping.t1_mono_us,
                                     t2_host_utc_us: t2,
-                                    t3_host_utc_us: clock_utc_us(),
+                                    t3_host_utc_us: host_timeline_us(),
                                 };
                                 let _ = c.send_datagram(Bytes::copy_from_slice(&pong.encode()));
                             }

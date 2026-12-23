@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,15 +11,23 @@ pub const CLOCK_PING_LEN: usize = 13;
 /// 29-byte QUIC Datagram pong returned immediately by desktop host:
 /// `[0x11][seq: u32 LE][t1_mono_us: i64 LE][t2_host_utc_us: i64 LE][t3_host_utc_us: i64 LE]`.
 pub const CLOCK_PONG_LEN: usize = 29;
-/// Monotonic-vs-uptime divergence threshold (`50ms`) indicating an OS sleep jump.
-pub const CLOCK_SLEEP_JUMP_THRESHOLD_US: i64 = 50_000;
 
-/// Returns current wall-clock UTC time in microseconds.
-pub fn clock_utc_us() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0)
+/// Process-anchored monotonic host reference timeline in microseconds.
+///
+/// Sampled once from `SystemTime::now()` on first call and advanced strictly via
+/// [`clock_mono_us`] thereafter so mid-session OS NTP steps or manual wall-clock edits
+/// never jump `ClockPong`, live latency stats, or DVR/review timelines.
+/// Note: this is a monotonic session timeline, NOT a real calendar wall clock.
+pub fn host_timeline_us() -> i64 {
+    static ANCHOR: OnceLock<(i64, i64)> = OnceLock::new();
+    let &(boot_utc_us, boot_mono_us) = ANCHOR.get_or_init(|| {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0);
+        (wall, clock_mono_us())
+    });
+    boot_utc_us.saturating_add(clock_mono_us().saturating_sub(boot_mono_us))
 }
 
 /// Returns platform monotonic time in microseconds aligned with hardware camera timestamps:
@@ -71,31 +79,9 @@ pub fn clock_mono_us() -> i64 {
         }
     }
 
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
     let base = START.get_or_init(std::time::Instant::now);
     base.elapsed().as_micros() as i64
-}
-
-/// On Apple platforms, compares `CLOCK_MONOTONIC_RAW - CLOCK_UPTIME_RAW` to detect OS sleep
-/// gaps exceeding 50ms. Returns the current difference in microseconds on platforms that expose both.
-pub fn raw_minus_uptime_us() -> Option<i64> {
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
-    {
-        unsafe extern "C" {
-            fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
-        }
-        // SAFETY: Both clock IDs are valid Darwin clockid_t constants.
-        let (mono_ns, uptime_ns) = unsafe {
-            (
-                clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW),
-                clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW),
-            )
-        };
-        if mono_ns > 0 && uptime_ns > 0 {
-            return Some(((mono_ns as i128 - uptime_ns as i128) / 1_000) as i64);
-        }
-    }
-    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,19 +152,33 @@ impl ClockPong {
     }
 }
 
+// shortcut: offset-only anchor (error bound <= rtt_min/2 + age*50ppm), fit linear clock skew over raw mono timestamps if >10min sub-ms sync is needed
+const MAX_CRYSTAL_DRIFT_INV: i64 = 20_000;
+/// Margin beyond disjoint causal uncertainty bounds before declaring a clock jump (20ms).
+const CAUSAL_JUMP_MARGIN_US: i64 = 20_000;
+
 #[derive(Debug, Clone, Copy)]
-struct ClockSample {
-    rtt_us: i64,
+struct ClockAnchor {
     offset_us: i64,
+    rtt_us: i64,
+    at_mono_us: i64,
 }
 
-/// 8-sample minimum-RTT NTP-style clock offset filter aligning mobile monotonic exposure
-/// timestamps to the desktop host's UTC microsecond clock within `< 2ms`.
+impl ClockAnchor {
+    #[inline]
+    fn uncertainty_at(&self, now_mono_us: i64) -> i64 {
+        let age_us = now_mono_us.saturating_sub(self.at_mono_us).max(0);
+        (self.rtt_us / 2).saturating_add(age_us / MAX_CRYSTAL_DRIFT_INV)
+    }
+}
+
+/// Single drift-aged uncertainty anchor aligning mobile hardware monotonic timestamps to the
+/// desktop host's monotonic reference timeline (`error bound <= rtt/2 + age * 50ppm`), with
+/// instant re-anchoring whenever a new sample's causal interval is disjoint from the prior anchor.
 pub struct MasterClock {
-    samples: std::sync::Mutex<VecDeque<ClockSample>>,
+    anchor: std::sync::Mutex<Option<ClockAnchor>>,
     offset_us: AtomicI64,
     best_rtt_us: AtomicI64,
-    last_sleep_gap_us: AtomicI64,
     initialized: std::sync::atomic::AtomicBool,
 }
 
@@ -189,52 +189,37 @@ impl Default for MasterClock {
 }
 
 impl MasterClock {
-    pub const WINDOW_SIZE: usize = 8;
-
     pub fn new() -> Self {
-        let initial_offset = clock_utc_us() - clock_mono_us();
-        let gap = raw_minus_uptime_us().unwrap_or(0);
+        let initial_offset = host_timeline_us().saturating_sub(clock_mono_us());
         Self {
-            samples: std::sync::Mutex::new(VecDeque::with_capacity(Self::WINDOW_SIZE)),
+            anchor: std::sync::Mutex::new(None),
             offset_us: AtomicI64::new(initial_offset),
             best_rtt_us: AtomicI64::new(0),
-            last_sleep_gap_us: AtomicI64::new(gap),
             initialized: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// Seeds an initial approximate offset from `HelloAck { host_utc_us }`.
+    /// Seeds an initial approximate offset from `HelloAck { host_utc_us }` strictly before
+    /// the first RTT-measured `ClockPong` arrives.
     pub fn seed_from_host_utc(&self, host_utc_us: i64) {
-        let _guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
         if !self.initialized.load(Ordering::Acquire) {
             let approx = host_utc_us.saturating_sub(clock_mono_us());
             self.offset_us.store(approx, Ordering::Release);
         }
     }
 
-    /// Checks whether a sleep jump `> 50ms` occurred between `CLOCK_MONOTONIC_RAW` and `CLOCK_UPTIME_RAW`.
-    /// When detected, clears the filter window so the next ping samples re-anchor immediately.
-    pub fn check_sleep_jump(&self) -> bool {
-        let Some(gap) = raw_minus_uptime_us() else {
-            return false;
-        };
-        let prev = self.last_sleep_gap_us.swap(gap, Ordering::AcqRel);
-        if gap.abs_diff(prev) > CLOCK_SLEEP_JUMP_THRESHOLD_US as u64 {
-            self.reset_filter();
-            return true;
-        }
-        false
-    }
-
     pub fn reset_filter(&self) {
-        let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        samples.clear();
+        let mut anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
+        *anchor = None;
+        self.best_rtt_us.store(0, Ordering::Release);
         self.initialized.store(false, Ordering::Release);
     }
 
     /// Feeds a completed `ClockPong` with client receive time `t4_mono_us`.
-    /// Computes `offset_us = ((t2 - t1) + (t3 - t4)) / 2` and selects the minimum-RTT sample
-    /// from the 8-sample sliding window.
+    /// Computes `offset_us = ((t2 - t1) + (t3 - t4)) / 2`, replaces immediately on disjoint
+    /// causal intervals (sleep wake / host restart), and otherwise keeps the minimum-uncertainty
+    /// anchor aged at `50 ppm`.
     pub fn update_sample(&self, pong: &ClockPong, t4_mono_us: i64) -> (i64, i64) {
         let t1 = i128::from(pong.t1_mono_us);
         let t2 = i128::from(pong.t2_host_utc_us);
@@ -247,23 +232,37 @@ impl MasterClock {
         let rtt_us = raw_rtt.min(i128::from(i64::MAX)) as i64;
         let offset_us =
             (((t2 - t1) + (t3 - t4)) / 2).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        let new_unc = rtt_us / 2;
 
-        let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        if samples.len() >= Self::WINDOW_SIZE {
-            samples.pop_front();
-        }
-        samples.push_back(ClockSample { rtt_us, offset_us });
-
-        let best = samples
-            .iter()
-            .min_by_key(|s| s.rtt_us)
-            .copied()
-            .unwrap_or(ClockSample { rtt_us, offset_us });
-
-        self.offset_us.store(best.offset_us, Ordering::Release);
-        self.best_rtt_us.store(best.rtt_us, Ordering::Release);
+        let mut guard = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
+        let chosen = match *guard {
+            None => ClockAnchor {
+                offset_us,
+                rtt_us,
+                at_mono_us: t4_mono_us,
+            },
+            Some(prev) => {
+                let prev_unc = prev.uncertainty_at(t4_mono_us);
+                let jump_bound = prev_unc
+                    .saturating_add(new_unc)
+                    .saturating_add(CAUSAL_JUMP_MARGIN_US);
+                let diff = (i128::from(offset_us) - i128::from(prev.offset_us)).abs();
+                if diff > i128::from(jump_bound) || new_unc <= prev_unc {
+                    ClockAnchor {
+                        offset_us,
+                        rtt_us,
+                        at_mono_us: t4_mono_us,
+                    }
+                } else {
+                    prev
+                }
+            }
+        };
+        *guard = Some(chosen);
+        self.offset_us.store(chosen.offset_us, Ordering::Release);
+        self.best_rtt_us.store(chosen.rtt_us, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
-        (best.offset_us, best.rtt_us)
+        (chosen.offset_us, chosen.rtt_us)
     }
 
     #[inline]
@@ -562,5 +561,80 @@ mod tests {
         assert_eq!(snap.p50_ms, 512);
         assert_eq!(snap.p95_ms, 512);
         assert_eq!(snap.latest_ms, u32::MAX);
+    }
+
+    #[test]
+    fn host_timeline_us_is_monotonic_and_master_clock_handles_aging_and_disjoint_jumps() {
+        let a = host_timeline_us();
+        let b = host_timeline_us();
+        assert!(b >= a, "host_timeline_us must never step backwards");
+
+        let mc = MasterClock::new();
+        let true_off = 8_000_000i64;
+
+        // 1. Anchor on clean 1.6ms RTT sample at t = 10s.
+        let t1 = 10_000_000i64;
+        let (off, rtt) = mc.update_sample(
+            &ClockPong {
+                seq: 1,
+                t1_mono_us: t1,
+                t2_host_utc_us: t1 + true_off + 800,
+                t3_host_utc_us: t1 + true_off + 900,
+            },
+            t1 + 1_700,
+        );
+        assert_eq!(rtt, 1_600);
+        assert_eq!(off, true_off);
+
+        // 2. Sustained 35ms asymmetric uplink congestion for 180s (unc = 800 + 9_000 = 9_800 < 17_500)
+        //    must NOT evict the clean pre-record anchor.
+        for sec in 1..=180i64 {
+            let s_t1 = t1 + sec * 1_000_000;
+            let s_t2 = s_t1 + true_off + 34_000;
+            let s_t3 = s_t2 + 100;
+            let s_t4 = s_t1 + 35_100; // RTT = 35_000us, skewed offset = true_off + 16_500
+            let (cur_off, cur_rtt) = mc.update_sample(
+                &ClockPong {
+                    seq: (sec + 1) as u32,
+                    t1_mono_us: s_t1,
+                    t2_host_utc_us: s_t2,
+                    t3_host_utc_us: s_t3,
+                },
+                s_t4,
+            );
+            assert_eq!(cur_off, true_off);
+            assert_eq!(cur_rtt, 1_600);
+        }
+
+        // 3. After 600s, anchor uncertainty ages to 800 + 30_000 = 30_800 > 17_500, so a 35ms
+        //    sample is accepted and error stays strictly bounded by anchor uncertainty (<= 17.5ms).
+        let late_t1 = t1 + 600_000_000;
+        let (aged_off, aged_rtt) = mc.update_sample(
+            &ClockPong {
+                seq: 200,
+                t1_mono_us: late_t1,
+                t2_host_utc_us: late_t1 + true_off + 34_000,
+                t3_host_utc_us: late_t1 + true_off + 34_100,
+            },
+            late_t1 + 35_100,
+        );
+        assert_eq!(aged_rtt, 35_000);
+        assert!((aged_off - true_off).abs() <= aged_rtt / 2);
+
+        // 4. Disjoint causal interval (e.g. phone wake after 2s sleep or host restart) re-anchors
+        //    on the VERY FIRST pong even when its RTT is larger than the prior anchor.
+        let jumped_off = true_off + 2_000_000;
+        let wake_t1 = late_t1 + 5_000_000;
+        let (re_off, re_rtt) = mc.update_sample(
+            &ClockPong {
+                seq: 201,
+                t1_mono_us: wake_t1,
+                t2_host_utc_us: wake_t1 + jumped_off + 25_000,
+                t3_host_utc_us: wake_t1 + jumped_off + 25_100,
+            },
+            wake_t1 + 50_100, // RTT = 50_000us > 35_000us
+        );
+        assert_eq!(re_off, jumped_off);
+        assert_eq!(re_rtt, 50_000);
     }
 }

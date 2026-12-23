@@ -194,6 +194,62 @@ func resolveEffectivePipelineTarget(
     }
 }
 
+enum IosConnectionPhase: Equatable, Sendable {
+    case unpaired
+    case idle
+    case connecting
+    case connected
+    case reconnecting
+}
+
+struct IosConnectionTransition: Equatable, Sendable {
+    let boundHostId: String
+    let isPaired: Bool
+    let clearPostStopDraining: Bool
+    let nextRequestedMode: CaptureMode
+    let invalidateClientTrack: Bool
+    let clearNormalStatusMessage: Bool
+}
+
+func reduceIosConnectionChanged(
+    phase: IosConnectionPhase,
+    previousHostId: String,
+    nextHostId: String,
+    clientReportsPaired: Bool,
+    currentRequestedMode: CaptureMode
+) -> IosConnectionTransition {
+    if phase == .unpaired {
+        return IosConnectionTransition(
+            boundHostId: "",
+            isPaired: false,
+            clearPostStopDraining: true,
+            nextRequestedMode: .standby,
+            invalidateClientTrack: true,
+            clearNormalStatusMessage: false
+        )
+    }
+    let resolvedHostId = nextHostId.isEmpty ? previousHostId : nextHostId
+    let paired = clientReportsPaired || !resolvedHostId.isEmpty || phase == .connected
+    if phase == .connected {
+        return IosConnectionTransition(
+            boundHostId: resolvedHostId,
+            isPaired: paired,
+            clearPostStopDraining: false,
+            nextRequestedMode: currentRequestedMode,
+            invalidateClientTrack: !nextHostId.isEmpty && nextHostId != previousHostId,
+            clearNormalStatusMessage: true
+        )
+    }
+    return IosConnectionTransition(
+        boundHostId: resolvedHostId,
+        isPaired: paired,
+        clearPostStopDraining: false,
+        nextRequestedMode: currentRequestedMode == .live ? .standby : currentRequestedMode,
+        invalidateClientTrack: false,
+        clearNormalStatusMessage: false
+    )
+}
+
 func shouldStopCaptureSessionOnFailure(
     sessionRunning: Bool,
     hasInput: Bool,

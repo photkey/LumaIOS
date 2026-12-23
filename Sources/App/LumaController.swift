@@ -426,32 +426,35 @@ final class LumaController {
             self.deviceCodeFormatted = deviceCodeFormatted
 
         case let .connectionChanged(state, nextHostId, path, rtt):
-            let previousHostId = boundHostId
+            let phase: IosConnectionPhase = switch state {
+            case .unpaired: .unpaired
+            case .idle: .idle
+            case .connecting: .connecting
+            case .connected: .connected
+            case .reconnecting: .reconnecting
+            }
+            let transition = reduceIosConnectionChanged(
+                phase: phase,
+                previousHostId: boundHostId,
+                nextHostId: nextHostId,
+                clientReportsPaired: client?.isPaired() ?? false,
+                currentRequestedMode: hostRequestedMode
+            )
             connState = state
-            if !nextHostId.isEmpty { boundHostId = nextHostId }
+            boundHostId = transition.boundHostId
+            isPaired = transition.isPaired
             pathKind = path
             srttUs = rtt
-
-            if state == .connected {
-                lanBridge?.updateLinkState(connected: true, pathKind: path)
-                isPaired = client?.isPaired() ?? true
-                if !statusMessage.contains("存储空间不足") {
-                    statusMessage = ""
-                }
-                if !nextHostId.isEmpty && nextHostId != previousHostId {
-                    captureEngine?.invalidateClientTrack()
-                }
-            } else {
-                lanBridge?.updateLinkState(connected: false, pathKind: path)
-                if state == .unpaired {
-                    isPaired = false
-                    boundHostId = ""
-                    postStopDraining = false
-                    hostRequestedMode = .standby
-                    captureEngine?.invalidateClientTrack()
-                } else if hostRequestedMode == .live {
-                    hostRequestedMode = .standby
-                }
+            if transition.clearPostStopDraining {
+                postStopDraining = false
+            }
+            hostRequestedMode = transition.nextRequestedMode
+            lanBridge?.updateLinkState(connected: state == .connected, pathKind: path)
+            if transition.clearNormalStatusMessage && !statusMessage.contains("存储空间不足") {
+                statusMessage = ""
+            }
+            if transition.invalidateClientTrack {
+                captureEngine?.invalidateClientTrack()
             }
             syncEffectiveCapturePipeline()
             syncCellularHotStandbyGating()

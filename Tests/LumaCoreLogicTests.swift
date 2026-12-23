@@ -689,4 +689,98 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertNil(parseUdpRelayHostPort("101.132.79.194:0"))
         XCTAssertNil(parseUdpRelayHostPort("2001:db8::1:39411"))
     }
+
+    func testReduceIosConnectionChangedKeepsUnpairEnabledDuringPostBindReconnect() {
+        // 1. Right after accepting bind, even before .connected succeeds, .connecting/.reconnecting
+        //    must keep isPaired == true so the user is never locked out of unpairing.
+        let postBindConnecting = reduceIosConnectionChanged(
+            phase: .connecting,
+            previousHostId: "",
+            nextHostId: "host-endpoint-a",
+            clientReportsPaired: true,
+            currentRequestedMode: .standby
+        )
+        XCTAssertEqual(
+            postBindConnecting,
+            IosConnectionTransition(
+                boundHostId: "host-endpoint-a",
+                isPaired: true,
+                clearPostStopDraining: false,
+                nextRequestedMode: .standby,
+                invalidateClientTrack: false,
+                clearNormalStatusMessage: false
+            )
+        )
+
+        let postBindReconnecting = reduceIosConnectionChanged(
+            phase: .reconnecting,
+            previousHostId: "host-endpoint-a",
+            nextHostId: "",
+            clientReportsPaired: true,
+            currentRequestedMode: .record
+        )
+        XCTAssertEqual(
+            postBindReconnecting,
+            IosConnectionTransition(
+                boundHostId: "host-endpoint-a",
+                isPaired: true,
+                clearPostStopDraining: false,
+                nextRequestedMode: .record,
+                invalidateClientTrack: false,
+                clearNormalStatusMessage: false
+            )
+        )
+
+        // 2. Transient drop during .live falls back to .standby while preserving pairing.
+        let liveDrop = reduceIosConnectionChanged(
+            phase: .reconnecting,
+            previousHostId: "host-endpoint-a",
+            nextHostId: "host-endpoint-a",
+            clientReportsPaired: true,
+            currentRequestedMode: .live
+        )
+        XCTAssertEqual(liveDrop.isPaired, true)
+        XCTAssertEqual(liveDrop.nextRequestedMode, .standby)
+
+        // 3. Connected to same host preserves active track; switching host invalidates track.
+        let sameHostConn = reduceIosConnectionChanged(
+            phase: .connected,
+            previousHostId: "host-endpoint-a",
+            nextHostId: "host-endpoint-a",
+            clientReportsPaired: true,
+            currentRequestedMode: .live
+        )
+        XCTAssertFalse(sameHostConn.invalidateClientTrack)
+        XCTAssertTrue(sameHostConn.clearNormalStatusMessage)
+
+        let switchedHostConn = reduceIosConnectionChanged(
+            phase: .connected,
+            previousHostId: "host-endpoint-a",
+            nextHostId: "host-endpoint-b",
+            clientReportsPaired: true,
+            currentRequestedMode: .live
+        )
+        XCTAssertEqual(switchedHostConn.boundHostId, "host-endpoint-b")
+        XCTAssertTrue(switchedHostConn.invalidateClientTrack)
+
+        // 4. Unpaired resets all pairing/drain/track state cleanly.
+        let unpaired = reduceIosConnectionChanged(
+            phase: .unpaired,
+            previousHostId: "host-endpoint-b",
+            nextHostId: "",
+            clientReportsPaired: false,
+            currentRequestedMode: .record
+        )
+        XCTAssertEqual(
+            unpaired,
+            IosConnectionTransition(
+                boundHostId: "",
+                isPaired: false,
+                clearPostStopDraining: true,
+                nextRequestedMode: .standby,
+                invalidateClientTrack: true,
+                clearNormalStatusMessage: false
+            )
+        )
+    }
 }

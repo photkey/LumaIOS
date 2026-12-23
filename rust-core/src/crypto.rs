@@ -35,16 +35,16 @@ pub const DEFAULT_RELAY_CA_PEM: &str = non_empty_or(
     option_env!("LUMA_DEFAULT_RELAY_CA_PEM"),
     "\
 -----BEGIN CERTIFICATE-----
-MIIBwTCCAWagAwIBAgIUW/wNzXYYgciXFapHfiqw+uIpy/wwCgYIKoZIzj0EAwIw
-LDEbMBkGA1UEAwwSTHVtYSBSZWxheSBSb290IENBMQ0wCwYDVQQKDARMdW1hMB4X
-DTI2MTIxMTIwMDMwOVoXDTM2MTIwODIwMDMwOVowLDEbMBkGA1UEAwwSTHVtYSBS
-ZWxheSBSb290IENBMQ0wCwYDVQQKDARMdW1hMFkwEwYHKoZIzj0CAQYIKoZIzj0D
-AQcDQgAEZ8c9DSapxyRuxoL0REF2IaiHkx/xNLIUYgpjaimSKE9pTjGUOrkdiRci
-2ztT0gf7rI1TkwEndROhnhWzrlA5G6NmMGQwHQYDVR0OBBYEFAryZ5EYnGKE/qk9
-B7W1BPZD+YJCMB8GA1UdIwQYMBaAFAryZ5EYnGKE/qk9B7W1BPZD+YJCMBIGA1Ud
-EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0kAMEYC
-IQD+y8aPSWO4XWVJkqLXmOEr0w27JyrGkht5QbVDamK4QgIhAJuhCKRg7WFmZNrA
-PkMKZh4Xsqx4iHAxYWySLa4nQcKW
+MIIBrTCCAVOgAwIBAgICEAAwCgYIKoZIzj0EAwIwLDENMAsGA1UECgwETHVtYTEb
+MBkGA1UEAwwSTHVtYSBSZWxheSBSb290IENBMCAXDTAwMDEwMTAwMDAwMFoYDzIw
+OTkxMjMxMjM1OTU5WjAsMQ0wCwYDVQQKDARMdW1hMRswGQYDVQQDDBJMdW1hIFJl
+bGF5IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARn5gaHeQkAuOe0
+p8zpxJi31CXjhk+n0YAKb+vc3FCduEFm0IVD+SrLGaZY+1yqEPFX+vZuO4t1w4jV
+Sq1vxb9Jo2MwYTAdBgNVHQ4EFgQUeUZG+ewJzhQR7kcLRbOB0ii0Bg8wHwYDVR0j
+BBgwFoAUeUZG+ewJzhQR7kcLRbOB0ii0Bg8wDwYDVR0TAQH/BAUwAwEB/zAOBgNV
+HQ8BAf8EBAMCAYYwCgYIKoZIzj0EAwIDSAAwRQIgXDerV0wdSGaoHvOE/MW+mxma
+40s7Xs/E7hT++vvr/t4CIQD+IoFWtTQct2zqKgP8S0/A87VbODtltl1t5JIHLjWa
+LQ==
 -----END CERTIFICATE-----
 ",
 );
@@ -363,6 +363,62 @@ mod tests {
         assert_eq!(non_empty_or(None, "fallback"), "fallback");
         assert_eq!(non_empty_or(Some(""), "fallback"), "fallback");
         assert_eq!(non_empty_or(Some("custom"), "fallback"), "custom");
+    }
+
+    #[test]
+    fn built_in_relay_ca_verifies_wide_validity_leaf_across_2001_to_2090() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{ServerName, UnixTime};
+
+        const STAGED_SERVER_LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBzzCCAXSgAwIBAgICEAEwCgYIKoZIzj0EAwIwLDENMAsGA1UECgwETHVtYTEb
+MBkGA1UEAwwSTHVtYSBSZWxheSBSb290IENBMCAXDTAwMDEwMTAwMDAwMFoYDzIw
+OTkxMjMxMjM1OTU5WjAoMQ0wCwYDVQQKDARMdW1hMRcwFQYDVQQDDA4xMDEuMTMy
+Ljc5LjE5NDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABJzWalpcWXH4QOJMlA45
+j5zEVcK4dQ8oavHOpkYBAAg46U0zdIdTGroyTufauJFLz3v0bp4n72CJtpjeVJZ1
+icyjgYcwgYQwHQYDVR0OBBYEFKglRUJFlGpwL89g+pa6pdLlG6hsMB8GA1UdIwQY
+MBaAFHlGRvnsCc4UEe5HC0WzgdIotAYPMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/
+BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMA8GA1UdEQQIMAaHBGWET8IwCgYI
+KoZIzj0EAwIDSQAwRgIhAMnaH7DPcc2aN9LAZuFeqFpDZ6Botxzvw/T5qXeYs87+
+AiEA0nuKZbxV+INmiaF8AiOUTyXAVy3P91PvhLseyCIL3kQ=
+-----END CERTIFICATE-----
+";
+        ensure_rustls_crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(DEFAULT_RELAY_CA_PEM.as_bytes()) {
+            roots
+                .add(cert.expect("valid CA PEM"))
+                .expect("add root CA");
+        }
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            iroh::tls::default_provider(),
+        )
+        .build()
+        .expect("build WebPkiServerVerifier");
+        let leaf = CertificateDer::pem_slice_iter(STAGED_SERVER_LEAF_PEM.as_bytes())
+            .next()
+            .expect("leaf cert present")
+            .expect("valid leaf PEM");
+        let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::new(101, 132, 79, 194)).into());
+
+        // 2001-01-01, 2024-06-01, 2026-12-23, 2090-01-01 must all pass.
+        for unix_secs in [978_307_200u64, 1_717_200_000, 1_797_984_000, 3_786_912_000] {
+            let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(unix_secs));
+            verifier
+                .verify_server_cert(&leaf, &[], &server_name, &[], now)
+                .unwrap_or_else(|e| panic!("cert must validate at unix_secs={unix_secs}: {e}"));
+        }
+        // 1999-12-31 (before 2000-01-01) must fail.
+        let before = UnixTime::since_unix_epoch(std::time::Duration::from_secs(946_598_400));
+        assert!(
+            verifier
+                .verify_server_cert(&leaf, &[], &server_name, &[], before)
+                .is_err()
+        );
     }
 
     #[test]

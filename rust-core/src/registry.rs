@@ -1,12 +1,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use iroh::{EndpointId, SecretKey};
 use iroh_base::Signature;
 
-use crate::clock::clock_utc_us;
-use crate::crypto::constant_time_eq;
+use crate::crypto::{constant_time_eq, random_bytes};
 use crate::protocol::normalize_device_code;
 use crate::transport_iroh::{
     LUMAUDP2_MAGIC, canonical_socket_addr, compute_lumaudp2_token_proof,
@@ -23,8 +21,6 @@ pub const LUMAUDP2_ID_ACQUIRE_ACK_LEN: usize = 72;
 pub const LUMAUDP2_ID_RESOLVE_REQ_LEN: usize = 40;
 pub const LUMAUDP2_ID_RESOLVE_ACK_LEN: usize = 72;
 
-pub const REGISTRY_REQ_MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1_000;
-
 pub const REGISTRY_STATUS_OK: u8 = 0x00;
 pub const REGISTRY_STATUS_NOT_FOUND: u8 = 0x01;
 pub const REGISTRY_STATUS_FULL: u8 = 0x02;
@@ -37,24 +33,16 @@ pub const MAX_REGISTERED_DEVICES: usize = 10_000;
 const RPC_ATTEMPTS: usize = 3;
 const RPC_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(800);
 
-static LAST_REGISTRY_NONCE_MS: AtomicU64 = AtomicU64::new(0);
-
-/// Returns a strictly monotonic UTC-millisecond nonce suitable for `0x05`/`0x07` freshness checks.
-pub fn next_registry_nonce_ms() -> u64 {
-    let now_ms = (clock_utc_us() / 1_000).max(1) as u64;
-    let mut prev = LAST_REGISTRY_NONCE_MS.load(Ordering::Relaxed);
-    loop {
-        let next = now_ms.max(prev.saturating_add(1));
-        match LAST_REGISTRY_NONCE_MS.compare_exchange_weak(
-            prev,
-            next,
-            Ordering::SeqCst,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return next,
-            Err(cur) => prev = cur,
+/// Generates a non-zero 64-bit CSPRNG request ID for `0x05`/`0x07` reply matching without
+/// depending on OS wall clocks.
+pub fn random_registry_req_id() -> Result<u64, String> {
+    for _ in 0..8 {
+        let val = u64::from_le_bytes(random_bytes::<8>()?);
+        if val != 0 {
+            return Ok(val);
         }
     }
+    Err("CSPRNG failed to produce non-zero registry req_id".to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,25 +299,24 @@ async fn bind_ephemeral_rpc_socket(
     Ok((sock, target))
 }
 
-/// Requests (or retrieves idempotently) this device's 12-digit numeric device code from `luma-relay` (`:39411`).
-pub async fn acquire_device_code_udp(
-    secret_key: &SecretKey,
+async fn registry_udp_rpc<T, F>(
     relay_addr: SocketAddr,
-    relay_token: &str,
     loopback_only: bool,
-) -> Result<String, String> {
+    req_pkt: &[u8],
+    rpc_label: &str,
+    timeout_msg: impl FnOnce(SocketAddr) -> String,
+    mut parse_ack: F,
+) -> Result<T, String>
+where
+    F: FnMut(&[u8]) -> Option<Result<T, String>>,
+{
     let (sock, target) = bind_ephemeral_rpc_socket(relay_addr, loopback_only).await?;
-    let expected_pub = secret_key.public();
-    let derived_key = derive_lumaudp2_token_key(relay_token);
-    // Reuse the same nonce across retries so delayed ACKs from earlier attempts are accepted.
-    let req_id = next_registry_nonce_ms();
-    let pkt = encode_id_acquire_req(secret_key, req_id, relay_token);
     let mut buf = [0u8; 128];
 
     for _attempt in 0..RPC_ATTEMPTS {
-        sock.send_to(&pkt, target)
+        sock.send_to(req_pkt, target)
             .await
-            .map_err(|e| format!("send IdAcquireReq to {target}: {e}"))?;
+            .map_err(|e| format!("send {rpc_label}Req to {target}: {e}"))?;
 
         let deadline = tokio::time::Instant::now() + RPC_ATTEMPT_TIMEOUT;
         loop {
@@ -342,31 +329,55 @@ pub async fn acquire_device_code_udp(
                     if canonical_socket_addr(from) != target {
                         continue;
                     }
-                    let Some(ack) = decode_id_acquire_ack_with_key(&buf[..n], &derived_key) else {
-                        continue;
-                    };
-                    if ack.echo_req_id != req_id || ack.client_pubkey != expected_pub {
-                        continue;
+                    if let Some(res) = parse_ack(&buf[..n]) {
+                        return res;
                     }
-                    return match ack.status {
-                        REGISTRY_STATUS_OK => {
-                            let code_str = std::str::from_utf8(&ack.device_code)
-                                .map_err(|_| "registry returned non-UTF8 device code".to_string())?;
-                            normalize_device_code(code_str)
-                        }
-                        REGISTRY_STATUS_FULL => {
-                            Err("设备码服务器注册容量已满".to_string())
-                        }
-                        other => Err(format!("设备码服务器返回异常状态 ({other})")),
-                    };
                 }
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                Ok(Err(e)) => return Err(format!("recv IdAcquireAck from {target}: {e}")),
+                Ok(Err(e)) => return Err(format!("recv {rpc_label}Ack from {target}: {e}")),
                 Err(_) => break,
             }
         }
     }
-    Err(format!("向设备码服务器 {target} 请求 12 位设备码超时"))
+    Err(timeout_msg(target))
+}
+
+/// Requests (or retrieves idempotently) this device's 12-digit numeric device code from `luma-relay` (`:39411`).
+pub async fn acquire_device_code_udp(
+    secret_key: &SecretKey,
+    relay_addr: SocketAddr,
+    relay_token: &str,
+    loopback_only: bool,
+) -> Result<String, String> {
+    let expected_pub = secret_key.public();
+    let derived_key = derive_lumaudp2_token_key(relay_token);
+    // Reuse the same CSPRNG req_id across retries so delayed ACKs from earlier attempts are accepted.
+    let req_id = random_registry_req_id()?;
+    let pkt = encode_id_acquire_req(secret_key, req_id, relay_token);
+
+    registry_udp_rpc(
+        relay_addr,
+        loopback_only,
+        &pkt,
+        "IdAcquire",
+        |target| format!("向设备码服务器 {target} 请求 12 位设备码超时"),
+        |raw| {
+            let ack = decode_id_acquire_ack_with_key(raw, &derived_key)?;
+            if ack.echo_req_id != req_id || ack.client_pubkey != expected_pub {
+                return None;
+            }
+            Some(match ack.status {
+                REGISTRY_STATUS_OK => {
+                    let code_str = std::str::from_utf8(&ack.device_code)
+                        .map_err(|_| "registry returned non-UTF8 device code".to_string());
+                    code_str.and_then(normalize_device_code)
+                }
+                REGISTRY_STATUS_FULL => Err("设备码服务器注册容量已满".to_string()),
+                other => Err(format!("设备码服务器返回异常状态 ({other})")),
+            })
+        },
+    )
+    .await
 }
 
 /// Resolves a 12-digit numeric device code into its Ed25519 `iroh::EndpointId` via `luma-relay` (`:39411`).
@@ -378,55 +389,37 @@ pub async fn resolve_device_code_udp(
 ) -> Result<EndpointId, String> {
     let norm = normalize_device_code(device_code)?;
     let code_bytes: [u8; 12] = norm.as_bytes().try_into().expect("12 ASCII digits");
-    let (sock, target) = bind_ephemeral_rpc_socket(relay_addr, loopback_only).await?;
     let derived_key = derive_lumaudp2_token_key(relay_token);
-    // Reuse the same nonce across retries so delayed ACKs from earlier attempts are accepted.
-    let req_id = next_registry_nonce_ms();
+    // Reuse the same CSPRNG req_id across retries so delayed ACKs from earlier attempts are accepted.
+    let req_id = random_registry_req_id()?;
     let pkt = encode_id_resolve_req(req_id, &code_bytes, relay_token);
-    let mut buf = [0u8; 128];
 
-    for _attempt in 0..RPC_ATTEMPTS {
-        sock.send_to(&pkt, target)
-            .await
-            .map_err(|e| format!("send IdResolveReq to {target}: {e}"))?;
-
-        let deadline = tokio::time::Instant::now() + RPC_ATTEMPT_TIMEOUT;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
+    registry_udp_rpc(
+        relay_addr,
+        loopback_only,
+        &pkt,
+        "IdResolve",
+        |target| format!("向设备码服务器 {target} 解析设备码超时"),
+        |raw| {
+            let ack = decode_id_resolve_ack_with_key(raw, &derived_key)?;
+            if ack.echo_req_id != req_id || ack.device_code != code_bytes {
+                return None;
             }
-            match tokio::time::timeout(deadline - now, sock.recv_from(&mut buf)).await {
-                Ok(Ok((n, from))) => {
-                    if canonical_socket_addr(from) != target {
-                        continue;
-                    }
-                    let Some(ack) = decode_id_resolve_ack_with_key(&buf[..n], &derived_key) else {
-                        continue;
-                    };
-                    if ack.echo_req_id != req_id || ack.device_code != code_bytes {
-                        continue;
-                    }
-                    return match ack.status {
-                        REGISTRY_STATUS_OK => ack
-                            .endpoint_id
-                            .ok_or_else(|| "设备码解析响应缺少公钥".to_string()),
-                        REGISTRY_STATUS_NOT_FOUND => {
-                            Err("未找到该设备码对应的在线手机，请确认 12 位设备码无误且手机已联网".to_string())
-                        }
-                        REGISTRY_STATUS_INVALID_CODE => {
-                            Err("无效的设备码（请输入 12 位纯数字设备码）".to_string())
-                        }
-                        other => Err(format!("设备码解析服务器返回异常状态 ({other})")),
-                    };
+            Some(match ack.status {
+                REGISTRY_STATUS_OK => ack
+                    .endpoint_id
+                    .ok_or_else(|| "设备码解析响应缺少公钥".to_string()),
+                REGISTRY_STATUS_NOT_FOUND => Err(
+                    "未找到该设备码对应的在线手机，请确认 12 位设备码无误且手机已联网".to_string(),
+                ),
+                REGISTRY_STATUS_INVALID_CODE => {
+                    Err("无效的设备码（请输入 12 位纯数字设备码）".to_string())
                 }
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                Ok(Err(e)) => return Err(format!("recv IdResolveAck from {target}: {e}")),
-                Err(_) => break,
-            }
-        }
-    }
-    Err(format!("向设备码服务器 {target} 解析设备码超时"))
+                other => Err(format!("设备码解析服务器返回异常状态 ({other})")),
+            })
+        },
+    )
+    .await
 }
 
 #[cfg(feature = "host")]
@@ -443,12 +436,11 @@ mod host_registry {
 
     use super::{
         LUMAUDP2_MSG_ID_ACQUIRE_REQ, LUMAUDP2_MSG_ID_RESOLVE_REQ, MAX_REGISTERED_DEVICES,
-        REGISTRY_REQ_MAX_CLOCK_SKEW_MS, REGISTRY_STATUS_FULL, REGISTRY_STATUS_INTERNAL_ERR,
-        REGISTRY_STATUS_INVALID_CODE, REGISTRY_STATUS_NOT_FOUND, REGISTRY_STATUS_OK,
-        decode_id_acquire_req_with_key, decode_id_resolve_req_with_key,
-        encode_id_acquire_ack_with_key, encode_id_resolve_ack_with_key, is_valid_device_code_bytes,
+        REGISTRY_STATUS_FULL, REGISTRY_STATUS_INTERNAL_ERR, REGISTRY_STATUS_INVALID_CODE,
+        REGISTRY_STATUS_NOT_FOUND, REGISTRY_STATUS_OK, decode_id_acquire_req_with_key,
+        decode_id_resolve_req_with_key, encode_id_acquire_ack_with_key,
+        encode_id_resolve_ack_with_key, is_valid_device_code_bytes,
     };
-    use crate::clock::clock_utc_us;
     use crate::crypto::random_bytes;
     use crate::protocol::{encode_endpoint_id, normalize_device_code, parse_endpoint_id};
     use crate::transport_iroh::{LUMAUDP2_MAGIC, derive_lumaudp2_token_key};
@@ -539,6 +531,10 @@ mod host_registry {
 
         pub fn is_empty(&self) -> bool {
             self.by_pubkey.is_empty()
+        }
+
+        pub fn lookup_pubkey(&self, pubkey: EndpointId) -> Option<[u8; 12]> {
+            self.by_pubkey.get(pubkey.as_bytes()).copied()
         }
 
         /// Returns `(code_bytes, newly_allocated)` in O(1) without blocking the caller on JSON
@@ -662,12 +658,9 @@ mod host_registry {
                             if n < 2 || buf[0] != LUMAUDP2_MAGIC {
                                 continue;
                             }
-                            let now_utc_ms = (clock_utc_us() / 1_000).max(0) as u64;
                             match buf[1] {
                                 LUMAUDP2_MSG_ID_ACQUIRE_REQ => {
-                                    if let Ok(req) = decode_id_acquire_req_with_key(&buf[..n], &derived_key)
-                                        && req.req_id.abs_diff(now_utc_ms) <= REGISTRY_REQ_MAX_CLOCK_SKEW_MS
-                                    {
+                                    if let Ok(req) = decode_id_acquire_req_with_key(&buf[..n], &derived_key) {
                                         let ack = match reg.acquire_existing_or_allocate(req.client_pubkey) {
                                             Ok((code, _)) => encode_id_acquire_ack_with_key(
                                                 REGISTRY_STATUS_OK,
@@ -688,9 +681,7 @@ mod host_registry {
                                     }
                                 }
                                 LUMAUDP2_MSG_ID_RESOLVE_REQ => {
-                                    if let Ok(req) = decode_id_resolve_req_with_key(&buf[..n], &derived_key)
-                                        && req.req_id.abs_diff(now_utc_ms) <= REGISTRY_REQ_MAX_CLOCK_SKEW_MS
-                                    {
+                                    if let Ok(req) = decode_id_resolve_req_with_key(&buf[..n], &derived_key) {
                                         let ack = if !is_valid_device_code_bytes(&req.device_code) {
                                             encode_id_resolve_ack_with_key(
                                                 REGISTRY_STATUS_INVALID_CODE,
