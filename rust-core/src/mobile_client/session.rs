@@ -2311,9 +2311,15 @@ async fn resolve_registry_udp_target_async(
     if cfg_raw.eq_ignore_ascii_case("disabled") {
         return None;
     }
+    if let Some(rec) = saved_opt
+        && (rec.iroh_relay_mode == IrohRelayMode::Disabled
+            || rec.udp_relay_addr.trim().eq_ignore_ascii_case("disabled"))
+    {
+        return None;
+    }
     let rec_raw = saved_opt
         .map(|r| r.udp_relay_addr.trim())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("disabled"));
+        .filter(|s| !s.is_empty());
     let chosen = if let Some(addr) = rec_raw {
         addr.to_string()
     } else if !cfg_raw.is_empty() {
@@ -2370,11 +2376,6 @@ fn spawn_device_code_acquire_supervisor(shared: Arc<SessionShared>) {
     let s = Arc::clone(&shared);
     *guard = Some(shared.rt_handle.spawn(async move {
         let mut backoff = Duration::from_secs(1);
-        let loopback_sentinel = s
-            .config
-            .iroh_relay_url
-            .trim()
-            .eq_ignore_ascii_case("disabled");
         loop {
             if s.manual_disconnect.load(Ordering::Acquire)
                 || s.device_code_confirmed.load(Ordering::Acquire)
@@ -2392,7 +2393,7 @@ fn spawn_device_code_acquire_supervisor(shared: Arc<SessionShared>) {
                 break;
             };
             if let Some(relay_sa) = sa_opt {
-                let loopback_only = loopback_sentinel || relay_sa.ip().is_loopback();
+                let loopback_only = relay_sa.ip().is_loopback();
                 match acquire_device_code_udp(&s.secret_key, relay_sa, &token, loopback_only).await
                 {
                     Ok(code) => {

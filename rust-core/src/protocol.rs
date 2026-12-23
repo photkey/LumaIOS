@@ -1297,11 +1297,15 @@ pub trait LiveFrameSink: Send + Sync + 'static {
     fn on_live_frame(&self, frame: LiveFramePacket);
 }
 
-/// Sanitizes a filename stem segment while preserving UTF-8 CJK/alphanumeric characters.
+const MAX_FILENAME_COMPONENT_CHARS: usize = 64;
+
+/// Sanitizes a filename stem segment while preserving UTF-8 CJK/alphanumeric characters,
+/// clamping to `MAX_FILENAME_COMPONENT_CHARS` so long remark names never trigger OS path limits.
 pub fn sanitize_filename_component(raw: &str) -> String {
     let mapped: String = raw
         .trim()
         .chars()
+        .take(MAX_FILENAME_COMPONENT_CHARS)
         .map(|c| {
             if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'

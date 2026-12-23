@@ -864,6 +864,7 @@ final class LumaController {
     private static func resolveDeviceSeed(fallbackDir: URL) -> String {
         let service = "com.luma.app.device-seed"
         let account = "v1"
+        let fallbackFile = fallbackDir.appendingPathComponent("device_seed")
         let readQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -872,25 +873,41 @@ final class LumaController {
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
-        var item: CFTypeRef?
-        if SecItemCopyMatching(readQuery as CFDictionary, &item) == errSecSuccess,
-           let data = item as? Data,
-           let existing = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !existing.isEmpty {
+
+        func readKeychainSeed() -> (OSStatus, String?) {
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(readQuery as CFDictionary, &item)
+            if status == errSecSuccess,
+               let data = item as? Data,
+               let existing = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !existing.isEmpty {
+                return (status, existing)
+            }
+            return (status, nil)
+        }
+
+        let (readStatus, keychainSeed) = readKeychainSeed()
+        if let existing = keychainSeed {
+            if let data = existing.data(using: .utf8) {
+                try? data.write(to: fallbackFile, options: .atomic)
+            }
             return "ios:\(existing)"
         }
 
-        let fallbackFile = fallbackDir.appendingPathComponent("device_seed")
-        let seed: String
-        if let existingFile = try? String(contentsOf: fallbackFile, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !existingFile.isEmpty {
-            seed = existingFile
-        } else {
-            seed = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        let fileSeed = (try? String(contentsOf: fallbackFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+
+        // On transient Keychain errors (e.g. errSecInteractionNotAllowed before unlock), prefer the
+        // mirrored local file without minting a fresh identity or overwriting Keychain.
+        if readStatus != errSecItemNotFound, let fileSeed {
+            return "ios:\(fileSeed)"
         }
 
+        let seed = fileSeed ?? UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
         if let data = seed.data(using: .utf8) {
+            try? data.write(to: fallbackFile, options: .atomic)
             let addQuery: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: service,
@@ -899,9 +916,15 @@ final class LumaController {
                 kSecAttrSynchronizable as String: false,
                 kSecValueData as String: data,
             ]
-            let status = SecItemAdd(addQuery as CFDictionary, nil)
-            if status != errSecSuccess && status != errSecDuplicateItem {
-                try? data.write(to: fallbackFile, options: .atomic)
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus == errSecDuplicateItem {
+                let (_, rereadSeed) = readKeychainSeed()
+                if let authoritative = rereadSeed {
+                    if let authData = authoritative.data(using: .utf8) {
+                        try? authData.write(to: fallbackFile, options: .atomic)
+                    }
+                    return "ios:\(authoritative)"
+                }
             }
         }
         return "ios:\(seed)"
