@@ -510,7 +510,7 @@ impl LanMdnsAdvertiser {
         let handle = tokio::runtime::Handle::current();
         let guard = swarm_discovery::Discoverer::new_interactive(
             service_name.to_string(),
-            crate::protocol::encode_device_code(&endpoint_id),
+            crate::protocol::encode_endpoint_id(&endpoint_id),
         )
         .with_ip_class(swarm_discovery::IpClass::Auto)
         .spawn(&handle)

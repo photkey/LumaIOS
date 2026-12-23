@@ -267,47 +267,66 @@ struct LumaDashboardView: View {
                     .foregroundStyle(controller.isPaired ? LumaPalette.greenText : LumaPalette.cyanText)
             }
 
-            Text(controller.deviceCodeShort.isEmpty ? "正在加载设备码..." : controller.deviceCodeShort)
-                .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                .foregroundStyle(LumaPalette.accentCyan)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                Group {
+                    if !controller.deviceCodeFormatted.isEmpty {
+                        Text(controller.deviceCodeFormatted)
+                            .font(.system(size: 18, weight: .bold, design: .monospaced))
+                            .foregroundStyle(LumaPalette.accentCyan)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    } else {
+                        Text("正在获取设备码...")
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(LumaPalette.textMuted)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 42, maxHeight: 42, alignment: .leading)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 10)
                 .background(LumaPalette.input)
                 .overlay(Rectangle().stroke(LumaPalette.border, lineWidth: 1))
 
-            HStack(spacing: 8) {
                 Button {
                     controller.copyDeviceCodeToClipboard()
                 } label: {
-                    Text(controller.copiedFeedback ? "已复制设备码" : "复制设备码")
+                    Text(controller.copiedFeedback ? "已复制" : "复制")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(controller.copiedFeedback ? LumaPalette.greenText : .white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(controller.copiedFeedback ? LumaPalette.greenBg : LumaPalette.primaryBtn)
+                        .foregroundStyle(
+                            controller.copiedFeedback
+                                ? LumaPalette.greenText
+                                : (controller.deviceCode.isEmpty ? LumaPalette.textMuted.opacity(0.6) : .white)
+                        )
+                        .frame(width: 78, height: 42)
+                        .background(
+                            controller.copiedFeedback
+                                ? LumaPalette.greenBg
+                                : (controller.deviceCode.isEmpty ? LumaPalette.secondaryBtn : LumaPalette.primaryBtn)
+                        )
                         .overlay(
                             Rectangle().stroke(
-                                controller.copiedFeedback ? LumaPalette.greenBorder : LumaPalette.primaryBorder,
+                                controller.copiedFeedback
+                                    ? LumaPalette.greenBorder
+                                    : (controller.deviceCode.isEmpty ? LumaPalette.secondaryBorder : LumaPalette.primaryBorder),
                                 lineWidth: 1
                             )
                         )
                 }
                 .disabled(controller.deviceCode.isEmpty)
-
-                Button {
-                    controller.toggleAlignmentPreview()
-                } label: {
-                    Text(isRecordMode ? "录制中已关预览" : "辅助对位预览")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(isRecordMode ? LumaPalette.textMuted.opacity(0.6) : LumaPalette.textPrimary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(controller.isAlignmentPreviewActive ? LumaPalette.activeBtn : LumaPalette.secondaryBtn)
-                        .overlay(Rectangle().stroke(LumaPalette.secondaryBorder, lineWidth: 1))
-                }
-                .disabled(isRecordMode)
             }
+
+            Button {
+                controller.toggleAlignmentPreview()
+            } label: {
+                Text(isRecordMode ? "录制中已关预览" : "辅助对位预览")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isRecordMode ? LumaPalette.textMuted.opacity(0.6) : LumaPalette.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(controller.isAlignmentPreviewActive ? LumaPalette.activeBtn : LumaPalette.secondaryBtn)
+                    .overlay(Rectangle().stroke(LumaPalette.secondaryBorder, lineWidth: 1))
+            }
+            .disabled(isRecordMode)
         }
         .padding(14)
         .background(LumaPalette.card)
@@ -324,7 +343,6 @@ struct LumaDashboardView: View {
 
                 VStack(spacing: 6) {
                     telemetryRow(label: "请求电脑", value: req.hostName, valueColor: LumaPalette.textPrimary)
-                    telemetryRow(label: "电脑标识", value: req.hostCodeShort, valueColor: LumaPalette.cyanText)
                     telemetryRow(label: "确认剩余", value: "\(req.remainingSec) 秒", valueColor: LumaPalette.amberBorder)
                 }
                 .padding(12)
@@ -400,10 +418,6 @@ struct LumaDashboardView: View {
     // MARK: - Formatted Display Strings
 
     private var subtitleText: String {
-        if controller.isPaired && !controller.assignedDeviceId.isEmpty {
-            let aliasPart = controller.alias.isEmpty ? "" : " · \(controller.alias)"
-            return "机位 \(controller.assignedDeviceId)\(aliasPart)"
-        }
         if controller.isPaired {
             return "已绑定电脑 · 自动重连待命"
         }

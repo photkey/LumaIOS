@@ -21,8 +21,8 @@ use tracing::{debug, info, warn};
 
 use crate::clock::{CLOCK_PONG_LEN, ClockPing, ClockPong, MasterClock, clock_mono_us};
 use crate::crypto::{
-    default_iroh_relay_url, default_relay_token, default_udp_relay_addr, jitter_duration,
-    load_or_create_secret_key, write_file_atomic,
+    default_iroh_relay_url, default_relay_token, default_udp_relay_addr,
+    derive_secret_key_from_seed, jitter_duration, load_or_create_secret_key, write_file_atomic,
 };
 use crate::mobile_client::spool::{
     BackfillPoll, MobileEpochSpool, STREAMING_BACKFILL_MIN_AGE_MS, SpoolAppendOutcome,
@@ -36,10 +36,11 @@ use crate::protocol::{
     MobileIdentity, MobileNetworkKind, PRIO_BACKFILL, PRIO_CONTROL, PRIO_LIVE_BASE, PRIO_LIVE_ENH,
     Rotation90, TelemetrySnapshot, ThermalState, TrackBeginParams, TrackStopReason,
     UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, annexb_has_parameter_sets,
-    encode_device_code, extract_hevc_sps_max_sub_layers_minus1, extract_hevc_tid,
-    format_device_code_short, hvcc_to_annexb, is_ctrl_wire_format_error, next_conn_gen,
-    parse_device_code, read_ctrl_msg, write_ctrl_msg,
+    encode_endpoint_id, extract_hevc_sps_max_sub_layers_minus1, extract_hevc_tid,
+    format_device_code, hvcc_to_annexb, is_ctrl_wire_format_error, next_conn_gen,
+    normalize_device_code, parse_endpoint_id, read_ctrl_msg, write_ctrl_msg,
 };
+use crate::registry::acquire_device_code_udp;
 use crate::transport_iroh::{
     EndpointBindOptions, LumaLanTransport, LumaPathSelector, LumaUdpRelayTransport,
     apply_endpoint_relay_map, bind_client_endpoint_with_opts, canonical_socket_addr,
@@ -71,8 +72,8 @@ fn compute_live_stall_timeouts(srtt_us: u64) -> (Duration, Duration) {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedPairingRecord {
-    pub assigned_device_id: String,
-    pub alias: String,
+    pub device_code: String,
+    pub host_name: String,
     pub host_endpoint_id: EndpointId,
     pub host_addrs: Vec<SocketAddr>,
     pub iroh_relay_mode: IrohRelayMode,
@@ -80,6 +81,13 @@ pub struct SavedPairingRecord {
     pub iroh_relay_token: String,
     pub udp_relay_addr: String,
     pub routing_mode: LumaRoutingMode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedDeviceCode {
+    endpoint_id: String,
+    device_code: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -766,7 +774,8 @@ struct ActiveConnectionHandles {
 struct SessionShared {
     config: ClientConfig,
     secret_key: SecretKey,
-    device_code: String,
+    device_code: RwLock<String>,
+    device_code_confirmed: AtomicBool,
     listener: Arc<Box<dyn MobileEventListener>>,
     spool: Arc<MobileEpochSpool>,
     clock: Arc<MasterClock>,
@@ -800,6 +809,7 @@ struct SessionShared {
     active_conn: Mutex<Option<ActiveConnectionHandles>>,
     reconnect_task: Mutex<Option<(u64, JoinHandle<()>)>>,
     presence_task: Mutex<Option<JoinHandle<()>>>,
+    acquire_task: Mutex<Option<JoinHandle<()>>>,
     mbb_requested: AtomicBool,
     prefer_udp_relay_once: AtomicBool,
     last_cellular_failover_mono_us: AtomicU64,
@@ -854,6 +864,33 @@ fn resolve_udp_relay_config(
 }
 
 impl SessionShared {
+    fn current_device_code(&self) -> String {
+        self.device_code
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_device_code_and_emit(&self, code: String, confirmed: bool) {
+        let prev = {
+            let mut g = self.device_code.write().unwrap_or_else(|e| e.into_inner());
+            let old = g.clone();
+            *g = code.clone();
+            old
+        };
+        if confirmed {
+            self.device_code_confirmed.store(true, Ordering::Release);
+        }
+        if prev != code {
+            let formatted = format_device_code(code.clone());
+            self.listener.on_event(MobileEvent::DeviceCodeUpdated {
+                device_code: code,
+                device_code_formatted: formatted,
+            });
+            self.lan_notify.notify_waiters();
+        }
+    }
+
     fn identity(&self) -> MobileIdentity {
         MobileIdentity {
             device_model: self.config.device_model.clone(),
@@ -1019,7 +1056,7 @@ impl SessionShared {
             .spawn();
 
         info!(
-            device_code = %self.device_code,
+            device_code = %self.current_device_code(),
             endpoint_id = %endpoint.id(),
             "mobile persistent LTP v2 endpoint & router active"
         );
@@ -1058,7 +1095,7 @@ impl SessionShared {
             }
         }
         let host_hex = host_id.to_string();
-        let host_code = encode_device_code(&host_id);
+        let host_code = encode_endpoint_id(&host_id);
         let mut lan_guard = self.lan_addrs.lock().unwrap_or_else(|e| e.into_inner());
         for (key, list) in lan_guard.iter_mut() {
             if lan_key_matches_host(key, &host_hex, &host_code) {
@@ -1095,7 +1132,7 @@ impl SessionShared {
             let mut fresh_addrs: Vec<SocketAddr> = Vec::new();
             let mut fresh_ips: Vec<IpAddr> = Vec::new();
             let host_hex = host_id.to_string();
-            let host_code = encode_device_code(&host_id);
+            let host_code = encode_endpoint_id(&host_id);
             for (key, list) in lan_guard.iter() {
                 if lan_key_matches_host(key, &host_hex, &host_code) {
                     for &sa in list {
@@ -1206,12 +1243,23 @@ impl SessionShared {
         }
     }
 
+    fn stop_device_code_acquire_supervisor(&self) {
+        if let Some(task) = self
+            .acquire_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+
     fn unpaired_presence_targets(&self) -> Vec<(EndpointId, Vec<SocketAddr>)> {
         let guard = self.lan_addrs.lock().unwrap_or_else(|e| e.into_inner());
         let mut by_host: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
         for (key, addrs) in guard.iter() {
             let base_key = key.split([' ', '-']).next().unwrap_or(key);
-            let Ok(host_id) = parse_device_code(base_key) else {
+            let Ok(host_id) = parse_endpoint_id(base_key) else {
                 continue;
             };
             let entry = by_host.entry(host_id).or_default();
@@ -1402,7 +1450,6 @@ impl SessionShared {
     async fn reconcile_and_save_pairing(
         self: &Arc<Self>,
         mut saved: SavedPairingRecord,
-        alias: String,
         iroh_relay_mode: IrohRelayMode,
         custom_iroh_relay_urls: Vec<String>,
         iroh_relay_token: String,
@@ -1411,8 +1458,9 @@ impl SessionShared {
         conn: &Connection,
     ) -> Option<SavedPairingRecord> {
         let mut changed = false;
-        if !alias.is_empty() && saved.alias != alias {
-            saved.alias = alias;
+        let current_code = self.current_device_code();
+        if !current_code.is_empty() && saved.device_code != current_code {
+            saved.device_code = current_code;
             changed = true;
         }
         if saved.iroh_relay_mode != iroh_relay_mode
@@ -1457,11 +1505,10 @@ impl SessionShared {
         }
     }
 
-    fn emit_connection_changed(&self, state: MobileConnState, device_id: &str, alias: &str) {
+    fn emit_connection_changed(&self, state: MobileConnState, bound_host_id: &str) {
         self.listener.on_event(MobileEvent::ConnectionChanged {
             state,
-            assigned_device_id: device_id.to_string(),
-            alias: alias.to_string(),
+            bound_host_id: bound_host_id.to_string(),
             path_kind: LinkPathKind::from_u8(self.path_kind.load(Ordering::Acquire)),
             srtt_us: self.srtt_us.load(Ordering::Acquire),
         });
@@ -1509,10 +1556,20 @@ impl MobileSessionRunner {
         extra_custom_transports: Vec<Arc<dyn CustomTransport>>,
         clear_ip_transports: bool,
     ) -> Result<Self, ClientError> {
-        let secret_key = load_or_create_secret_key(Path::new(&config.secret_path))
-            .map_err(ClientError::Io)?;
-        let device_code = encode_device_code(&secret_key.public());
+        let secret_key = if !config.device_seed.trim().is_empty() {
+            derive_secret_key_from_seed(&config.device_seed)
+        } else {
+            load_or_create_secret_key(Path::new(&config.secret_path)).map_err(ClientError::Io)?
+        };
         let saved_record = load_pairing(&config.paired_host_path);
+        let my_ep_id = encode_endpoint_id(&secret_key.public());
+        let initial_device_code = load_cached_device_code(&config.secret_path, &my_ep_id)
+            .or_else(|| {
+                saved_record
+                    .as_ref()
+                    .and_then(|r| normalize_device_code(&r.device_code).ok())
+            })
+            .unwrap_or_default();
         let spool_dir = resolve_spool_dir(&config);
         let spool = Arc::new(MobileEpochSpool::new(spool_dir, config.ram_budget_bytes));
         spool.cleanup_orphan_files();
@@ -1553,7 +1610,8 @@ impl MobileSessionRunner {
         let shared = Arc::new(SessionShared {
             config,
             secret_key,
-            device_code,
+            device_code: RwLock::new(initial_device_code),
+            device_code_confirmed: AtomicBool::new(false),
             listener,
             spool,
             clock,
@@ -1587,6 +1645,7 @@ impl MobileSessionRunner {
             active_conn: Mutex::new(None),
             reconnect_task: Mutex::new(None),
             presence_task: Mutex::new(None),
+            acquire_task: Mutex::new(None),
             mbb_requested: AtomicBool::new(false),
             prefer_udp_relay_once: AtomicBool::new(false),
             last_cellular_failover_mono_us: AtomicU64::new(0),
@@ -1604,11 +1663,17 @@ impl MobileSessionRunner {
     }
 
     pub fn device_code(&self) -> String {
-        self.shared.device_code.clone()
+        self.shared.current_device_code()
     }
 
-    pub fn device_code_short(&self) -> String {
-        format_device_code_short(self.shared.device_code.clone())
+    pub fn device_code_formatted(&self) -> String {
+        format_device_code(self.shared.current_device_code())
+    }
+
+    pub fn seed_device_code_for_test(&self, code: &str) {
+        if let Ok(norm) = normalize_device_code(code) {
+            self.shared.set_device_code_and_emit(norm, true);
+        }
     }
 
     pub fn is_paired(&self) -> bool {
@@ -1652,6 +1717,8 @@ impl MobileSessionRunner {
         self.rt()
             .block_on(async move { shared.ensure_persistent_endpoint().await })?;
 
+        spawn_device_code_acquire_supervisor(Arc::clone(&self.shared));
+
         let saved_opt = self
             .shared
             .saved_record
@@ -1659,12 +1726,13 @@ impl MobileSessionRunner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(saved) = saved_opt {
+            let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
             self.shared
-                .emit_connection_changed(MobileConnState::Connecting, &saved.assigned_device_id, &saved.alias);
+                .emit_connection_changed(MobileConnState::Connecting, &bound_host_id);
             spawn_reconnect_supervisor(Arc::clone(&self.shared));
         } else {
             self.shared
-                .emit_connection_changed(MobileConnState::Unpaired, "", "");
+                .emit_connection_changed(MobileConnState::Unpaired, "");
             spawn_unpaired_presence_supervisor(Arc::clone(&self.shared));
         }
         Ok(())
@@ -1679,12 +1747,11 @@ impl MobileSessionRunner {
             .clone()
             .ok_or(ClientError::NotPaired)?;
         self.shared.manual_disconnect.store(false, Ordering::Release);
+        spawn_device_code_acquire_supervisor(Arc::clone(&self.shared));
         if !self.shared.connected.load(Ordering::Acquire) {
-            self.shared.emit_connection_changed(
-                MobileConnState::Connecting,
-                &saved.assigned_device_id,
-                &saved.alias,
-            );
+            let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
+            self.shared
+                .emit_connection_changed(MobileConnState::Connecting, &bound_host_id);
         }
         spawn_reconnect_supervisor(Arc::clone(&self.shared));
         self.shared.lan_notify.notify_waiters();
@@ -1876,7 +1943,7 @@ impl MobileSessionRunner {
                         && lan_key_matches_host(
                             &host_endpoint_id,
                             &rec.host_endpoint_id.to_string(),
-                            &encode_device_code(&rec.host_endpoint_id),
+                            &encode_endpoint_id(&rec.host_endpoint_id),
                         )
                 })
             };
@@ -1925,6 +1992,7 @@ impl MobileSessionRunner {
         self.shared.manual_disconnect.store(true, Ordering::Release);
         self.shared.stop_reconnect_supervisor();
         self.shared.stop_unpaired_presence_supervisor();
+        self.shared.stop_device_code_acquire_supervisor();
         if let Some(pending) = self
             .shared
             .pending_bind
@@ -2046,8 +2114,7 @@ async fn handle_incoming_ltp_v2(
         HostMsg::BindRequest {
             request_id,
             host_name,
-            assigned_device_id,
-            alias,
+            device_code,
             host_utc_us,
             iroh_relay_mode,
             custom_iroh_relay_urls,
@@ -2055,19 +2122,19 @@ async fn handle_incoming_ltp_v2(
             udp_relay_addr,
             routing_mode,
         } => {
-            let existing_opt = shared
+            let already_paired = shared
                 .saved_record
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .cloned();
-            if let Some(existing) = existing_opt {
+                .is_some();
+            if already_paired {
                 let _ = write_ctrl_msg(
                     &mut ctrl_send,
                     &ClientMsg::BindResponse {
                         request_id,
                         accepted: false,
-                        reason: format!("该手机已绑定到 {}", existing.alias),
+                        reason: "该手机已绑定其他电脑，请先在原电脑或手机端点击「解除配对」"
+                            .to_string(),
                         identity: shared.identity(),
                     },
                 )
@@ -2115,8 +2182,7 @@ async fn handle_incoming_ltp_v2(
 
             shared.listener.on_event(MobileEvent::BindRequestReceived {
                 request_id,
-                host_name,
-                host_endpoint_id: encode_device_code(&remote_id),
+                host_name: host_name.clone(),
                 timeout_sec: BIND_CONFIRM_TIMEOUT_SECS,
             });
 
@@ -2158,10 +2224,16 @@ async fn handle_incoming_ltp_v2(
                 }
             };
 
+            let effective_device_code = normalize_device_code(&device_code)
+                .ok()
+                .unwrap_or_else(|| shared.current_device_code());
+            if !effective_device_code.is_empty() && shared.current_device_code().is_empty() {
+                shared.set_device_code_and_emit(effective_device_code.clone(), false);
+            }
             let host_addrs = collect_conn_ip_addrs(&conn);
             let rec = SavedPairingRecord {
-                assigned_device_id: assigned_device_id.clone(),
-                alias: alias.clone(),
+                device_code: effective_device_code,
+                host_name,
                 host_endpoint_id: remote_id,
                 host_addrs,
                 iroh_relay_mode,
@@ -2231,6 +2303,132 @@ async fn handle_incoming_ltp_v2(
     }
 }
 
+async fn resolve_registry_udp_target_async(
+    config: &ClientConfig,
+    saved_opt: Option<&SavedPairingRecord>,
+) -> Option<(Option<SocketAddr>, String)> {
+    let cfg_raw = config.udp_relay_addr.trim();
+    if cfg_raw.eq_ignore_ascii_case("disabled") {
+        return None;
+    }
+    let rec_raw = saved_opt
+        .map(|r| r.udp_relay_addr.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("disabled"));
+    let chosen = if let Some(addr) = rec_raw {
+        addr.to_string()
+    } else if !cfg_raw.is_empty() {
+        cfg_raw.to_string()
+    } else {
+        default_udp_relay_addr()
+    };
+    if chosen.is_empty() || chosen.eq_ignore_ascii_case("disabled") {
+        return None;
+    }
+    let token = saved_opt
+        .map(|r| r.iroh_relay_token.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let t = config.iroh_relay_token.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        })
+        .unwrap_or_else(default_relay_token);
+
+    let sa = if let Ok(parsed) = chosen.parse::<SocketAddr>() {
+        Some(canonical_socket_addr(parsed))
+    } else {
+        tokio::net::lookup_host(&chosen)
+            .await
+            .ok()
+            .and_then(|mut it| it.next())
+            .map(canonical_socket_addr)
+    };
+    Some((sa, token))
+}
+
+fn spawn_device_code_acquire_supervisor(shared: Arc<SessionShared>) {
+    if shared.device_code_confirmed.load(Ordering::Acquire)
+        || shared.manual_disconnect.load(Ordering::Acquire)
+    {
+        return;
+    }
+    if shared
+        .config
+        .udp_relay_addr
+        .trim()
+        .eq_ignore_ascii_case("disabled")
+    {
+        return;
+    }
+    let mut guard = shared
+        .acquire_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|t| !t.is_finished()) {
+        return;
+    }
+    let s = Arc::clone(&shared);
+    *guard = Some(shared.rt_handle.spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        let loopback_sentinel = s
+            .config
+            .iroh_relay_url
+            .trim()
+            .eq_ignore_ascii_case("disabled");
+        loop {
+            if s.manual_disconnect.load(Ordering::Acquire)
+                || s.device_code_confirmed.load(Ordering::Acquire)
+            {
+                break;
+            }
+            let saved_opt = s
+                .saved_record
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let Some((sa_opt, token)) =
+                resolve_registry_udp_target_async(&s.config, saved_opt.as_ref()).await
+            else {
+                break;
+            };
+            if let Some(relay_sa) = sa_opt {
+                let loopback_only = loopback_sentinel || relay_sa.ip().is_loopback();
+                match acquire_device_code_udp(&s.secret_key, relay_sa, &token, loopback_only).await
+                {
+                    Ok(code) => {
+                        let ep_id = encode_endpoint_id(&s.secret_key.public());
+                        let secret_path = s.config.secret_path.clone();
+                        let code_for_save = code.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(err) =
+                                save_cached_device_code(&secret_path, &ep_id, &code_for_save)
+                            {
+                                warn!("failed persisting cached device code: {err}");
+                            }
+                        })
+                        .await;
+                        s.set_device_code_and_emit(code, true);
+                        break;
+                    }
+                    Err(err) => {
+                        debug!(%relay_sa, "acquire 12-digit device code failed, will retry: {err}");
+                    }
+                }
+            } else {
+                debug!("registry UDP host resolution pending, will retry");
+            }
+            let wait = jitter_duration(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(15));
+            tokio::select! {
+                _ = s.lan_notify.notified() => {
+                    backoff = Duration::from_secs(1);
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }));
+}
+
 fn spawn_unpaired_presence_supervisor(shared: Arc<SessionShared>) {
     let mut guard = shared
         .presence_task
@@ -2254,16 +2452,24 @@ fn spawn_unpaired_presence_supervisor(shared: Arc<SessionShared>) {
             if !targets.is_empty()
                 && let Ok(ep) = s.ensure_persistent_endpoint().await
             {
+                let advertised_code = s.current_device_code();
                 for (host_id, addrs) in targets {
                     let dial_addr = s.build_dial_addr(host_id, &addrs);
                     let ep_c = ep.clone();
+                    let code_c = advertised_code.clone();
                     let _ = tokio::time::timeout(Duration::from_secs(3), async move {
                         if let Ok(conn) = ep_c.connect(dial_addr, ALPN_LTP_V2).await {
                             if let Ok(mut send) = conn.open_uni().await {
-                                                            let _ = send.set_incremental(false);
+                                let _ = send.set_incremental(false);
                                 let _ = send.set_priority(PRIO_CONTROL);
                                 let _ = send.write_all(&[UNI_STREAM_CONTROL]).await;
-                                let _ = write_ctrl_msg(&mut send, &ClientMsg::LanPresence).await;
+                                let _ = write_ctrl_msg(
+                                    &mut send,
+                                    &ClientMsg::LanPresence {
+                                        device_code: code_c,
+                                    },
+                                )
+                                .await;
                                 let _ = send.finish();
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(500),
@@ -2392,11 +2598,8 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 reconnecting_emitted = true;
                 s.path_kind
                     .store(LinkPathKind::Disconnected.to_u8(), Ordering::Release);
-                s.emit_connection_changed(
-                    MobileConnState::Reconnecting,
-                    &saved.assigned_device_id,
-                    &saved.alias,
-                );
+                let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
+                s.emit_connection_changed(MobileConnState::Reconnecting, &bound_host_id);
             }
 
             let wait = if backoff.is_zero() {
@@ -2447,9 +2650,17 @@ async fn perform_hello_and_activate(
 
     let active_epoch = shared.ingest.epoch_atomic.load(Ordering::Acquire);
     let spooled_epochs = shared.spool.summaries();
+    let device_code = {
+        let cur = shared.current_device_code();
+        if cur.is_empty() {
+            saved.device_code.clone()
+        } else {
+            cur
+        }
+    };
     let hello = ClientMsg::Hello {
         protocol_version: LTP_PROTOCOL_VERSION,
-        assigned_device_id: saved.assigned_device_id.clone(),
+        device_code,
         identity: shared.identity(),
         active_epoch,
         spooled_epochs,
@@ -2485,7 +2696,6 @@ async fn perform_hello_and_activate(
 
     let HostMsg::HelloAck {
         accepted,
-        alias,
         host_utc_us,
         iroh_relay_mode,
         custom_iroh_relay_urls,
@@ -2507,7 +2717,6 @@ async fn perform_hello_and_activate(
     let updated = shared
         .reconcile_and_save_pairing(
             saved,
-            alias,
             iroh_relay_mode,
             custom_iroh_relay_urls,
             iroh_relay_token,
@@ -2635,13 +2844,13 @@ fn activate_ltp_v2_session(
         };
 
         // Task 2: Control Reader + Watchdog
+        let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
         let reader_task = {
             let s = Arc::clone(&shared);
             let tok = shutdown.clone();
             let c = conn.clone();
             let inbound_ms = Arc::clone(&last_inbound_mono_ms);
-            let dev_id = saved.assigned_device_id.clone();
-            let alias = saved.alias.clone();
+            let host_id = bound_host_id.clone();
             tokio::spawn(async move {
                 let mut wire_err = false;
                 let mut watchdog = tokio::time::interval(Duration::from_secs(2));
@@ -2690,7 +2899,7 @@ fn activate_ltp_v2_session(
                         .is_some()
                         && !s.manual_disconnect.load(Ordering::Acquire)
                     {
-                        s.emit_connection_changed(MobileConnState::Reconnecting, &dev_id, &alias);
+                        s.emit_connection_changed(MobileConnState::Reconnecting, &host_id);
                         spawn_reconnect_supervisor(Arc::clone(&s));
                     }
                 }
@@ -2759,8 +2968,7 @@ fn activate_ltp_v2_session(
             let c = conn.clone();
             let ep_c = ep.clone();
             let tx = ctrl_tx.clone();
-            let dev_id = saved.assigned_device_id.clone();
-            let alias = saved.alias.clone();
+            let host_id = bound_host_id.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 let mut reg_counter = 0u32;
@@ -2772,7 +2980,7 @@ fn activate_ltp_v2_session(
                             let prev_pk = LinkPathKind::from_u8(s.path_kind.swap(pk.to_u8(), Ordering::Release));
                             s.srtt_us.store(srtt, Ordering::Release);
                             if prev_pk != pk {
-                                s.emit_connection_changed(MobileConnState::Connected, &dev_id, &alias);
+                                s.emit_connection_changed(MobileConnState::Connected, &host_id);
                             }
                             let snap = s.next_telemetry_snapshot();
                             let _ = tx.send(ClientMsg::Telemetry(snap));
@@ -2809,11 +3017,8 @@ fn activate_ltp_v2_session(
         active_guard.replace(new_handles)
     };
 
-    shared.emit_connection_changed(
-        MobileConnState::Connected,
-        &saved.assigned_device_id,
-        &saved.alias,
-    );
+    let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
+    shared.emit_connection_changed(MobileConnState::Connected, &bound_host_id);
     for (epoch, total_frames, stop_reason) in shared.spool.sealed_pending_stops() {
         shared.ingest.send_ctrl(ClientMsg::TrackEnded {
             epoch,
@@ -3677,11 +3882,12 @@ fn apply_remote_unpair(shared: &Arc<SessionShared>, reason: String, emit_unpaire
         .path_kind
         .store(LinkPathKind::Disconnected.to_u8(), Ordering::Release);
     shared.srtt_us.store(0, Ordering::Release);
-    shared.emit_connection_changed(MobileConnState::Unpaired, "", "");
+    shared.emit_connection_changed(MobileConnState::Unpaired, "");
     if emit_unpaired_ev {
         shared.listener.on_event(MobileEvent::Unpaired { reason });
     }
     if !shared.manual_disconnect.load(Ordering::Acquire) {
+        spawn_device_code_acquire_supervisor(Arc::clone(shared));
         spawn_unpaired_presence_supervisor(Arc::clone(shared));
     }
 }
@@ -3794,6 +4000,33 @@ fn save_pairing(path: &str, rec: &SavedPairingRecord) -> Result<(), String> {
     write_file_atomic(Path::new(path), &json)
 }
 
+fn device_code_cache_path(secret_path: &str) -> PathBuf {
+    PathBuf::from(format!("{secret_path}.code.json"))
+}
+
+fn load_cached_device_code(secret_path: &str, expected_endpoint_id: &str) -> Option<String> {
+    let data = std::fs::read(device_code_cache_path(secret_path)).ok()?;
+    let cached = serde_json::from_slice::<CachedDeviceCode>(&data).ok()?;
+    if cached.endpoint_id != expected_endpoint_id {
+        return None;
+    }
+    normalize_device_code(&cached.device_code).ok()
+}
+
+fn save_cached_device_code(
+    secret_path: &str,
+    endpoint_id: &str,
+    device_code: &str,
+) -> Result<(), String> {
+    let payload = CachedDeviceCode {
+        endpoint_id: endpoint_id.to_string(),
+        device_code: device_code.to_string(),
+    };
+    let json = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("encode cached device code json: {e}"))?;
+    write_file_atomic(&device_code_cache_path(secret_path), &json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3835,6 +4068,7 @@ mod tests {
             device_model: "TestPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
+            device_seed: String::new(),
             secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
             paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
             spool_dir: dir.path().join("spool").to_string_lossy().into_owned(),
@@ -3851,8 +4085,8 @@ mod tests {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(SavedPairingRecord {
             host_endpoint_id: host_sk.public(),
-            assigned_device_id: "cam-test".to_string(),
-            alias: "TestCam".to_string(),
+            device_code: "582910473621".to_string(),
+            host_name: "TestPC".to_string(),
             host_addrs: Vec::new(),
             iroh_relay_mode: IrohRelayMode::Disabled,
             custom_iroh_relay_urls: Vec::new(),
@@ -3946,6 +4180,7 @@ mod tests {
             device_model: "TestPhone".to_string(),
             os: "iOS".to_string(),
             os_version: "18.0".to_string(),
+            device_seed: String::new(),
             secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
             paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
             spool_dir: dir.path().join("spool").to_string_lossy().into_owned(),

@@ -30,8 +30,10 @@ use crate::protocol::{
     PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PRIO_CONTROL, PersistedPairedDevice,
     PersistedPairedStore, SessionStoreReader, TrackDrainProgress, TrackSpec, TrackStopReason,
     UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, VideoPostParams,
-    encode_device_code, next_conn_gen, parse_device_code, read_ctrl_msg, write_ctrl_msg,
+    encode_endpoint_id, format_device_display_name, next_conn_gen, normalize_device_code,
+    parse_endpoint_id, read_ctrl_msg, write_ctrl_msg,
 };
+use crate::registry::resolve_device_code_udp;
 use crate::transport_iroh::{
     EndpointBindOptions, LumaPathSelector, LumaUdpRelayTransport, MdnsHandle,
     apply_endpoint_relay_map, bind_endpoint_with_opts, canonical_socket_addr,
@@ -179,6 +181,12 @@ struct PairedPersistState {
     running: bool,
 }
 
+struct UnpairedLanHint {
+    addrs: Vec<SocketAddr>,
+    device_code: Option<String>,
+    seen_at: Instant,
+}
+
 struct HostShared {
     config: RwLock<LumaHostConfig>,
     endpoint: Endpoint,
@@ -188,7 +196,6 @@ struct HostShared {
     _mdns: Option<MdnsHandle>,
     active_epoch: AtomicU64,
     active_mode: AtomicU8,
-    next_cam_seq: AtomicU64,
     next_bind_req_id: AtomicU64,
     store: RwLock<Arc<UnifiedSessionStore>>,
     draining_record_store: RwLock<Option<(u64, Arc<UnifiedSessionStore>)>>,
@@ -197,7 +204,8 @@ struct HostShared {
     paired_persist: Mutex<PairedPersistState>,
     paired_persist_done: Notify,
     addr_hints: RwLock<HashMap<EndpointId, Vec<SocketAddr>>>,
-    unpaired_lan_hints: RwLock<HashMap<EndpointId, (Vec<SocketAddr>, Instant)>>,
+    code_hints: RwLock<HashMap<String, EndpointId>>,
+    unpaired_lan_hints: RwLock<HashMap<EndpointId, UnpairedLanHint>>,
     device_consumers: RwLock<HashMap<String, (bool, bool)>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
     live_frame_sink: RwLock<Option<Arc<dyn LiveFrameSink>>>,
@@ -277,11 +285,63 @@ impl HostShared {
         guard
             .values()
             .find(|entry| {
-                parse_device_code(&entry.peer_endpoint_id)
+                parse_endpoint_id(&entry.peer_endpoint_id)
                     .map(|id| &id == remote_id)
                     .unwrap_or(false)
             })
             .cloned()
+    }
+
+    fn resolve_local_device_code_hint(&self, device_code: &str) -> Option<EndpointId> {
+        if let Some(&ep_id) = self
+            .code_hints
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_code)
+        {
+            return Some(ep_id);
+        }
+        let now = Instant::now();
+        let guard = self
+            .unpaired_lan_hints
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.iter().find_map(|(&ep_id, hint)| {
+            if now.duration_since(hint.seen_at) <= UNPAIRED_LAN_HINT_TTL
+                && hint.device_code.as_deref() == Some(device_code)
+            {
+                Some(ep_id)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn resolve_registry_udp_target(&self) -> (Option<String>, String, bool) {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        if cfg.iroh_relay_mode != IrohRelayMode::Disabled {
+            let eff = resolve_effective_udp_relay_str(cfg.iroh_relay_mode, &cfg.udp_relay_addr);
+            let tok = resolve_effective_relay_token(cfg.iroh_relay_mode, &cfg.iroh_relay_token);
+            let target = (!eff.is_empty() && !eff.eq_ignore_ascii_case("disabled")).then_some(eff);
+            (target, tok, cfg.loopback_only)
+        } else if cfg.loopback_only {
+            let raw = cfg.udp_relay_addr.trim();
+            if !raw.is_empty() && !raw.eq_ignore_ascii_case("disabled") {
+                let tok = {
+                    let t = cfg.iroh_relay_token.trim();
+                    if t.is_empty() {
+                        default_relay_token()
+                    } else {
+                        t.to_string()
+                    }
+                };
+                (Some(raw.to_string()), tok, true)
+            } else {
+                (None, String::new(), true)
+            }
+        } else {
+            (None, String::new(), false)
+        }
     }
 
     fn build_peer_dial_addr(&self, peer_id: EndpointId) -> EndpointAddr {
@@ -301,14 +361,14 @@ impl HostShared {
                 }
             }
             let now = Instant::now();
-            if let Some((hints, seen_at)) = self
+            if let Some(hint) = self
                 .unpaired_lan_hints
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&peer_id)
-                && now.duration_since(*seen_at) <= UNPAIRED_LAN_HINT_TTL
+                && now.duration_since(hint.seen_at) <= UNPAIRED_LAN_HINT_TTL
             {
-                for &sa in hints {
+                for &sa in &hint.addrs {
                     addr.addrs.insert(TransportAddr::Ip(sa));
                 }
             }
@@ -364,7 +424,7 @@ impl HostShared {
         }
     }
 
-    fn record_unpaired_lan_hint(&self, conn: &Connection) {
+    fn record_unpaired_lan_hint(&self, conn: &Connection, raw_device_code: &str) {
         let peer_id = conn.remote_id();
         if self.find_paired_by_endpoint(&peer_id).is_some() {
             return;
@@ -381,22 +441,35 @@ impl HostShared {
         if addrs.is_empty() {
             return;
         }
+        let code_opt = normalize_device_code(raw_device_code).ok();
         let now = Instant::now();
         let mut guard = self
             .unpaired_lan_hints
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, (_, seen_at)| now.duration_since(*seen_at) <= UNPAIRED_LAN_HINT_TTL);
+        guard.retain(|_, hint| now.duration_since(hint.seen_at) <= UNPAIRED_LAN_HINT_TTL);
         if !guard.contains_key(&peer_id)
             && guard.len() >= MAX_UNPAIRED_LAN_HINTS
             && let Some(oldest_key) = guard
                 .iter()
-                .min_by_key(|(_, (_, seen_at))| *seen_at)
+                .min_by_key(|(_, hint)| hint.seen_at)
                 .map(|(k, _)| *k)
         {
             guard.remove(&oldest_key);
         }
-        guard.insert(peer_id, (addrs, now));
+        let merged_code = code_opt.or_else(|| {
+            guard
+                .get(&peer_id)
+                .and_then(|hint| hint.device_code.clone())
+        });
+        guard.insert(
+            peer_id,
+            UnpairedLanHint {
+                addrs,
+                device_code: merged_code,
+                seen_at: now,
+            },
+        );
     }
 
     fn target_hw_mode_for_device(&self, device_id: &str) -> u8 {
@@ -435,7 +508,6 @@ impl HostShared {
         else {
             return;
         };
-        let next_cam_seq = self.next_cam_seq.load(Ordering::Acquire);
         let devices: Vec<PersistedPairedDevice> = {
             let guard = self
                 .paired_devices
@@ -447,7 +519,6 @@ impl HostShared {
         };
         let payload = PersistedPairedStore {
             schema_version: PAIRED_STORE_SCHEMA_VERSION,
-            next_cam_seq,
             devices,
         };
         if let Err(err) = save_paired_store_file(&path, &payload) {
@@ -513,7 +584,7 @@ impl HostShared {
             .unwrap_or_else(|e| e.into_inner())
             .remove(device_id);
         if let Some(ref entry) = removed
-            && let Ok(pid) = parse_device_code(&entry.peer_endpoint_id)
+            && let Ok(pid) = parse_endpoint_id(&entry.peer_endpoint_id)
         {
             self.addr_hints
                 .write()
@@ -534,7 +605,7 @@ impl HostShared {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = paired.values().find(|e| {
-            parse_device_code(&e.peer_endpoint_id)
+            parse_endpoint_id(&e.peer_endpoint_id)
                 .ok()
                 .is_some_and(|id| &id == peer_id)
         }) {
@@ -554,13 +625,13 @@ impl HostShared {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = paired.get(claimed_device_id)
-            && let Ok(expected_id) = parse_device_code(&entry.peer_endpoint_id)
+            && let Ok(expected_id) = parse_endpoint_id(&entry.peer_endpoint_id)
             && &expected_id == remote_id
         {
             return Ok((entry.device_id.clone(), entry.alias.clone()));
         }
         for entry in paired.values() {
-            if let Ok(expected_id) = parse_device_code(&entry.peer_endpoint_id)
+            if let Ok(expected_id) = parse_endpoint_id(&entry.peer_endpoint_id)
                 && &expected_id == remote_id
             {
                 return Ok((entry.device_id.clone(), entry.alias.clone()));
@@ -683,7 +754,7 @@ impl LumaHost {
         let store = Arc::new(UnifiedSessionStore::new(&config.session_id, 1));
         let shutdown = CancellationToken::new();
 
-        let (initial_seq, initial_paired, paired_reset_reason) =
+        let (initial_paired, paired_reset_reason) =
             load_paired_store_file(config.paired_db_path.as_deref());
 
         let shared = Arc::new(HostShared {
@@ -695,7 +766,6 @@ impl LumaHost {
             _mdns: mdns,
             active_epoch: AtomicU64::new(1),
             active_mode: AtomicU8::new(MODE_LIVE),
-            next_cam_seq: AtomicU64::new(initial_seq),
             next_bind_req_id: AtomicU64::new(1),
             store: RwLock::new(store),
             draining_record_store: RwLock::new(None),
@@ -704,6 +774,7 @@ impl LumaHost {
             paired_persist: Mutex::new(PairedPersistState::default()),
             paired_persist_done: Notify::new(),
             addr_hints: RwLock::new(HashMap::new()),
+            code_hints: RwLock::new(HashMap::new()),
             unpaired_lan_hints: RwLock::new(HashMap::new()),
             device_consumers: RwLock::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
@@ -747,8 +818,8 @@ impl LumaHost {
         &self.shared.endpoint
     }
 
-    pub fn host_device_code(&self) -> String {
-        encode_device_code(&self.shared.endpoint.id())
+    pub fn host_endpoint_id(&self) -> String {
+        encode_endpoint_id(&self.shared.endpoint.id())
     }
 
     pub fn store(&self) -> Arc<UnifiedSessionStore> {
@@ -794,15 +865,91 @@ impl LumaHost {
         }
     }
 
-    /// Initiates PC-to-Mobile first-time binding using the mobile's 52-char device code.
+    /// Registers a local `12-digit device_code -> EndpointAddr` mapping for offline/simulation tests.
+    pub fn register_device_code_hint(&self, device_code: &str, addr: EndpointAddr) {
+        if let Ok(norm) = normalize_device_code(device_code) {
+            self.shared
+                .code_hints
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(norm, addr.id);
+        }
+        self.register_addr_hint(addr);
+    }
+
+    /// Initiates PC-to-Mobile first-time binding using the mobile's 12-digit numeric device code
+    /// and an optional PC-side remark name (`remark_alias`).
     /// Sole unpaired outbound dial on `LumaHost`; once paired, mobile initiates all dials.
     pub async fn bind_device_by_code(
         &self,
         raw_code: &str,
+        remark_alias: &str,
         host_name_override: Option<String>,
         cancel: CancellationToken,
     ) -> Result<PersistedPairedDevice, ClientError> {
-        let peer_id = parse_device_code(raw_code).map_err(ClientError::InvalidDeviceCode)?;
+        let device_code = normalize_device_code(raw_code).map_err(ClientError::InvalidDeviceCode)?;
+        if let Some(existing) = self
+            .shared
+            .paired_devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&device_code)
+            .cloned()
+        {
+            return Err(ClientError::InvalidDeviceCode(format!(
+                "该手机已绑定为 {}",
+                format_device_display_name(&existing.device_id, &existing.alias)
+            )));
+        }
+
+        let peer_id = {
+            let (udp_target_opt, udp_token, loopback_only) =
+                self.shared.resolve_registry_udp_target();
+            let mut udp_err: Option<String> = None;
+            let resolved_via_udp = if let Some(udp_str) = udp_target_opt {
+                if let Some(relay_sa) = resolve_socket_addr_async(&udp_str).await {
+                    let rpc_fut = resolve_device_code_udp(
+                        relay_sa,
+                        &udp_token,
+                        &device_code,
+                        loopback_only,
+                    );
+                    let res = tokio::select! {
+                        _ = cancel.cancelled() => return Err(ClientError::BindCancelled),
+                        _ = self.shared.shutdown.cancelled() => return Err(ClientError::BindCancelled),
+                        r = rpc_fut => r,
+                    };
+                    match res {
+                        Ok(ep_id) => Some(ep_id),
+                        Err(err) => {
+                            udp_err = Some(err);
+                            None
+                        }
+                    }
+                } else {
+                    udp_err = Some("无法解析设备码服务器地址".to_string());
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ep_id) = resolved_via_udp {
+                ep_id
+            } else if let Some(ep_id) = self.shared.resolve_local_device_code_hint(&device_code) {
+                ep_id
+            } else {
+                let reason = udp_err.unwrap_or_else(|| {
+                    "未找到该设备码对应的在线手机，请确认 12 位设备码无误且手机已联网".to_string()
+                });
+                self.shared.emit(NetHostEvent::BindFailed {
+                    peer_endpoint_id: String::new(),
+                    reason: reason.clone(),
+                });
+                return Err(ClientError::InvalidDeviceCode(reason));
+            }
+        };
+
         if peer_id == self.shared.endpoint.id() {
             return Err(ClientError::InvalidDeviceCode(
                 "不能输入当前电脑自身的设备码，请在手机端复制设备码".to_string(),
@@ -810,16 +957,14 @@ impl LumaHost {
         }
         if let Some(existing) = self.shared.find_paired_by_endpoint(&peer_id) {
             return Err(ClientError::InvalidDeviceCode(format!(
-                "该手机已绑定为 {} ({})",
-                existing.alias, existing.device_id
+                "该手机已绑定为 {}",
+                format_device_display_name(&existing.device_id, &existing.alias)
             )));
         }
 
-        let canonical_peer_code = encode_device_code(&peer_id);
+        let canonical_peer_code = encode_endpoint_id(&peer_id);
         let request_id = self.shared.next_bind_req_id.fetch_add(1, Ordering::Relaxed);
-        let seq = self.shared.next_cam_seq.fetch_add(1, Ordering::Relaxed);
-        let provisional_device_id = format!("cam-{}", 1000 + seq);
-        let provisional_alias = format!("Cam {seq}");
+        let clean_alias = remark_alias.trim().to_string();
 
         let host_name = {
             let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner());
@@ -883,8 +1028,7 @@ impl LumaHost {
         let req_msg = HostMsg::BindRequest {
             request_id,
             host_name,
-            assigned_device_id: provisional_device_id.clone(),
-            alias: provisional_alias.clone(),
+            device_code: device_code.clone(),
             host_utc_us: clock_utc_us(),
             iroh_relay_mode,
             custom_iroh_relay_urls,
@@ -943,7 +1087,7 @@ impl LumaHost {
             request_id: resp_id,
             accepted,
             reason,
-            identity,
+            identity: _,
         } = msg
         else {
             conn.close(1u32.into(), b"unexpected_bind_resp");
@@ -980,15 +1124,10 @@ impl LumaHost {
             _ => None,
         };
 
-        let alias = if identity.device_model.trim().is_empty() {
-            provisional_alias
-        } else {
-            format!("{} #{seq}", identity.device_model.trim())
-        };
         let entry = PersistedPairedDevice {
-            device_id: provisional_device_id.clone(),
+            device_id: device_code.clone(),
             peer_endpoint_id: canonical_peer_code.clone(),
-            alias: alias.clone(),
+            alias: clean_alias.clone(),
             saved_selection: None,
             active_preset: PRESET_NATIVE_CLEAR.to_string(),
             saved_post: VideoPostParams::native_clear(),
@@ -999,7 +1138,8 @@ impl LumaHost {
         {
             conn.close(1u32.into(), b"already_paired");
             return Err(ClientError::InvalidDeviceCode(format!(
-                "该手机已绑定为 {existing_alias} ({existing_dev_id})"
+                "该手机已绑定为 {}",
+                format_device_display_name(&existing_dev_id, &existing_alias)
             )));
         }
         self.shared.record_conn_addr_hints(&conn);
@@ -1015,13 +1155,13 @@ impl LumaHost {
         .await;
 
         self.shared.emit(NetHostEvent::BindSucceeded {
-            device_id: provisional_device_id.clone(),
+            device_id: device_code.clone(),
             peer_endpoint_id: canonical_peer_code,
-            alias,
+            alias: clean_alias,
         });
         if let Some(caps) = initial_caps {
             self.shared.emit(NetHostEvent::CapabilitiesUpdated {
-                device_id: provisional_device_id,
+                device_id: device_code,
                 capabilities: caps,
             });
         }
@@ -1466,7 +1606,6 @@ async fn reject_hello(
         ctrl_send,
         &HostMsg::HelloAck {
             accepted: false,
-            alias: String::new(),
             host_utc_us: clock_utc_us(),
             iroh_relay_mode: IrohRelayMode::Disabled,
             custom_iroh_relay_urls: Vec::new(),
@@ -1512,14 +1651,14 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
     };
 
     match first_msg {
-        ClientMsg::LanPresence => {
-            shared.record_unpaired_lan_hint(&conn);
+        ClientMsg::LanPresence { device_code } => {
+            shared.record_unpaired_lan_hint(&conn, &device_code);
             conn.close(0u32.into(), b"lan_presence_ok");
             Ok(())
         }
         ClientMsg::Hello {
             protocol_version,
-            assigned_device_id,
+            device_code,
             identity: _,
             active_epoch: _,
             spooled_epochs,
@@ -1544,8 +1683,7 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
                 return Err(format!("unsupported protocol_version {protocol_version}"));
             }
 
-            let Ok((device_id, alias)) = shared.verify_hello(&remote_id, &assigned_device_id)
-            else {
+            let Ok((device_id, alias)) = shared.verify_hello(&remote_id, &device_code) else {
                 reject_hello(&mut ctrl_send, &conn, 401, b"untrusted_host").await;
                 return Err("untrusted mobile Hello".into());
             };
@@ -1561,7 +1699,6 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
                 &mut ctrl_send,
                 &HostMsg::HelloAck {
                     accepted: true,
-                    alias: alias.clone(),
                     host_utc_us: clock_utc_us(),
                     iroh_relay_mode,
                     custom_iroh_relay_urls,
@@ -2088,7 +2225,7 @@ fn handle_client_ctrl_msg(
             return false;
         }
         ClientMsg::Heartbeat
-        | ClientMsg::LanPresence
+        | ClientMsg::LanPresence { .. }
         | ClientMsg::BindResponse { .. }
         | ClientMsg::Hello { .. } => {}
     }
@@ -2450,27 +2587,32 @@ fn resolve_effective_udp_relay_str(iroh_relay_mode: IrohRelayMode, raw: &str) ->
     }
 }
 
-async fn resolve_udp_relay_socket_addr(
-    iroh_relay_mode: IrohRelayMode,
-    raw: &str,
-) -> Option<SocketAddr> {
-    let eff = resolve_effective_udp_relay_str(iroh_relay_mode, raw);
-    if eff.is_empty() || eff.eq_ignore_ascii_case("disabled") {
+async fn resolve_socket_addr_async(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("disabled") {
         return None;
     }
-    if let Ok(sa) = eff.parse::<SocketAddr>() {
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
         return Some(canonical_socket_addr(sa));
     }
-    tokio::net::lookup_host(&eff)
+    tokio::net::lookup_host(trimmed)
         .await
         .ok()
         .and_then(|mut it| it.next())
         .map(canonical_socket_addr)
 }
 
+async fn resolve_udp_relay_socket_addr(
+    iroh_relay_mode: IrohRelayMode,
+    raw: &str,
+) -> Option<SocketAddr> {
+    let eff = resolve_effective_udp_relay_str(iroh_relay_mode, raw);
+    resolve_socket_addr_async(&eff).await
+}
+
 pub fn parse_paired_store_bytes(
     bytes: &[u8],
-) -> Result<(u64, HashMap<String, PersistedPairedDevice>), String> {
+) -> Result<HashMap<String, PersistedPairedDevice>, String> {
     let store: PersistedPairedStore =
         serde_json::from_slice(bytes).map_err(|e| format!("parse paired store: {e}"))?;
     if store.schema_version != PAIRED_STORE_SCHEMA_VERSION {
@@ -2487,7 +2629,7 @@ pub fn parse_paired_store_bytes(
         dev.saved_post = dev.saved_post.clamped();
         map.insert(dev.device_id.clone(), dev);
     }
-    Ok((store.next_cam_seq.max(1), map))
+    Ok(map)
 }
 
 pub fn save_paired_store_file(path: &Path, store: &PersistedPairedStore) -> Result<(), String> {
@@ -2497,19 +2639,19 @@ pub fn save_paired_store_file(path: &Path, store: &PersistedPairedStore) -> Resu
 
 fn load_paired_store_file(
     path: Option<&Path>,
-) -> (u64, HashMap<String, PersistedPairedDevice>, Option<String>) {
+) -> (HashMap<String, PersistedPairedDevice>, Option<String>) {
     let Some(p) = path else {
-        return (1, HashMap::new(), None);
+        return (HashMap::new(), None);
     };
     let Ok(bytes) = std::fs::read(p) else {
-        return (1, HashMap::new(), None);
+        return (HashMap::new(), None);
     };
     match parse_paired_store_bytes(&bytes) {
-        Ok((seq, map)) => (seq, map, None),
+        Ok(map) => (map, None),
         Err(reason) => {
             warn!(path = %p.display(), %reason, "incompatible paired_devices.json; resetting store");
             let _ = std::fs::remove_file(p);
-            (1, HashMap::new(), Some(reason))
+            (HashMap::new(), Some(reason))
         }
     }
 }
@@ -2519,13 +2661,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_v3_paired_store_is_cleanly_reset_on_v4() {
+    fn schema_v4_paired_store_is_cleanly_reset_on_v5() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("paired_devices.json");
-        let v3_json = r#"{"schema_version":3,"next_cam_seq":2,"devices":[]}"#;
-        std::fs::write(&path, v3_json).expect("write v3");
-        let (seq, map, reset_reason) = load_paired_store_file(Some(&path));
-        assert_eq!(seq, 1);
+        let v4_json = r#"{"schema_version":4,"next_cam_seq":2,"devices":[]}"#;
+        std::fs::write(&path, v4_json).expect("write v4");
+        let (map, reset_reason) = load_paired_store_file(Some(&path));
         assert!(map.is_empty());
         assert!(reset_reason.is_some());
         assert!(!path.exists());

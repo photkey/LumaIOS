@@ -790,6 +790,7 @@ impl SessionStoreReader for UnifiedSessionStore {
     fn archive_and_hot_swap_to_mmap(
         &self,
         device_id: &str,
+        alias: &str,
         session_dir: &Path,
         cancel: &AtomicBool,
     ) -> Result<(String, usize), String> {
@@ -826,7 +827,7 @@ impl SessionStoreReader for UnifiedSessionStore {
             (spec, sample_metas, sample_locs, tf_snapshot, mmap_snapshot)
         };
 
-        let mp4_filename = device_mp4_filename(device_id);
+        let mp4_filename = device_mp4_filename(device_id, alias);
         let mp4_path: PathBuf = session_dir.join(&mp4_filename);
         let tmp_path = mp4_path.with_extension("mp4.tmp");
 
@@ -1263,7 +1264,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
         let (_name, mp4_bytes) = store
-            .archive_and_hot_swap_to_mmap("cam1", dir.path(), &cancel)
+            .archive_and_hot_swap_to_mmap("cam1", "", dir.path(), &cancel)
             .expect("archive");
         assert!(mp4_bytes > 0);
         // After clean archive with no late frames, tempfile is dropped and hot RAM is 0.

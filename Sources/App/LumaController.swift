@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import LumaCore
 import Observation
+import Security
 import UIKit
 
 private final class MobileEventBridge: MobileEventListener, @unchecked Sendable {
@@ -19,7 +20,6 @@ private final class MobileEventBridge: MobileEventListener, @unchecked Sendable 
 struct PendingBindRequestUi: Equatable, Sendable {
     let requestId: UInt64
     let hostName: String
-    let hostCodeShort: String
     var remainingSec: Int
 }
 
@@ -27,8 +27,7 @@ struct PendingBindRequestUi: Equatable, Sendable {
 @MainActor
 final class LumaController {
     var connState: MobileConnState = .idle
-    var assignedDeviceId: String = ""
-    var alias: String = ""
+    private var boundHostId: String = ""
     var pathKind: LinkPathKind = .disconnected
     var networkKind: MobileNetworkKind = .unknown
     var srttUs: UInt64 = 0
@@ -56,7 +55,7 @@ final class LumaController {
 
     var isPaired: Bool = false
     var deviceCode: String = ""
-    var deviceCodeShort: String = ""
+    var deviceCodeFormatted: String = ""
     var copiedFeedback: Bool = false
     var pendingBindRequest: PendingBindRequestUi?
     var statusMessage: String = ""
@@ -144,7 +143,7 @@ final class LumaController {
             let paired = mobileClient.isPaired()
             self.isPaired = paired
             self.deviceCode = mobileClient.deviceCode()
-            self.deviceCodeShort = mobileClient.deviceCodeShort()
+            self.deviceCodeFormatted = mobileClient.deviceCodeFormatted()
 
             Task.detached(priority: .userInitiated) { [weak self] in
                 do {
@@ -354,8 +353,7 @@ final class LumaController {
         postStopDraining = false
         unackedFrames = 0
         connState = .unpaired
-        assignedDeviceId = ""
-        alias = ""
+        boundHostId = ""
         pathKind = .disconnected
         srttUs = 0
         hostRequestedMode = .standby
@@ -366,7 +364,7 @@ final class LumaController {
         syncCellularHotStandbyGating()
     }
 
-    private func startBindCountdown(requestId: UInt64, hostName: String, hostEndpointId: String, timeoutSec: UInt32) {
+    private func startBindCountdown(requestId: UInt64, hostName: String, timeoutSec: UInt32) {
         bindCountdownTask?.cancel()
         if isBlackoutActive {
             exitBlackout()
@@ -376,7 +374,6 @@ final class LumaController {
         pendingBindRequest = PendingBindRequestUi(
             requestId: requestId,
             hostName: hostName,
-            hostCodeShort: formatDeviceCodeShort(code: hostEndpointId),
             remainingSec: initial
         )
         bindCountdownTask = Task { [weak self] in
@@ -424,11 +421,14 @@ final class LumaController {
 
     private func handleMobileEvent(_ event: MobileEvent) {
         switch event {
-        case let .connectionChanged(state, deviceId, deviceAlias, path, rtt):
-            let previousDeviceId = assignedDeviceId
+        case let .deviceCodeUpdated(deviceCode, deviceCodeFormatted):
+            self.deviceCode = deviceCode
+            self.deviceCodeFormatted = deviceCodeFormatted
+
+        case let .connectionChanged(state, nextHostId, path, rtt):
+            let previousHostId = boundHostId
             connState = state
-            if !deviceId.isEmpty { assignedDeviceId = deviceId }
-            if !deviceAlias.isEmpty { alias = deviceAlias }
+            if !nextHostId.isEmpty { boundHostId = nextHostId }
             pathKind = path
             srttUs = rtt
 
@@ -438,13 +438,14 @@ final class LumaController {
                 if !statusMessage.contains("存储空间不足") {
                     statusMessage = ""
                 }
-                if !deviceId.isEmpty && deviceId != previousDeviceId {
+                if !nextHostId.isEmpty && nextHostId != previousHostId {
                     captureEngine?.invalidateClientTrack()
                 }
             } else {
                 lanBridge?.updateLinkState(connected: false, pathKind: path)
                 if state == .unpaired {
                     isPaired = false
+                    boundHostId = ""
                     postStopDraining = false
                     hostRequestedMode = .standby
                     captureEngine?.invalidateClientTrack()
@@ -496,11 +497,10 @@ final class LumaController {
             bitrateBps = nextBitrateBps
             captureEngine?.applyDynamicLiveBitrate(bitrateBps: nextBitrateBps)
 
-        case let .bindRequestReceived(requestId, hostName, hostEndpointId, timeoutSec):
+        case let .bindRequestReceived(requestId, hostName, timeoutSec):
             startBindCountdown(
                 requestId: requestId,
                 hostName: hostName,
-                hostEndpointId: hostEndpointId,
                 timeoutSec: timeoutSec
             )
 
@@ -850,6 +850,7 @@ final class LumaController {
             deviceModel: hardwareModelIdentifier(),
             os: "iOS",
             osVersion: UIDevice.current.systemVersion,
+            deviceSeed: resolveDeviceSeed(fallbackDir: lumaDir),
             secretPath: lumaDir.appendingPathComponent("iroh_secret").path,
             pairedHostPath: lumaDir.appendingPathComponent("paired_host.json").path,
             spoolDir: spoolDir.path,
@@ -858,6 +859,52 @@ final class LumaController {
             irohRelayToken: "",
             udpRelayAddr: defaultUdpRelayAddr()
         )
+    }
+
+    private static func resolveDeviceSeed(fallbackDir: URL) -> String {
+        let service = "com.luma.app.device-seed"
+        let account = "v1"
+        let readQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        if SecItemCopyMatching(readQuery as CFDictionary, &item) == errSecSuccess,
+           let data = item as? Data,
+           let existing = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return "ios:\(existing)"
+        }
+
+        let fallbackFile = fallbackDir.appendingPathComponent("device_seed")
+        let seed: String
+        if let existingFile = try? String(contentsOf: fallbackFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existingFile.isEmpty {
+            seed = existingFile
+        } else {
+            seed = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        }
+
+        if let data = seed.data(using: .utf8) {
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecAttrSynchronizable as String: false,
+                kSecValueData as String: data,
+            ]
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            if status != errSecSuccess && status != errSecDuplicateItem {
+                try? data.write(to: fallbackFile, options: .atomic)
+            }
+        }
+        return "ios:\(seed)"
     }
 
     private static func hardwareModelIdentifier() -> String {

@@ -150,6 +150,14 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// Deterministically derives a 32-byte Ed25519 `iroh::SecretKey` from a platform device seed
+/// (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`) so reinstalling the app preserves
+/// the same cryptographic identity and retrieves the same 12-digit device code from `luma-relay`.
+pub fn derive_secret_key_from_seed(seed: &str) -> SecretKey {
+    let key_bytes = blake3::derive_key("luma-mobile-device-identity-v1", seed.trim().as_bytes());
+    SecretKey::from_bytes(&key_bytes)
+}
+
 /// Loads a 32-byte `iroh::SecretKey` from `path`, or generates and atomically persists a new key
 /// exclusively when `path` does not exist. Any corrupt file size or I/O error returns `Err` rather
 /// than silently regenerating and clobbering paired device identity.
@@ -355,5 +363,15 @@ mod tests {
         assert_eq!(non_empty_or(None, "fallback"), "fallback");
         assert_eq!(non_empty_or(Some(""), "fallback"), "fallback");
         assert_eq!(non_empty_or(Some("custom"), "fallback"), "custom");
+    }
+
+    #[test]
+    fn derive_secret_key_from_seed_is_deterministic_and_distinct() {
+        let k1 = derive_secret_key_from_seed("android:deadbeef12345678");
+        let k2 = derive_secret_key_from_seed("  android:deadbeef12345678 \n");
+        let k3 = derive_secret_key_from_seed("ios:deadbeef12345678");
+        assert_eq!(k1.to_bytes(), k2.to_bytes());
+        assert_eq!(k1.public(), k2.public());
+        assert_ne!(k1.public(), k3.public());
     }
 }

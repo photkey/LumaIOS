@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Single unified LTP v2 QUIC ALPN and DNS-SD service name.
 pub const ALPN_LTP_V2: &[u8] = b"luma/v2";
-pub const LTP_PROTOCOL_VERSION: u16 = 2;
+pub const LTP_PROTOCOL_VERSION: u16 = 3;
 pub const LUMA_MDNS_SERVICE_NAME: &str = "luma1";
 
 /// Default desktop LAN UDP port and stateless `LUMAUDP2` relay port.
@@ -926,6 +926,9 @@ pub struct ClientConfig {
     pub device_model: String,
     pub os: String,
     pub os_version: String,
+    /// Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
+    /// When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
+    pub device_seed: String,
     pub secret_path: String,
     pub paired_host_path: String,
     /// Directory storing `epoch_<epoch>.bin` spool files during `MODE_RECORD`.
@@ -956,10 +959,13 @@ pub struct TrackBeginParams {
 #[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
 #[derive(Debug, Clone)]
 pub enum MobileEvent {
+    DeviceCodeUpdated {
+        device_code: String,
+        device_code_formatted: String,
+    },
     ConnectionChanged {
         state: MobileConnState,
-        assigned_device_id: String,
-        alias: String,
+        bound_host_id: String,
         path_kind: LinkPathKind,
         srtt_us: u64,
     },
@@ -986,7 +992,6 @@ pub enum MobileEvent {
     BindRequestReceived {
         request_id: u64,
         host_name: String,
-        host_endpoint_id: String,
         timeout_sec: u32,
     },
     BindRequestCancelled {
@@ -1030,46 +1035,65 @@ pub enum ClientError {
     InvalidState(String),
 }
 
-/// Encodes an `iroh::EndpointId` into Luma's canonical 52-char lowercase RFC 4648 Base32 device code.
-pub fn encode_device_code(id: &iroh::EndpointId) -> String {
+/// Encodes an internal `iroh::EndpointId` into Luma's canonical 52-char lowercase RFC 4648 Base32 string
+/// (used for mDNS `_luma1._udp` instance names, LAN discovery keys, and persisted peer public keys).
+pub fn encode_endpoint_id(id: &iroh::EndpointId) -> String {
     data_encoding::BASE32_NOPAD
         .encode(id.as_bytes())
         .to_ascii_lowercase()
 }
 
-/// Formats a full device code for compact mobile/desktop display (e.g. `abcd-efgh ... wxyz`).
-#[cfg_attr(feature = "mobile", uniffi::export)]
-pub fn format_device_code_short(code: String) -> String {
-    let clean: String = code
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if clean.len() <= 14 {
-        return clean;
-    }
-    format!(
-        "{}-{} ... {}",
-        &clean[..4],
-        &clean[4..8],
-        &clean[clean.len() - 4..]
-    )
-}
-
-/// Parses a user-entered/pasted device code (52-char Base32 or 64-char hex, ignoring spaces/hyphens)
-/// into a validated Ed25519 `iroh::EndpointId`.
-pub fn parse_device_code(raw: &str) -> Result<iroh::EndpointId, String> {
+/// Parses an internal `iroh::EndpointId` (52-char Base32 or 64-char hex, ignoring spaces/hyphens).
+pub fn parse_endpoint_id(raw: &str) -> Result<iroh::EndpointId, String> {
     let clean: String = raw
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if clean.is_empty() {
-        return Err("设备码不能为空".to_string());
+        return Err("端点公钥标识不能为空".to_string());
     }
     clean
         .parse::<iroh::EndpointId>()
-        .map_err(|e| format!("无效的设备码（需 52 位 Base32 或 64 位 Hex 公钥）: {e}"))
+        .map_err(|e| format!("无效的端点公钥标识: {e}"))
+}
+
+/// Strips whitespace/hyphens and validates a user-facing 12-digit numeric device code (first digit `'1'..='9'`).
+pub fn normalize_device_code(raw: &str) -> Result<String, String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if clean.is_empty() {
+        return Err("设备码不能为空".to_string());
+    }
+    let bytes = clean.as_bytes();
+    if bytes.len() != 12 || !bytes.iter().all(u8::is_ascii_digit) || bytes[0] == b'0' {
+        return Err("无效的设备码（请输入 12 位纯数字设备码）".to_string());
+    }
+    Ok(clean)
+}
+
+/// Formats a 12-digit device code as `"1234 5678 9012"` for UI display.
+#[cfg_attr(feature = "mobile", uniffi::export)]
+#[must_use]
+pub fn format_device_code(code: String) -> String {
+    if let Ok(c) = normalize_device_code(&code) {
+        format!("{} {} {}", &c[0..4], &c[4..8], &c[8..12])
+    } else {
+        code.trim().to_string()
+    }
+}
+
+/// Returns `alias.trim()` when non-empty; otherwise returns `format_device_code(device_id)`.
+#[must_use]
+pub fn format_device_display_name(device_id: &str, alias: &str) -> String {
+    let trimmed = alias.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        format_device_code(device_id.to_string())
+    }
 }
 
 /// Computes deterministic hardware encoder GOP length in frames:
@@ -1273,19 +1297,42 @@ pub trait LiveFrameSink: Send + Sync + 'static {
     fn on_live_frame(&self, frame: LiveFramePacket);
 }
 
-/// Canonical sanitized MP4 filename (`"{sanitized_device_id}.mp4"`) for an archived camera track.
-pub fn device_mp4_filename(device_id: &str) -> String {
-    let safe: String = device_id
+/// Sanitizes a filename stem segment while preserving UTF-8 CJK/alphanumeric characters.
+pub fn sanitize_filename_component(raw: &str) -> String {
+    let mapped: String = raw
+        .trim()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'
+            } else {
+                c
             }
         })
         .collect();
-    format!("{safe}.mp4")
+    mapped
+        .trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_string()
+}
+
+/// Canonical sanitized MP4 filename for an archived camera track:
+/// returns `"{safe_alias}_{safe_id}.mp4"` when `alias` is non-empty after sanitization,
+/// otherwise `"{safe_id}.mp4"`.
+pub fn device_mp4_filename(device_id: &str, alias: &str) -> String {
+    let safe_id = {
+        let s = sanitize_filename_component(device_id);
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s
+        }
+    };
+    let safe_alias = sanitize_filename_component(alias);
+    if safe_alias.is_empty() {
+        format!("{safe_id}.mp4")
+    } else {
+        format!("{safe_alias}_{safe_id}.mp4")
+    }
 }
 
 /// Authoritative persisted paired-device entry shared by `LumaHost` and `DeviceStore`.
@@ -1301,15 +1348,14 @@ pub struct PersistedPairedDevice {
 }
 
 /// Schema version for `state/paired_devices.json`.
-/// v4: LTP v2 clean-break schema; incompatible/older schemas reset cleanly and require re-pairing.
-pub const PAIRED_STORE_SCHEMA_VERSION: u32 = 4;
+/// v5: 12-digit numeric device code clean-break schema (removes `next_cam_seq` and `cam-*` slots).
+pub const PAIRED_STORE_SCHEMA_VERSION: u32 = 5;
 
 /// Single authoritative persisted paired-device store (`state/paired_devices.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedPairedStore {
     pub schema_version: u32,
-    pub next_cam_seq: u64,
     pub devices: Vec<PersistedPairedDevice>,
 }
 
@@ -1317,7 +1363,6 @@ impl Default for PersistedPairedStore {
     fn default() -> Self {
         Self {
             schema_version: PAIRED_STORE_SCHEMA_VERSION,
-            next_cam_seq: 1,
             devices: Vec::new(),
         }
     }
@@ -1355,6 +1400,7 @@ pub trait SessionStoreReader: Send + Sync + 'static {
     fn archive_and_hot_swap_to_mmap(
         &self,
         device_id: &str,
+        alias: &str,
         session_dir: &Path,
         cancel: &AtomicBool,
     ) -> Result<(String, usize), String>;
@@ -1458,7 +1504,7 @@ pub enum ClientMsg {
     },
     Hello {
         protocol_version: u16,
-        assigned_device_id: String,
+        device_code: String,
         identity: MobileIdentity,
         active_epoch: u64,
         spooled_epochs: Vec<EpochSpoolSummary>,
@@ -1474,7 +1520,9 @@ pub enum ClientMsg {
     Unpair {
         reason: String,
     },
-    LanPresence,
+    LanPresence {
+        device_code: String,
+    },
 }
 
 /// Control plane messages sent from desktop host to mobile client over `PRIO_CONTROL` uni stream.
@@ -1483,8 +1531,7 @@ pub enum HostMsg {
     BindRequest {
         request_id: u64,
         host_name: String,
-        assigned_device_id: String,
-        alias: String,
+        device_code: String,
         host_utc_us: i64,
         iroh_relay_mode: IrohRelayMode,
         custom_iroh_relay_urls: Vec<String>,
@@ -1494,7 +1541,6 @@ pub enum HostMsg {
     },
     HelloAck {
         accepted: bool,
-        alias: String,
         host_utc_us: i64,
         iroh_relay_mode: IrohRelayMode,
         custom_iroh_relay_urls: Vec<String>,

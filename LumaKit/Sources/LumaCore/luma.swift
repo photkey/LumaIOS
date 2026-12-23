@@ -686,14 +686,14 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     func connectSavedHost() throws 
     
     /**
-     * Returns Luma's canonical 52-char lowercase Base32 device code derived from the persisted Ed25519 identity.
+     * Returns this mobile's 12-digit numeric device code (empty until acquired or loaded from cache).
      */
     func deviceCode()  -> String
     
     /**
-     * Returns a compact display string for the device code (e.g. `ae57-8f2c ... 9k2q`).
+     * Returns the 12-digit device code formatted as `"1234 5678 9012"` (empty when not yet acquired).
      */
-    func deviceCodeShort()  -> String
+    func deviceCodeFormatted()  -> String
     
     func disconnect() 
     
@@ -835,7 +835,7 @@ open func connectSavedHost()throws   {try rustCallWithError(FfiConverterTypeClie
 }
     
     /**
-     * Returns Luma's canonical 52-char lowercase Base32 device code derived from the persisted Ed25519 identity.
+     * Returns this mobile's 12-digit numeric device code (empty until acquired or loaded from cache).
      */
 open func deviceCode() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -847,12 +847,12 @@ open func deviceCode() -> String  {
 }
     
     /**
-     * Returns a compact display string for the device code (e.g. `ae57-8f2c ... 9k2q`).
+     * Returns the 12-digit device code formatted as `"1234 5678 9012"` (empty when not yet acquired).
      */
-open func deviceCodeShort() -> String  {
+open func deviceCodeFormatted() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
-    uniffi_luma_fn_method_lumamobileclient_device_code_short(
+    uniffi_luma_fn_method_lumamobileclient_device_code_formatted(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -1100,6 +1100,11 @@ public struct ClientConfig: Equatable, Hashable {
     public var deviceModel: String
     public var os: String
     public var osVersion: String
+    /**
+     * Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
+     * When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
+     */
+    public var deviceSeed: String
     public var secretPath: String
     public var pairedHostPath: String
     /**
@@ -1123,7 +1128,11 @@ public struct ClientConfig: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(deviceModel: String, os: String, osVersion: String, secretPath: String, pairedHostPath: String, 
+    public init(deviceModel: String, os: String, osVersion: String, 
+        /**
+         * Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
+         * When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
+         */deviceSeed: String, secretPath: String, pairedHostPath: String, 
         /**
          * Directory storing `epoch_<epoch>.bin` spool files during `MODE_RECORD`.
          * Empty defaults to a `spool` directory beside `paired_host_path`.
@@ -1140,6 +1149,7 @@ public struct ClientConfig: Equatable, Hashable {
         self.deviceModel = deviceModel
         self.os = os
         self.osVersion = osVersion
+        self.deviceSeed = deviceSeed
         self.secretPath = secretPath
         self.pairedHostPath = pairedHostPath
         self.spoolDir = spoolDir
@@ -1168,6 +1178,7 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
                 deviceModel: FfiConverterString.read(from: &buf), 
                 os: FfiConverterString.read(from: &buf), 
                 osVersion: FfiConverterString.read(from: &buf), 
+                deviceSeed: FfiConverterString.read(from: &buf), 
                 secretPath: FfiConverterString.read(from: &buf), 
                 pairedHostPath: FfiConverterString.read(from: &buf), 
                 spoolDir: FfiConverterString.read(from: &buf), 
@@ -1182,6 +1193,7 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
         FfiConverterString.write(value.deviceModel, into: &buf)
         FfiConverterString.write(value.os, into: &buf)
         FfiConverterString.write(value.osVersion, into: &buf)
+        FfiConverterString.write(value.deviceSeed, into: &buf)
         FfiConverterString.write(value.secretPath, into: &buf)
         FfiConverterString.write(value.pairedHostPath, into: &buf)
         FfiConverterString.write(value.spoolDir, into: &buf)
@@ -2558,7 +2570,9 @@ public func FfiConverterTypeMobileConnState_lift(_ buf: RustBuffer) throws -> Mo
 
 public enum MobileEvent: Equatable, Hashable {
     
-    case connectionChanged(state: MobileConnState, assignedDeviceId: String, alias: String, pathKind: LinkPathKind, srttUs: UInt64
+    case deviceCodeUpdated(deviceCode: String, deviceCodeFormatted: String
+    )
+    case connectionChanged(state: MobileConnState, boundHostId: String, pathKind: LinkPathKind, srttUs: UInt64
     )
     case setCaptureState(hwMode: UInt8, epoch: UInt64
     )
@@ -2572,7 +2586,7 @@ public enum MobileEvent: Equatable, Hashable {
     )
     case requestKeyframe(epoch: UInt64
     )
-    case bindRequestReceived(requestId: UInt64, hostName: String, hostEndpointId: String, timeoutSec: UInt32
+    case bindRequestReceived(requestId: UInt64, hostName: String, timeoutSec: UInt32
     )
     case bindRequestCancelled(requestId: UInt64, reason: String
     )
@@ -2601,37 +2615,40 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .connectionChanged(state: try FfiConverterTypeMobileConnState.read(from: &buf), assignedDeviceId: try FfiConverterString.read(from: &buf), alias: try FfiConverterString.read(from: &buf), pathKind: try FfiConverterTypeLinkPathKind.read(from: &buf), srttUs: try FfiConverterUInt64.read(from: &buf)
+        case 1: return .deviceCodeUpdated(deviceCode: try FfiConverterString.read(from: &buf), deviceCodeFormatted: try FfiConverterString.read(from: &buf)
         )
         
-        case 2: return .setCaptureState(hwMode: try FfiConverterUInt8.read(from: &buf), epoch: try FfiConverterUInt64.read(from: &buf)
+        case 2: return .connectionChanged(state: try FfiConverterTypeMobileConnState.read(from: &buf), boundHostId: try FfiConverterString.read(from: &buf), pathKind: try FfiConverterTypeLinkPathKind.read(from: &buf), srttUs: try FfiConverterUInt64.read(from: &buf)
         )
         
-        case 3: return .setDynamicBitrate(bitrateBps: try FfiConverterUInt32.read(from: &buf)
+        case 3: return .setCaptureState(hwMode: try FfiConverterUInt8.read(from: &buf), epoch: try FfiConverterUInt64.read(from: &buf)
         )
         
-        case 4: return .applyMediaSelection(selection: try FfiConverterTypeMediaSelection.read(from: &buf)
+        case 4: return .setDynamicBitrate(bitrateBps: try FfiConverterUInt32.read(from: &buf)
         )
         
-        case 5: return .rebalanceExposure(targetExposureTimeNs: try FfiConverterInt64.read(from: &buf)
+        case 5: return .applyMediaSelection(selection: try FfiConverterTypeMediaSelection.read(from: &buf)
         )
         
-        case 6: return .triggerPointFocus(normXX10000: try FfiConverterUInt16.read(from: &buf), normYX10000: try FfiConverterUInt16.read(from: &buf)
+        case 6: return .rebalanceExposure(targetExposureTimeNs: try FfiConverterInt64.read(from: &buf)
         )
         
-        case 7: return .requestKeyframe(epoch: try FfiConverterUInt64.read(from: &buf)
+        case 7: return .triggerPointFocus(normXX10000: try FfiConverterUInt16.read(from: &buf), normYX10000: try FfiConverterUInt16.read(from: &buf)
         )
         
-        case 8: return .bindRequestReceived(requestId: try FfiConverterUInt64.read(from: &buf), hostName: try FfiConverterString.read(from: &buf), hostEndpointId: try FfiConverterString.read(from: &buf), timeoutSec: try FfiConverterUInt32.read(from: &buf)
+        case 8: return .requestKeyframe(epoch: try FfiConverterUInt64.read(from: &buf)
         )
         
-        case 9: return .bindRequestCancelled(requestId: try FfiConverterUInt64.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
+        case 9: return .bindRequestReceived(requestId: try FfiConverterUInt64.read(from: &buf), hostName: try FfiConverterString.read(from: &buf), timeoutSec: try FfiConverterUInt32.read(from: &buf)
         )
         
-        case 10: return .unpaired(reason: try FfiConverterString.read(from: &buf)
+        case 10: return .bindRequestCancelled(requestId: try FfiConverterUInt64.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
         )
         
-        case 11: return .storageFull(epoch: try FfiConverterUInt64.read(from: &buf)
+        case 11: return .unpaired(reason: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 12: return .storageFull(epoch: try FfiConverterUInt64.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -2642,68 +2659,72 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .connectionChanged(state,assignedDeviceId,alias,pathKind,srttUs):
+        case let .deviceCodeUpdated(deviceCode,deviceCodeFormatted):
             writeInt(&buf, Int32(1))
+            FfiConverterString.write(deviceCode, into: &buf)
+            FfiConverterString.write(deviceCodeFormatted, into: &buf)
+            
+        
+        case let .connectionChanged(state,boundHostId,pathKind,srttUs):
+            writeInt(&buf, Int32(2))
             FfiConverterTypeMobileConnState.write(state, into: &buf)
-            FfiConverterString.write(assignedDeviceId, into: &buf)
-            FfiConverterString.write(alias, into: &buf)
+            FfiConverterString.write(boundHostId, into: &buf)
             FfiConverterTypeLinkPathKind.write(pathKind, into: &buf)
             FfiConverterUInt64.write(srttUs, into: &buf)
             
         
         case let .setCaptureState(hwMode,epoch):
-            writeInt(&buf, Int32(2))
+            writeInt(&buf, Int32(3))
             FfiConverterUInt8.write(hwMode, into: &buf)
             FfiConverterUInt64.write(epoch, into: &buf)
             
         
         case let .setDynamicBitrate(bitrateBps):
-            writeInt(&buf, Int32(3))
+            writeInt(&buf, Int32(4))
             FfiConverterUInt32.write(bitrateBps, into: &buf)
             
         
         case let .applyMediaSelection(selection):
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(5))
             FfiConverterTypeMediaSelection.write(selection, into: &buf)
             
         
         case let .rebalanceExposure(targetExposureTimeNs):
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(6))
             FfiConverterInt64.write(targetExposureTimeNs, into: &buf)
             
         
         case let .triggerPointFocus(normXX10000,normYX10000):
-            writeInt(&buf, Int32(6))
+            writeInt(&buf, Int32(7))
             FfiConverterUInt16.write(normXX10000, into: &buf)
             FfiConverterUInt16.write(normYX10000, into: &buf)
             
         
         case let .requestKeyframe(epoch):
-            writeInt(&buf, Int32(7))
+            writeInt(&buf, Int32(8))
             FfiConverterUInt64.write(epoch, into: &buf)
             
         
-        case let .bindRequestReceived(requestId,hostName,hostEndpointId,timeoutSec):
-            writeInt(&buf, Int32(8))
+        case let .bindRequestReceived(requestId,hostName,timeoutSec):
+            writeInt(&buf, Int32(9))
             FfiConverterUInt64.write(requestId, into: &buf)
             FfiConverterString.write(hostName, into: &buf)
-            FfiConverterString.write(hostEndpointId, into: &buf)
             FfiConverterUInt32.write(timeoutSec, into: &buf)
             
         
         case let .bindRequestCancelled(requestId,reason):
-            writeInt(&buf, Int32(9))
+            writeInt(&buf, Int32(10))
             FfiConverterUInt64.write(requestId, into: &buf)
             FfiConverterString.write(reason, into: &buf)
             
         
         case let .unpaired(reason):
-            writeInt(&buf, Int32(10))
+            writeInt(&buf, Int32(11))
             FfiConverterString.write(reason, into: &buf)
             
         
         case let .storageFull(epoch):
-            writeInt(&buf, Int32(11))
+            writeInt(&buf, Int32(12))
             FfiConverterUInt64.write(epoch, into: &buf)
             
         }
@@ -3320,12 +3341,12 @@ public func computeGopFrames(mode: UInt8, nominalFps: UInt16) -> UInt16  {
 })
 }
 /**
- * Formats a full device code for compact mobile/desktop display (e.g. `abcd-efgh ... wxyz`).
+ * Formats a 12-digit device code as `"1234 5678 9012"` for UI display.
  */
-public func formatDeviceCodeShort(code: String) -> String  {
+public func formatDeviceCode(code: String) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
-    uniffi_luma_fn_func_format_device_code_short(
+    uniffi_luma_fn_func_format_device_code(
         FfiConverterString.lower(code),uniffiCallStatus
     )
 })
@@ -3401,7 +3422,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_func_compute_gop_frames() != 6009) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_func_format_device_code_short() != 34066) {
+    if (uniffi_luma_checksum_func_format_device_code() != 2312) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_func_format_link_label() != 57924) {
@@ -3422,10 +3443,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_method_lumamobileclient_connect_saved_host() != 17904) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_device_code() != 57950) {
+    if (uniffi_luma_checksum_method_lumamobileclient_device_code() != 19207) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_device_code_short() != 27011) {
+    if (uniffi_luma_checksum_method_lumamobileclient_device_code_formatted() != 53608) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_disconnect() != 59253) {

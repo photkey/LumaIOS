@@ -60,14 +60,14 @@ impl LumaMobileClient {
         Ok(Arc::new(Self { runner }))
     }
 
-    /// Returns Luma's canonical 52-char lowercase Base32 device code derived from the persisted Ed25519 identity.
+    /// Returns this mobile's 12-digit numeric device code (empty until acquired or loaded from cache).
     pub fn device_code(&self) -> String {
         self.runner.device_code()
     }
 
-    /// Returns a compact display string for the device code (e.g. `ae57-8f2c ... 9k2q`).
-    pub fn device_code_short(&self) -> String {
-        self.runner.device_code_short()
+    /// Returns the 12-digit device code formatted as `"1234 5678 9012"` (empty when not yet acquired).
+    pub fn device_code_formatted(&self) -> String {
+        self.runner.device_code_formatted()
     }
 
     pub fn is_paired(&self) -> bool {
@@ -222,5 +222,10 @@ impl LumaMobileClient {
     /// Rust-only test helper to trigger an overlapping Make-Before-Break redial immediately.
     pub fn trigger_mbb_redial_for_test(&self) {
         self.runner.trigger_mbb_redial_for_test();
+    }
+
+    /// Rust-only test helper seeding a 12-digit numeric device code for offline simulation tests.
+    pub fn seed_device_code_for_test(&self, code: &str) {
+        self.runner.seed_device_code_for_test(code);
     }
 }

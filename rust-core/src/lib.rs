@@ -1,6 +1,7 @@
 pub mod clock;
 pub mod crypto;
 pub mod protocol;
+pub mod registry;
 pub mod transport_iroh;
 
 #[cfg(feature = "host")]
@@ -127,8 +128,9 @@ mod tests {
     use crate::clock::{ClockPong, MasterClock};
     use crate::protocol::{
         LTP_FRAME_HEADER_LEN, LtpFrameHeader, MODE_LIVE, MODE_RECORD, Rotation90,
-        compute_gop_frames as compute_gop, encode_device_code, extract_hevc_tid,
-        format_device_code_short, parse_device_code,
+        compute_gop_frames as compute_gop, device_mp4_filename, encode_endpoint_id,
+        extract_hevc_tid, format_device_code, format_device_display_name, normalize_device_code,
+        parse_endpoint_id,
     };
 
     #[test]
@@ -195,20 +197,50 @@ mod tests {
         assert_eq!(extract_hevc_tid(tid1), 1);
         assert_eq!(extract_hevc_tid(tid2), 2);
 
-        // Device code 52-char Base32 roundtrip + formatting
+        // EndpointId 52-char Base32 roundtrip + 12-digit device code normalization/formatting
         let sk = iroh::SecretKey::from_bytes(&[0x42u8; 32]);
         let pub_id = sk.public();
-        let code = encode_device_code(&pub_id);
-        assert_eq!(code.len(), 52);
-        let short = format_device_code_short(code.clone());
-        assert!(short.contains("..."));
-        let parsed = parse_device_code(&format!(" {}-{} ", &code[..8], &code[8..]))
-            .expect("parse formatted device code");
+        let ep_code = encode_endpoint_id(&pub_id);
+        assert_eq!(ep_code.len(), 52);
+        let parsed = parse_endpoint_id(&format!(" {}-{} ", &ep_code[..8], &ep_code[8..]))
+            .expect("parse formatted endpoint id");
         assert_eq!(parsed, pub_id);
         assert_eq!(
-            parse_device_code(&pub_id.to_string()).expect("parse 64-char hex"),
+            parse_endpoint_id(&pub_id.to_string()).expect("parse 64-char hex"),
             pub_id
         );
+
+        assert_eq!(
+            normalize_device_code(" 5829 1047-3621 ").unwrap(),
+            "582910473621"
+        );
+        assert_eq!(
+            format_device_code("582910473621".to_string()),
+            "5829 1047 3621"
+        );
+        assert_eq!(
+            format_device_display_name("582910473621", ""),
+            "5829 1047 3621"
+        );
+        assert_eq!(
+            format_device_display_name("582910473621", " 主视角 "),
+            "主视角"
+        );
+        assert_eq!(
+            device_mp4_filename("582910473621", ""),
+            "582910473621.mp4"
+        );
+        assert_eq!(
+            device_mp4_filename("582910473621", "主视角"),
+            "主视角_582910473621.mp4"
+        );
+        assert_eq!(
+            device_mp4_filename("582910473621", "1号/荷官:位.."),
+            "1号_荷官_位_582910473621.mp4"
+        );
+        for bad in ["", "012345678901", "12345", "12345678901a", "1234567890123"] {
+            assert!(normalize_device_code(bad).is_err());
+        }
     }
 
     #[test]
@@ -380,6 +412,7 @@ mod tests {
             device_model: "TestPhone".to_string(),
             os: "TestOS".to_string(),
             os_version: "1.0".to_string(),
+            device_seed: String::new(),
             secret_path: tmp_dir.join("secret.txt").to_string_lossy().into_owned(),
             paired_host_path: tmp_dir.join("paired.json").to_string_lossy().into_owned(),
             spool_dir: tmp_dir.join("spool").to_string_lossy().into_owned(),
@@ -432,7 +465,8 @@ mod tests {
         .await
         .unwrap()
         .expect("mobile endpoint_addr");
-        host.register_addr_hint(mob_addr);
+        client.seed_device_code_for_test("582910473621");
+        host.register_device_code_hint("582910473621", mob_addr);
 
         let host_addr = host.endpoint().addr();
         let host_ip_csv: String = host_addr
@@ -440,17 +474,19 @@ mod tests {
             .map(|s| s.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        client.add_lan_addr(host.host_device_code(), host_ip_csv);
+        client.add_lan_addr(host.host_endpoint_id(), host_ip_csv);
 
         let bound = host
             .bind_device_by_code(
                 &client.device_code(),
+                "测试机位",
                 Some("TestPC".to_string()),
                 tokio_util::sync::CancellationToken::new(),
             )
             .await
             .expect("bind_device_by_code");
-        assert_eq!(bound.device_id, "cam-1001");
+        assert_eq!(bound.device_id, "582910473621");
+        assert_eq!(bound.alias, "测试机位");
 
         let mut joined_dev = None;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -587,7 +623,7 @@ mod tests {
         let out_dir = out_tmp.path();
         let cancel = AtomicBool::new(false);
         let (mp4_filename, archived_bytes) = store
-            .archive_and_hot_swap_to_mmap(device_id, out_dir, &cancel)
+            .archive_and_hot_swap_to_mmap(device_id, "", out_dir, &cancel)
             .expect("archive_and_hot_swap_to_mmap");
         assert_eq!(mp4_filename, "cam-1.mp4");
         assert!(archived_bytes > 0);
@@ -614,7 +650,7 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         assert!(
             store
-                .archive_and_hot_swap_to_mmap(device_id, cancel_tmp.path(), &cancelled)
+                .archive_and_hot_swap_to_mmap(device_id, "", cancel_tmp.path(), &cancelled)
                 .is_err()
         );
         assert!(
@@ -645,17 +681,16 @@ mod tests {
 
         let store = PersistedPairedStore {
             schema_version: crate::protocol::PAIRED_STORE_SCHEMA_VERSION,
-            next_cam_seq: 2,
             devices: vec![PersistedPairedDevice {
-                device_id: "cam-1001".to_string(),
+                device_id: "582910473621".to_string(),
                 peer_endpoint_id: "abc".to_string(),
-                alias: "Phone".to_string(),
+                alias: "主视角".to_string(),
                 saved_selection: None,
                 active_preset: PRESET_SMART_ANTI_BLUR.to_string(),
                 saved_post: VideoPostParams::smart_anti_blur(),
             }],
         };
-        assert_eq!(store.schema_version, 4);
+        assert_eq!(store.schema_version, 5);
         let encoded = serde_json::to_string(&store).expect("encode store");
         let parsed: PersistedPairedStore = serde_json::from_str(&encoded).expect("decode store");
         assert_eq!(parsed, store);
