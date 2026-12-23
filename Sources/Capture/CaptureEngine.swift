@@ -58,16 +58,19 @@ final class CaptureEngine: NSObject,
     private let healthLock = NSLock()
     private var healthCode: String = "ok"
     private var recordingPipelineActive: Bool = false
+    private let onHealthChanged: @Sendable (String) -> Void
 
     private var notificationTokens: [NSObjectProtocol] = []
 
     init(
         client: LumaMobileClient,
         bluetoothAudio: Bool,
-        onCapabilitiesRefreshed: @escaping @Sendable (DeviceCapabilities) -> Void
+        onCapabilitiesRefreshed: @escaping @Sendable (DeviceCapabilities) -> Void,
+        onHealthChanged: @escaping @Sendable (String) -> Void = { _ in }
     ) {
         self.client = client
         self.onCapabilitiesRefreshed = onCapabilitiesRefreshed
+        self.onHealthChanged = onHealthChanged
         let initialCaps = Self.discoverCapabilities(bluetoothAudio: bluetoothAudio)
         self.cachedCapabilities = initialCaps
         self.currentSelection = initialCaps.currentSelection
@@ -1362,8 +1365,12 @@ final class CaptureEngine: NSObject,
 
     private func setHealthCode(_ code: String) {
         healthLock.lock()
+        let changed = (healthCode != code)
         healthCode = code
         healthLock.unlock()
+        if changed {
+            onHealthChanged(code)
+        }
     }
 
     private func readSelectionSnapshot() -> MediaSelection {

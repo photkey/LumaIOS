@@ -735,8 +735,6 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     
     func start(capabilities: DeviceCapabilities) throws 
     
-    func unpair() throws 
-    
     func updateCapabilities(caps: DeviceCapabilities) 
     
     func updateHealth(batteryPercent: UInt8, thermalState: ThermalState, bluetoothAudio: Bool, cameraHealthCode: String) 
@@ -1006,14 +1004,6 @@ open func start(capabilities: DeviceCapabilities)throws   {try rustCallWithError
     uniffi_luma_fn_method_lumamobileclient_start(
             self.uniffiCloneHandle(),
         FfiConverterTypeDeviceCapabilities_lower(capabilities),uniffiCallStatus
-    )
-}
-}
-    
-open func unpair()throws   {try rustCallWithError(FfiConverterTypeClientError_lift) {
-        uniffiCallStatus in
-    uniffi_luma_fn_method_lumamobileclient_unpair(
-            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -3489,9 +3479,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_start() != 51635) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_luma_checksum_method_lumamobileclient_unpair() != 56402) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_update_capabilities() != 30940) {

@@ -2215,15 +2215,6 @@ fn handle_client_ctrl_msg(
                 });
             }
         }
-        ClientMsg::Unpair { reason } => {
-            if shared.remove_paired_entry(device_id).is_some() {
-                shared.emit(NetHostEvent::PeerUnpaired {
-                    device_id: device_id.to_string(),
-                    reason,
-                });
-            }
-            return false;
-        }
         ClientMsg::Heartbeat
         | ClientMsg::LanPresence { .. }
         | ClientMsg::BindResponse { .. }

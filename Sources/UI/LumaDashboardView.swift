@@ -4,74 +4,141 @@ import SwiftUI
 import UIKit
 
 enum LumaPalette {
-    static let background = Color(red: 0x0B / 255.0, green: 0x11 / 255.0, blue: 0x18 / 255.0)
-    static let card = Color(red: 0x10 / 255.0, green: 0x18 / 255.0, blue: 0x21 / 255.0)
-    static let input = Color(red: 0x0F / 255.0, green: 0x17 / 255.0, blue: 0x21 / 255.0)
-    static let border = Color(red: 0x2A / 255.0, green: 0x39 / 255.0, blue: 0x4B / 255.0)
-    static let primaryBtn = Color(red: 0x1C / 255.0, green: 0x5F / 255.0, blue: 0x96 / 255.0)
-    static let primaryBorder = Color(red: 0x4B / 255.0, green: 0x8F / 255.0, blue: 0xBE / 255.0)
-    static let secondaryBtn = Color(red: 0x13 / 255.0, green: 0x22 / 255.0, blue: 0x35 / 255.0)
-    static let activeBtn = Color(red: 0x17 / 255.0, green: 0x33 / 255.0, blue: 0x52 / 255.0)
-    static let secondaryBorder = Color(red: 0x2F / 255.0, green: 0x4C / 255.0, blue: 0x69 / 255.0)
-    static let idleBg = Color(red: 0x1B / 255.0, green: 0x26 / 255.0, blue: 0x34 / 255.0)
-    static let textPrimary = Color(red: 0xEE / 255.0, green: 0xF3 / 255.0, blue: 0xFB / 255.0)
-    static let textMuted = Color(red: 0x8E / 255.0, green: 0xA1 / 255.0, blue: 0xB6 / 255.0)
-    static let greenText = Color(red: 0x55 / 255.0, green: 0xD9 / 255.0, blue: 0x87 / 255.0)
-    static let greenBg = Color(red: 0x10 / 255.0, green: 0x25 / 255.0, blue: 0x1C / 255.0)
-    static let greenBorder = Color(red: 0x26 / 255.0, green: 0x59 / 255.0, blue: 0x3E / 255.0)
-    static let redText = Color(red: 0xF0 / 255.0, green: 0x77 / 255.0, blue: 0x88 / 255.0)
-    static let unpairBg = Color(red: 0x16 / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0)
-    static let unpairBorder = Color(red: 0x4A / 255.0, green: 0x25 / 255.0, blue: 0x2C / 255.0)
-    static let unpairLockedBorder = Color(red: 0x22 / 255.0, green: 0x2B / 255.0, blue: 0x36 / 255.0)
-    static let amberBtn = Color(red: 0x9A / 255.0, green: 0x6A / 255.0, blue: 0x17 / 255.0)
-    static let amberBorder = Color(red: 0xD9 / 255.0, green: 0xAD / 255.0, blue: 0x3F / 255.0)
-    static let accentCyan = Color(red: 0x38 / 255.0, green: 0xBD / 255.0, blue: 0xF8 / 255.0)
-    static let cyanText = Color(red: 0xBF / 255.0, green: 0xE9 / 255.0, blue: 0xFF / 255.0)
-    static let blackoutHintFg = Color(red: 0x2E / 255.0, green: 0x34 / 255.0, blue: 0x3D / 255.0)
-    static let blackoutHintBorder = Color(red: 0x16 / 255.0, green: 0x1A / 255.0, blue: 0x20 / 255.0)
+    static let bgRoot = Color(red: 0x09 / 255.0, green: 0x09 / 255.0, blue: 0x0B / 255.0)
+    static let bgSurface = Color(red: 0x11 / 255.0, green: 0x11 / 255.0, blue: 0x15 / 255.0)
+    static let bgElevated = Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x1A / 255.0)
+    static let bgCopy = Color(red: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x1C / 255.0)
+    static let bgPreview = Color(red: 0x05 / 255.0, green: 0x05 / 255.0, blue: 0x07 / 255.0)
+    static let bgModal = Color(red: 0x12 / 255.0, green: 0x12 / 255.0, blue: 0x17 / 255.0)
+    static let bgModalKv = Color(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0E / 255.0)
+    static let bgReject = Color(red: 0x18 / 255.0, green: 0x18 / 255.0, blue: 0x1F / 255.0)
+    static let bgCopied = Color(red: 0x13 / 255.0, green: 0x25 / 255.0, blue: 0x1B / 255.0)
+    static let bgPreviewActive = Color(red: 0x1A / 255.0, green: 0x1B / 255.0, blue: 0x26 / 255.0)
+    static let bgErrorSurface = Color(red: 0x1F / 255.0, green: 0x12 / 255.0, blue: 0x16 / 255.0)
+
+    static let borderSubtle = Color(red: 0x20 / 255.0, green: 0x20 / 255.0, blue: 0x28 / 255.0)
+    static let borderControl = Color(red: 0x26 / 255.0, green: 0x26 / 255.0, blue: 0x32 / 255.0)
+    static let borderCopy = Color(red: 0x27 / 255.0, green: 0x27 / 255.0, blue: 0x34 / 255.0)
+    static let borderCopied = Color(red: 0x22 / 255.0, green: 0x54 / 255.0, blue: 0x3D / 255.0)
+    static let borderPreview = Color(red: 0x26 / 255.0, green: 0x26 / 255.0, blue: 0x34 / 255.0)
+    static let borderPreviewActive = Color(red: 0x3A / 255.0, green: 0x3D / 255.0, blue: 0x5A / 255.0)
+    static let borderModal = Color(red: 0x2A / 255.0, green: 0x2A / 255.0, blue: 0x36 / 255.0)
+    static let borderModalKv = Color(red: 0x20 / 255.0, green: 0x20 / 255.0, blue: 0x2A / 255.0)
+    static let borderError = Color(red: 0x5C / 255.0, green: 0x24 / 255.0, blue: 0x30 / 255.0)
+
+    static let dividerMain = Color(red: 0x1C / 255.0, green: 0x1C / 255.0, blue: 0x23 / 255.0)
+    static let dividerSub = Color(red: 0x18 / 255.0, green: 0x18 / 255.0, blue: 0x1F / 255.0)
+    static let dividerDashed = Color(red: 0x28 / 255.0, green: 0x28 / 255.0, blue: 0x36 / 255.0)
+
+    static let textPrimary = Color(red: 0xF4 / 255.0, green: 0xF4 / 255.0, blue: 0xF8 / 255.0)
+    static let textSecondary = Color(red: 0xC7 / 255.0, green: 0xC9 / 255.0, blue: 0xD4 / 255.0)
+    static let textMuted = Color(red: 0x8B / 255.0, green: 0x8B / 255.0, blue: 0x97 / 255.0)
+    static let textLabelCode = Color(red: 0x7A / 255.0, green: 0x7A / 255.0, blue: 0x86 / 255.0)
+    static let textSubtle = Color(red: 0x71 / 255.0, green: 0x71 / 255.0, blue: 0x7A / 255.0)
+    static let textExpandHint = Color(red: 0x71 / 255.0, green: 0x71 / 255.0, blue: 0x7E / 255.0)
+    static let textBtnSecondary = Color(red: 0xE4 / 255.0, green: 0xE4 / 255.0, blue: 0xEC / 255.0)
+    static let textReject = Color(red: 0xA1 / 255.0, green: 0xA1 / 255.0, blue: 0xB0 / 255.0)
+
+    static let accentIndigo = Color(red: 0xA5 / 255.0, green: 0xB4 / 255.0, blue: 0xFC / 255.0)
+    static let accentBtnBg = Color(red: 0x1F / 255.0, green: 0x21 / 255.0, blue: 0x33 / 255.0)
+    static let accentBtnBorder = Color(red: 0x39 / 255.0, green: 0x3D / 255.0, blue: 0x5E / 255.0)
+    static let accentBtnFg = Color(red: 0xE0 / 255.0, green: 0xE7 / 255.0, blue: 0xFF / 255.0)
+
+    static let allowBg = Color(red: 0x4F / 255.0, green: 0x46 / 255.0, blue: 0xE5 / 255.0)
+    static let allowBorder = Color(red: 0x63 / 255.0, green: 0x66 / 255.0, blue: 0xF1 / 255.0)
+
+    static let statusGreen = Color(red: 0x4A / 255.0, green: 0xDE / 255.0, blue: 0x80 / 255.0)
+    static let dotGreen = Color(red: 0x34 / 255.0, green: 0xD3 / 255.0, blue: 0x99 / 255.0)
+    static let statusAmber = Color(red: 0xFB / 255.0, green: 0xBF / 255.0, blue: 0x24 / 255.0)
+    static let dotAmber = Color(red: 0xF5 / 255.0, green: 0x9E / 255.0, blue: 0x0B / 255.0)
+    static let dotMuted = Color(red: 0x52 / 255.0, green: 0x52 / 255.0, blue: 0x5B / 255.0)
+    static let statusRed = Color(red: 0xFB / 255.0, green: 0x71 / 255.0, blue: 0x85 / 255.0)
+
+    static let blackoutHint = Color(red: 0x30 / 255.0, green: 0x32 / 255.0, blue: 0x3B / 255.0)
+    static let blackoutHintTapped = Color(red: 0x54 / 255.0, green: 0x58 / 255.0, blue: 0x66 / 255.0)
+
+    static let radiusCard: CGFloat = 6
+    static let radiusBtn: CGFloat = 5
+    static let radiusMini: CGFloat = 4
+    static let radiusModal: CGFloat = 7
 }
 
 struct LumaDashboardView: View {
     @Bindable var controller: LumaController
 
-    private var isRecordMode: Bool {
+    private var isSyncing: Bool {
         controller.activeCaptureMode == .record
     }
 
-    private var isConnectedOrPaired: Bool {
-        controller.connState == .connected || controller.isPaired
+    private var showPreview: Bool {
+        controller.isAlignmentPreviewActive && !isSyncing
+    }
+
+    private var latencyText: String {
+        formatIosLatencyText(
+            isDisconnected: controller.pathKind == .disconnected,
+            srttUs: controller.srttUs
+        )
+    }
+
+    private var specText: String {
+        formatIosSpecText(
+            activeResolutionLabel: controller.activeResolutionLabel,
+            activeCaptureMode: controller.activeCaptureMode,
+            isAlignmentPreviewActive: controller.isAlignmentPreviewActive,
+            actualFpsX10: controller.actualFpsX10,
+            nominalFps: controller.nominalFps,
+            bitrateBps: controller.bitrateBps
+        )
+    }
+
+    private var queueText: String {
+        formatIosQueueText(
+            activeCaptureMode: controller.activeCaptureMode,
+            unackedFrames: controller.unackedFrames,
+            ramBufferBytes: controller.ramBufferBytes
+        )
     }
 
     var body: some View {
         ZStack {
-            LumaPalette.background.ignoresSafeArea()
+            LumaPalette.bgRoot.ignoresSafeArea()
 
-            ScrollView {
-                VStack(spacing: 14) {
-                    headerView
+            VStack(spacing: 0) {
+                if showPreview {
+                    previewStage
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
+                } else {
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 14) {
+                            headerView
+                            statusListCard
 
-                    if controller.isAlignmentPreviewActive && !isRecordMode {
-                        alignmentPreviewCard
+                            if !controller.statusMessage.isEmpty {
+                                Text(controller.statusMessage)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(LumaPalette.statusRed)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(LumaPalette.bgErrorSurface)
+                                    .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusCard))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: LumaPalette.radiusCard)
+                                            .stroke(LumaPalette.borderError, lineWidth: 1)
+                                    )
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 14)
+                        .padding(.bottom, 8)
                     }
-
-                    telemetryCard
-                    deviceCodeCard
-
-                    if !controller.statusMessage.isEmpty {
-                        Text(controller.statusMessage)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(
-                                controller.statusMessage.contains("存储空间不足")
-                                    ? LumaPalette.redText
-                                    : LumaPalette.amberBorder
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    Spacer(minLength: 12)
-                    bottomControls
+                    .frame(maxHeight: .infinity)
                 }
-                .padding(18)
+
+                bottomDock
             }
 
             if let pending = controller.pendingBindRequest {
@@ -80,434 +147,575 @@ struct LumaDashboardView: View {
         }
     }
 
-    private var headerView: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Luma")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(LumaPalette.textPrimary)
+    // MARK: - Header (Luma + Top-Right Connection + Inline Device Code)
 
-                Text(subtitleText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(LumaPalette.textMuted)
+    private var headerView: some View {
+        let canReconnect = controller.isPaired && controller.connState != .connected
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center) {
+                Text("Luma")
+                    .font(.system(size: 30, weight: .semibold))
+                    .tracking(-0.9)
+                    .foregroundStyle(.white)
+
+                Spacer()
+
+                Button {
+                    if canReconnect {
+                        controller.connectSavedHost()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(connDotColor)
+                            .frame(width: 7, height: 7)
+                        Text(connTopText)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(connTextColor)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canReconnect)
             }
 
-            Spacer()
+            HStack(spacing: 8) {
+                Text("设备码")
+                    .font(.system(size: 13))
+                    .foregroundStyle(LumaPalette.textLabelCode)
 
-            Button {
-                if controller.isPaired && controller.connState != .connected {
-                    controller.connectSavedHost()
-                }
-            } label: {
-                Text(connectionBadgeText)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(controller.connState == .connected ? LumaPalette.greenText : LumaPalette.textMuted)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(controller.connState == .connected ? LumaPalette.greenBg : LumaPalette.idleBg)
+                Text(controller.deviceCodeFormatted.isEmpty ? "获取中..." : controller.deviceCodeFormatted)
+                    .font(.system(size: 13, weight: .medium))
+                    .monospacedDigit()
+                    .tracking(0.4)
+                    .foregroundStyle(
+                        controller.deviceCodeFormatted.isEmpty
+                            ? LumaPalette.textSubtle
+                            : LumaPalette.textSecondary
+                    )
+                    .lineLimit(1)
+
+                Button {
+                    controller.copyDeviceCodeToClipboard()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: controller.copiedFeedback ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(controller.copiedFeedback ? "已复制" : "复制")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundStyle(copyFgColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(controller.copiedFeedback ? LumaPalette.bgCopied : LumaPalette.bgCopy)
+                    .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusMini))
                     .overlay(
-                        Rectangle()
+                        RoundedRectangle(cornerRadius: LumaPalette.radiusMini)
                             .stroke(
-                                controller.connState == .connected ? LumaPalette.greenBorder : LumaPalette.secondaryBorder,
+                                controller.copiedFeedback ? LumaPalette.borderCopied : LumaPalette.borderCopy,
                                 lineWidth: 1
                             )
                     )
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.deviceCode.isEmpty)
+
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-            .disabled(!controller.isPaired || controller.connState == .connected)
         }
-        .padding(.top, 4)
+        .padding(.bottom, 4)
     }
 
-    private var alignmentPreviewCard: some View {
+    // MARK: - Unified Status List (5 Static Zero-Polling Rows + Collapsible Live Details)
+
+    private var statusListCard: some View {
+        VStack(spacing: 0) {
+            statusRow(
+                label: "运行状态",
+                value: runLabelText,
+                valueColor: runTextColor,
+                leadingDot: runDotColor
+            )
+            statusRow(
+                label: "网络通道",
+                value: neutralChannelText,
+                valueColor: LumaPalette.textPrimary
+            )
+            statusRow(
+                label: "电池电量",
+                value: "\(controller.batteryPercent)%",
+                valueColor: LumaPalette.textPrimary
+            )
+            statusRow(
+                label: "设备温度",
+                value: thermalText,
+                valueColor: thermalColor
+            )
+            statusRow(
+                label: "蓝牙音频",
+                value: controller.bluetoothAudio ? "已连接" : "未连接",
+                valueColor: controller.bluetoothAudio ? LumaPalette.textPrimary : LumaPalette.textSubtle
+            )
+
+            Button {
+                controller.toggleDetailsExpanded()
+            } label: {
+                HStack {
+                    Text("实时明细")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(LumaPalette.accentIndigo)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Text(controller.isDetailsExpanded ? "收起" : "点击展开")
+                            .font(.system(size: 13))
+                            .foregroundStyle(LumaPalette.textExpandHint)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LumaPalette.textExpandHint)
+                            .rotationEffect(.degrees(controller.isDetailsExpanded ? 180 : 0))
+                    }
+                }
+                .frame(minHeight: 46)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if controller.isDetailsExpanded {
+                dashedDivider
+                statusRow(
+                    label: "网络延迟",
+                    value: latencyText,
+                    valueColor: LumaPalette.textPrimary,
+                    minHeight: 41,
+                    dividerColor: LumaPalette.dividerSub
+                )
+                statusRow(
+                    label: "实测规格",
+                    value: specText,
+                    valueColor: LumaPalette.textPrimary,
+                    minHeight: 41,
+                    dividerColor: LumaPalette.dividerSub
+                )
+                statusRow(
+                    label: "缓冲队列",
+                    value: queueText,
+                    valueColor: LumaPalette.textPrimary,
+                    minHeight: 41,
+                    showDivider: false
+                )
+            }
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 2)
+        .background(LumaPalette.bgSurface)
+        .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusCard))
+        .overlay(
+            RoundedRectangle(cornerRadius: LumaPalette.radiusCard)
+                .stroke(LumaPalette.borderSubtle, lineWidth: 1)
+        )
+    }
+
+    private func statusRow(
+        label: String,
+        value: String,
+        valueColor: Color,
+        leadingDot: Color? = nil,
+        minHeight: CGFloat = 46,
+        dividerColor: Color = LumaPalette.dividerMain,
+        showDivider: Bool = true
+    ) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                Text(label)
+                    .font(.system(size: 14))
+                    .foregroundStyle(LumaPalette.textMuted)
+                Spacer()
+                HStack(spacing: 7) {
+                    if let leadingDot {
+                        Circle()
+                            .fill(leadingDot)
+                            .frame(width: 7, height: 7)
+                    }
+                    Text(value)
+                        .font(.system(size: 14, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(valueColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .frame(minHeight: minHeight)
+
+            if showDivider {
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+            }
+        }
+    }
+
+    private var dashedDivider: some View {
+        GeometryReader { geo in
+            Path { path in
+                path.move(to: CGPoint(x: 0, y: 0.5))
+                path.addLine(to: CGPoint(x: geo.size.width, y: 0.5))
+            }
+            .stroke(
+                LumaPalette.dividerDashed,
+                style: StrokeStyle(lineWidth: 1, dash: [4, 4])
+            )
+        }
+        .frame(height: 1)
+    }
+
+    // MARK: - Near-Full-Screen Preview Stage with Borderless 70% Bottom HUD
+
+    private var previewStage: some View {
         let isPortrait = (controller.activeRotation90 % 2) == 1
         let targetAspect: CGFloat = if controller.activeDisplayWidth > 0 && controller.activeDisplayHeight > 0 {
             min(2.8, max(0.35, CGFloat(controller.activeDisplayWidth) / CGFloat(controller.activeDisplayHeight)))
         } else {
             isPortrait ? (9.0 / 16.0) : (16.0 / 9.0)
         }
-        return ZStack {
-            LumaPalette.card
+
+        return GeometryReader { geo in
+            let containerAspect = geo.size.height > 0 ? (geo.size.width / geo.size.height) : 1.0
+            let fittedSize: CGSize = if targetAspect > containerAspect {
+                CGSize(width: geo.size.width, height: geo.size.width / targetAspect)
+            } else {
+                CGSize(width: geo.size.height * targetAspect, height: geo.size.height)
+            }
 
             ZStack {
-                if let session = controller.previewSession {
-                    CameraPreviewRepresentable(
-                        session: session,
-                        videoGravity: .resizeAspect,
-                        rotation90: controller.activeRotation90,
-                        mirrorH: controller.activeMirrorH
-                    )
-                } else {
-                    Color.black
-                }
+                LumaPalette.bgPreview
 
-                GeometryReader { geo in
-                    let cx = geo.size.width * 0.5
-                    let cy = geo.size.height * 0.5
-                    Path { p in
-                        p.move(to: CGPoint(x: cx - 22, y: cy))
-                        p.addLine(to: CGPoint(x: cx + 22, y: cy))
-                        p.move(to: CGPoint(x: cx, y: cy - 22))
-                        p.addLine(to: CGPoint(x: cx, y: cy + 22))
+                Group {
+                    if let session = controller.previewSession {
+                        CameraPreviewRepresentable(
+                            session: session,
+                            videoGravity: .resizeAspect,
+                            rotation90: controller.activeRotation90,
+                            mirrorH: controller.activeMirrorH
+                        )
+                    } else {
+                        Color.black
                     }
-                    .stroke(LumaPalette.accentCyan.opacity(0.7), lineWidth: 1.5)
                 }
-            }
-            .aspectRatio(targetAspect, contentMode: .fit)
-            .frame(maxHeight: 276)
-            .background(Color.black)
-            .overlay(Rectangle().stroke(LumaPalette.secondaryBorder, lineWidth: 1))
-            .padding(.vertical, 8)
+                .frame(width: fittedSize.width, height: fittedSize.height)
+                .background(Color.black)
 
-            VStack {
-                HStack {
+                // Subtle rule-of-thirds guides + centered crosshair
+                Canvas { ctx, size in
+                    let x1 = size.width / 3
+                    let x2 = size.width * 2 / 3
+                    let y1 = size.height / 3
+                    let y2 = size.height * 2 / 3
+                    var guides = Path()
+                    guides.move(to: CGPoint(x: x1, y: 0))
+                    guides.addLine(to: CGPoint(x: x1, y: size.height))
+                    guides.move(to: CGPoint(x: x2, y: 0))
+                    guides.addLine(to: CGPoint(x: x2, y: size.height))
+                    guides.move(to: CGPoint(x: 0, y: y1))
+                    guides.addLine(to: CGPoint(x: size.width, y: y1))
+                    guides.move(to: CGPoint(x: 0, y: y2))
+                    guides.addLine(to: CGPoint(x: size.width, y: y2))
+                    ctx.stroke(guides, with: .color(Color.white.opacity(0.05)), lineWidth: 1)
+
+                    let cx = size.width * 0.5
+                    let cy = size.height * 0.5
+                    var cross = Path()
+                    cross.move(to: CGPoint(x: cx - 24, y: cy))
+                    cross.addLine(to: CGPoint(x: cx + 24, y: cy))
+                    cross.move(to: CGPoint(x: cx, y: cy - 24))
+                    cross.addLine(to: CGPoint(x: cx, y: cy + 24))
+                    ctx.stroke(cross, with: .color(LumaPalette.accentIndigo.opacity(0.65)), lineWidth: 1)
+                }
+                .allowsHitTesting(false)
+
+                // Borderless translucent 70% white real-time rows at bottom (space-between)
+                VStack {
                     Spacer()
-                    Button("关闭") {
-                        controller.closeAlignmentPreview()
+                    VStack(spacing: 5) {
+                        previewOverlayRow(label: "网络延迟", value: latencyText)
+                        previewOverlayRow(label: "实测规格", value: specText)
+                        previewOverlayRow(label: "缓冲队列", value: queueText)
                     }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(LumaPalette.textPrimary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.75))
-                    .overlay(Rectangle().stroke(LumaPalette.secondaryBorder, lineWidth: 1))
-                    .padding(8)
+                    .padding(.horizontal, 15)
+                    .padding(.bottom, 12)
                 }
-                Spacer()
-                HStack {
-                    Text("真实画幅对位 · 30s 自动关闭")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(LumaPalette.accentCyan)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.75))
-                        .padding(8)
-                    Spacer()
-                }
+                .allowsHitTesting(false)
             }
         }
-        .frame(maxWidth: .infinity)
-        .overlay(Rectangle().stroke(LumaPalette.accentCyan, lineWidth: 1))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusCard))
+        .overlay(
+            RoundedRectangle(cornerRadius: LumaPalette.radiusCard)
+                .stroke(LumaPalette.borderPreview, lineWidth: 1)
+        )
         .contentShape(Rectangle())
         .onTapGesture {
             controller.resetAlignmentTimer()
         }
     }
 
-    private var telemetryCard: some View {
-        VStack(spacing: 10) {
-            telemetryRow(
-                label: "工作模式",
-                value: modeLabelText,
-                valueColor: modeLabelColor
-            )
-            telemetryRow(
-                label: "传输链路",
-                value: linkLabelText,
-                valueColor: LumaPalette.textPrimary
-            )
-            telemetryRow(
-                label: "实测编码",
-                value: encoderLabelText,
-                valueColor: LumaPalette.textPrimary
-            )
-            telemetryRow(
-                label: "设备健康",
-                value: healthLabelText,
-                valueColor: (controller.thermalState == .hot || controller.cameraHealthCode != "ok")
-                    ? LumaPalette.amberBorder
-                    : LumaPalette.textPrimary
-            )
-            telemetryRow(
-                label: "断点续传缓存",
-                value: {
-                    let ramMb = controller.ramBufferBytes / (1024 * 1024)
-                    let isRecordOrDrain = isRecordMode || controller.unackedFrames > 0
-                    let capMb: UInt64 = isRecordOrDrain ? 16 : 4
-                    if controller.unackedFrames == 0 && ramMb == 0 {
-                        return isRecordMode
-                            ? "0 帧待传 (0 / 16 MB · 磁盘续传)"
-                            : "空闲 (0 / \(capMb) MB · 0 闪存写)"
-                    }
-                    if isRecordOrDrain {
-                        return "待传 \(controller.unackedFrames) 帧 (\(ramMb) / 16 MB · 磁盘续传)"
-                    }
-                    return "实时队列 (\(ramMb) / 4 MB · 0 闪存写)"
-                }(),
-                valueColor: LumaPalette.textMuted
-            )
-        }
-        .padding(14)
-        .background(LumaPalette.card)
-        .overlay(Rectangle().stroke(LumaPalette.border, lineWidth: 1))
-    }
-
-    private func telemetryRow(label: String, value: String, valueColor: Color) -> some View {
-        HStack {
+    private func previewOverlayRow(label: String, value: String) -> some View {
+        HStack(spacing: 14) {
             Text(label)
-                .font(.system(size: 12))
-                .foregroundStyle(LumaPalette.textMuted)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(Color.white.opacity(0.70))
+                .shadow(color: Color.black.opacity(0.92), radius: 3, x: 0, y: 1)
             Spacer()
             Text(value)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(valueColor)
-                .multilineTextAlignment(.trailing)
+                .font(.system(size: 13, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Color.white.opacity(0.70))
+                .shadow(color: Color.black.opacity(0.92), radius: 3, x: 0, y: 1)
+                .lineLimit(1)
         }
     }
 
-    private var deviceCodeCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("本机设备码")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(LumaPalette.textPrimary)
-                Spacer()
-                Text(controller.isPaired ? "已锁定当前绑定电脑" : "国内加速中继待命中")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(controller.isPaired ? LumaPalette.greenText : LumaPalette.cyanText)
-            }
+    // MARK: - Pinned Bottom 2-Button Dock (预览 / 息屏)
 
-            HStack(spacing: 8) {
-                Group {
-                    if !controller.deviceCodeFormatted.isEmpty {
-                        Text(controller.deviceCodeFormatted)
-                            .font(.system(size: 18, weight: .bold, design: .monospaced))
-                            .foregroundStyle(LumaPalette.accentCyan)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    } else {
-                        Text("正在获取设备码...")
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(LumaPalette.textMuted)
-                            .lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 42, maxHeight: 42, alignment: .leading)
-                .padding(.horizontal, 12)
-                .background(LumaPalette.input)
-                .overlay(Rectangle().stroke(LumaPalette.border, lineWidth: 1))
-
-                Button {
-                    controller.copyDeviceCodeToClipboard()
-                } label: {
-                    Text(controller.copiedFeedback ? "已复制" : "复制")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(
-                            controller.copiedFeedback
-                                ? LumaPalette.greenText
-                                : (controller.deviceCode.isEmpty ? LumaPalette.textMuted.opacity(0.6) : .white)
-                        )
-                        .frame(width: 78, height: 42)
-                        .background(
-                            controller.copiedFeedback
-                                ? LumaPalette.greenBg
-                                : (controller.deviceCode.isEmpty ? LumaPalette.secondaryBtn : LumaPalette.primaryBtn)
-                        )
-                        .overlay(
-                            Rectangle().stroke(
-                                controller.copiedFeedback
-                                    ? LumaPalette.greenBorder
-                                    : (controller.deviceCode.isEmpty ? LumaPalette.secondaryBorder : LumaPalette.primaryBorder),
-                                lineWidth: 1
-                            )
-                        )
-                }
-                .disabled(controller.deviceCode.isEmpty)
-            }
-
+    private var bottomDock: some View {
+        let hPad: CGFloat = showPreview ? 14 : 18
+        return HStack(spacing: 10) {
             Button {
                 controller.toggleAlignmentPreview()
             } label: {
-                Text(isRecordMode ? "录制中已关预览" : "辅助对位预览")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isRecordMode ? LumaPalette.textMuted.opacity(0.6) : LumaPalette.textPrimary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 40)
-                    .background(controller.isAlignmentPreviewActive ? LumaPalette.activeBtn : LumaPalette.secondaryBtn)
-                    .overlay(Rectangle().stroke(LumaPalette.secondaryBorder, lineWidth: 1))
+                HStack(spacing: 7) {
+                    Image(systemName: "eye")
+                        .font(.system(size: 14, weight: .medium))
+                    Text(showPreview ? "关闭预览" : "预览")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .foregroundStyle(showPreview ? LumaPalette.accentBtnFg : LumaPalette.textBtnSecondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 46)
+                .background(showPreview ? LumaPalette.bgPreviewActive : LumaPalette.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
+                .overlay(
+                    RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
+                        .stroke(
+                            showPreview ? LumaPalette.borderPreviewActive : LumaPalette.borderControl,
+                            lineWidth: 1
+                        )
+                )
             }
-            .disabled(isRecordMode)
+            .buttonStyle(.plain)
+            .opacity(isSyncing ? 0.36 : 1.0)
+            .disabled(isSyncing)
+
+            Button {
+                controller.enterBlackout()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "moon")
+                        .font(.system(size: 14, weight: .medium))
+                    Text("息屏")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .foregroundStyle(LumaPalette.accentBtnFg)
+                .frame(maxWidth: .infinity)
+                .frame(height: 46)
+                .background(LumaPalette.accentBtnBg)
+                .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
+                .overlay(
+                    RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
+                        .stroke(LumaPalette.accentBtnBorder, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
         }
-        .padding(14)
-        .background(LumaPalette.card)
-        .overlay(Rectangle().stroke(LumaPalette.border, lineWidth: 1))
+        .padding(.horizontal, hPad)
+        .padding(.top, 8)
+        .padding(.bottom, 16)
     }
+
+    // MARK: - Simplified Bind Confirmation Modal
 
     private func bindConfirmOverlay(_ req: PendingBindRequestUi) -> some View {
         ZStack {
-            Color.black.opacity(0.72).ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 12) {
-                Text("电脑请求绑定此手机")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(LumaPalette.textPrimary)
+            Color.black.opacity(0.78).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                Text("请求绑定")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
 
-                VStack(spacing: 6) {
-                    telemetryRow(label: "请求电脑", value: req.hostName, valueColor: LumaPalette.textPrimary)
-                    telemetryRow(label: "确认剩余", value: "\(req.remainingSec) 秒", valueColor: LumaPalette.amberBorder)
+                VStack(spacing: 8) {
+                    bindKvRow(label: "请求终端", value: req.hostName, valueColor: LumaPalette.textPrimary)
+                    bindKvRow(label: "剩余时间", value: "\(req.remainingSec) 秒", valueColor: LumaPalette.statusAmber)
                 }
-                .padding(12)
-                .background(LumaPalette.input)
-                .overlay(Rectangle().stroke(LumaPalette.border, lineWidth: 1))
-
-                Text("允许绑定后，该电脑将可连接并控制此手机的相机采集；后续重连将自动静默完成。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(LumaPalette.textMuted)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(LumaPalette.bgModalKv)
+                .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
+                .overlay(
+                    RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
+                        .stroke(LumaPalette.borderModalKv, lineWidth: 1)
+                )
 
                 HStack(spacing: 10) {
                     Button {
                         controller.respondToBindRequest(requestId: req.requestId, accept: false)
                     } label: {
                         Text("拒绝")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(LumaPalette.redText)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(LumaPalette.textReject)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 40)
-                            .background(LumaPalette.unpairBg)
-                            .overlay(Rectangle().stroke(LumaPalette.unpairBorder, lineWidth: 1))
+                            .frame(height: 42)
+                            .background(LumaPalette.bgReject)
+                            .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
+                                    .stroke(LumaPalette.borderModal, lineWidth: 1)
+                            )
                     }
+                    .buttonStyle(.plain)
 
                     Button {
                         controller.respondToBindRequest(requestId: req.requestId, accept: true)
                     } label: {
-                        Text("允许绑定")
-                            .font(.system(size: 13, weight: .semibold))
+                        Text("允许")
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 40)
-                            .background(LumaPalette.primaryBtn)
-                            .overlay(Rectangle().stroke(LumaPalette.primaryBorder, lineWidth: 1))
+                            .frame(height: 42)
+                            .background(LumaPalette.allowBg)
+                            .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
+                                    .stroke(LumaPalette.allowBorder, lineWidth: 1)
+                            )
                     }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(18)
-            .background(LumaPalette.card)
-            .overlay(Rectangle().stroke(LumaPalette.primaryBorder, lineWidth: 1))
-            .padding(.horizontal, 24)
+            .background(LumaPalette.bgModal)
+            .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusModal))
+            .overlay(
+                RoundedRectangle(cornerRadius: LumaPalette.radiusModal)
+                    .stroke(LumaPalette.borderModal, lineWidth: 1)
+            )
+            .padding(.horizontal, 22)
         }
     }
 
-    private var bottomControls: some View {
-        VStack(spacing: 8) {
-            Button {
-                controller.enterBlackout()
-            } label: {
-                Label("进入纯黑省电待命 (0mW 防烧屏)", systemImage: "moon.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(LumaPalette.cyanText)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 40)
-                    .background(LumaPalette.secondaryBtn)
-                    .overlay(Rectangle().stroke(LumaPalette.secondaryBorder, lineWidth: 1))
-            }
-
-            Button {
-                controller.handleUnpairTap()
-            } label: {
-                Text(unpairButtonTitle)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(unpairForegroundColor)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 36)
-                    .background(controller.unpairConfirmPending ? LumaPalette.amberBtn : LumaPalette.unpairBg)
-                    .overlay(Rectangle().stroke(unpairBorderColor, lineWidth: 1))
-            }
-            .disabled(isRecordMode || !isConnectedOrPaired)
+    private func bindKvRow(label: String, value: String, valueColor: Color) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 14))
+                .foregroundStyle(LumaPalette.textMuted)
+            Spacer()
+            Text(value)
+                .font(.system(size: 14, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
         }
     }
 
-    // MARK: - Formatted Display Strings
+    // MARK: - Display Mapping
 
-    private var subtitleText: String {
-        if controller.isPaired {
-            return "已绑定电脑 · 自动重连待命"
-        }
-        return "未绑定 · 复制设备码在电脑端发起绑定"
-    }
-
-    private var connectionBadgeText: String {
+    private var connTopText: String {
         switch controller.connState {
-        case .connected: return "● 已连接"
-        case .connecting: return "● 连接中"
-        case .reconnecting: return "● 重连中"
-        case .idle, .unpaired: return "○ 待命"
+        case .connected: return "已连接"
+        case .connecting: return "连接中"
+        case .reconnecting: return "重连中"
+        case .idle, .unpaired: return controller.isPaired ? "未连接 · 重连" : "未连接"
         }
     }
 
-    private var modeLabelText: String {
+    private var connDotColor: Color {
+        switch controller.connState {
+        case .connected: return LumaPalette.dotGreen
+        case .connecting, .reconnecting: return LumaPalette.dotAmber
+        case .idle, .unpaired: return LumaPalette.dotMuted
+        }
+    }
+
+    private var connTextColor: Color {
+        switch controller.connState {
+        case .connected: return LumaPalette.statusGreen
+        case .connecting, .reconnecting: return LumaPalette.statusAmber
+        case .idle, .unpaired: return LumaPalette.textSubtle
+        }
+    }
+
+    private var copyFgColor: Color {
+        if controller.copiedFeedback { return LumaPalette.statusGreen }
+        return controller.deviceCode.isEmpty ? LumaPalette.textSubtle : LumaPalette.accentIndigo
+    }
+
+    private var runLabelText: String {
         switch controller.activeCaptureMode {
-        case .record:
-            return "● RECORD 录制中 (E#\(controller.epoch))"
-        case .live:
-            return "● LIVE 省电预览"
-        case .standby:
-            return "IDLE 待命"
+        case .record: return "同步中"
+        case .live: return "运行中"
+        case .standby: return "待命"
         }
     }
 
-    private var modeLabelColor: Color {
+    private var runDotColor: Color {
         switch controller.activeCaptureMode {
-        case .record: return LumaPalette.redText
-        case .live: return LumaPalette.greenText
-        case .standby: return LumaPalette.textMuted
+        case .record: return LumaPalette.dotAmber
+        case .live: return LumaPalette.dotGreen
+        case .standby: return LumaPalette.dotMuted
         }
     }
 
-    private var linkLabelText: String {
-        if controller.pathKind == .disconnected {
-            return "未连接"
+    private var runTextColor: Color {
+        switch controller.activeCaptureMode {
+        case .record: return LumaPalette.statusAmber
+        case .live: return LumaPalette.statusGreen
+        case .standby: return LumaPalette.textSubtle
         }
-        let rttPart = controller.srttUs > 0
-            ? String(format: " · %.1f ms", Double(controller.srttUs) / 1000.0)
-            : ""
-        let label = formatLinkLabel(networkKind: controller.networkKind, pathKind: controller.pathKind)
-        return "\(label)\(rttPart)"
     }
 
-    private var encoderLabelText: String {
-        if controller.activeCaptureMode == .standby || controller.activeResolutionLabel.isEmpty {
-            return "编码器休眠"
-        }
-        let fpsVal = controller.actualFpsX10 > 0
-            ? Double(controller.actualFpsX10) / 10.0
-            : Double(controller.nominalFps)
-        let mbps = String(format: "%.1fM", Double(controller.bitrateBps) / 1_000_000.0)
-        return String(format: "%@ @ %.1f fps (%@)", controller.activeResolutionLabel, fpsVal, mbps)
-    }
-
-    private var healthLabelText: String {
-        let thermalStr: String
+    private var thermalText: String {
         switch controller.thermalState {
-        case .nominal: thermalStr = "正常"
-        case .warm: thermalStr = "温热"
-        case .hot: thermalStr = "过热"
+        case .nominal: return "正常"
+        case .warm: return "温热"
+        case .hot: return "过热"
         }
-        let btStr = controller.bluetoothAudio ? "已连" : "未连"
-        let camSuffix = controller.cameraHealthCode == "ok" ? "" : " · \(controller.cameraHealthCode)"
-        return "电量 \(controller.batteryPercent)% · 温度 \(thermalStr) · 蓝牙 \(btStr)\(camSuffix)"
     }
 
-    private var unpairButtonTitle: String {
-        if isRecordMode {
-            return "录制进行中已锁定解绑"
+    private var thermalColor: Color {
+        switch controller.thermalState {
+        case .nominal: return LumaPalette.textPrimary
+        case .warm: return LumaPalette.statusAmber
+        case .hot: return LumaPalette.statusRed
         }
-        if controller.unpairConfirmPending {
-            return "再次点击确认解除配对 (3s)"
-        }
-        return "解除配对"
     }
 
-    private var unpairForegroundColor: Color {
-        if isRecordMode || !isConnectedOrPaired {
-            return LumaPalette.textMuted.opacity(0.6)
+    private var neutralChannelText: String {
+        guard controller.pathKind != .disconnected else { return "未接入" }
+        let effectiveNet: MobileNetworkKind
+        if controller.pathKind == .lan,
+           controller.networkKind == .cellular5g || controller.networkKind == .cellular4g || controller.networkKind == .cellular3g {
+            effectiveNet = .wifi
+        } else {
+            effectiveNet = controller.networkKind
         }
-        return controller.unpairConfirmPending ? .white : LumaPalette.redText
-    }
-
-    private var unpairBorderColor: Color {
-        if isRecordMode || !isConnectedOrPaired {
-            return LumaPalette.unpairLockedBorder
+        let netLabel: String
+        switch effectiveNet {
+        case .wifi: netLabel = "Wi-Fi"
+        case .ethernet: netLabel = "有线"
+        case .cellular5g: netLabel = "5G"
+        case .cellular4g: netLabel = "4G"
+        case .cellular3g: netLabel = "3G"
+        case .unknown: netLabel = ""
         }
-        return controller.unpairConfirmPending ? LumaPalette.amberBorder : LumaPalette.unpairBorder
+        let suffix: String
+        switch controller.pathKind {
+        case .lan: suffix = "局域网"
+        case .directP2p: suffix = "直连"
+        case .irohRelay, .udpRelay: suffix = "中继"
+        case .disconnected: return "未接入"
+        }
+        if netLabel.isEmpty { return "\(suffix)通道" }
+        if netLabel == "Wi-Fi" { return "\(netLabel) \(suffix)" }
+        return "\(netLabel)\(suffix)"
     }
 }
 

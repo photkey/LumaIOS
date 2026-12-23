@@ -86,10 +86,6 @@ impl LumaMobileClient {
         self.runner.connect_saved_host()
     }
 
-    pub fn unpair(&self) -> Result<(), ClientError> {
-        self.runner.unpair()
-    }
-
     pub fn begin_track(&self, params: TrackBeginParams) -> Result<(), ClientError> {
         self.runner.begin_track(params)
     }

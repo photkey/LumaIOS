@@ -59,9 +59,9 @@ final class LumaController {
     var copiedFeedback: Bool = false
     var pendingBindRequest: PendingBindRequestUi?
     var statusMessage: String = ""
+    var isDetailsExpanded: Bool = false
     var isAlignmentPreviewActive: Bool = false
     var isBlackoutActive: Bool = false
-    var unpairConfirmPending: Bool = false
 
     private var client: LumaMobileClient?
     private var captureEngine: CaptureEngine?
@@ -72,7 +72,6 @@ final class LumaController {
     private var alignmentTimerTask: Task<Void, Never>?
     private var bindCountdownTask: Task<Void, Never>?
     private var copiedResetTask: Task<Void, Never>?
-    private var unpairResetTask: Task<Void, Never>?
     private var memoryPressureResetTask: Task<Void, Never>?
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var savedScreenBrightness: CGFloat?
@@ -112,14 +111,24 @@ final class LumaController {
 
             let engine = CaptureEngine(
                 client: mobileClient,
-                bluetoothAudio: bluetoothAudio
-            ) { [weak self] refreshedCaps in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.currentCapabilities = refreshedCaps
-                    self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: refreshedCaps)
+                bluetoothAudio: bluetoothAudio,
+                onCapabilitiesRefreshed: { [weak self] refreshedCaps in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.currentCapabilities = refreshedCaps
+                        self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: refreshedCaps)
+                    }
+                },
+                onHealthChanged: { [weak self] nextHealthCode in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.cameraHealthCode = nextHealthCode
+                            self.pushHealthToClient(healthCode: nextHealthCode)
+                        }
+                    }
                 }
-            }
+            )
             self.captureEngine = engine
             pushHealthToClient()
             let caps = engine.capabilities(bluetoothAudio: bluetoothAudio)
@@ -151,7 +160,7 @@ final class LumaController {
                 } catch {
                     await MainActor.run {
                         guard let self else { return }
-                        self.statusMessage = "连接服务启动失败: \(error.localizedDescription)"
+                        self.statusMessage = "服务启动失败: \(error.localizedDescription)"
                     }
                 }
             }
@@ -160,7 +169,7 @@ final class LumaController {
         }
 
         setupLifecycleObservers()
-        startTelemetryLoop()
+        syncTelemetryLoop()
     }
 
     func shutdown() {
@@ -174,8 +183,6 @@ final class LumaController {
         bindCountdownTask = nil
         copiedResetTask?.cancel()
         copiedResetTask = nil
-        unpairResetTask?.cancel()
-        unpairResetTask = nil
         memoryPressureResetTask?.cancel()
         memoryPressureResetTask = nil
         endDrainBackgroundTask()
@@ -196,7 +203,7 @@ final class LumaController {
         copiedFeedback = true
         copiedResetTask?.cancel()
         copiedResetTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .milliseconds(1800))
             guard !Task.isCancelled else { return }
             self?.copiedFeedback = false
         }
@@ -210,12 +217,12 @@ final class LumaController {
                 try client.respondBindRequest(requestId: requestId, accept: accept)
                 await MainActor.run {
                     guard let self else { return }
-                    self.statusMessage = accept ? "" : "已拒绝绑定请求"
+                    self.statusMessage = ""
                 }
             } catch {
                 await MainActor.run {
                     guard let self else { return }
-                    self.statusMessage = "响应绑定请求失败: \(error.localizedDescription)"
+                    self.statusMessage = "绑定响应失败: \(error.localizedDescription)"
                 }
             }
         }
@@ -225,7 +232,7 @@ final class LumaController {
         guard let client, let engine = captureEngine, client.isPaired() else { return }
         if connState != .connected {
             connState = .connecting
-            statusMessage = "正在重连已绑定电脑..."
+            statusMessage = ""
         }
         let caps = engine.capabilities(bluetoothAudio: bluetoothAudio)
         currentCapabilities = caps
@@ -244,9 +251,22 @@ final class LumaController {
                 await MainActor.run {
                     guard let self else { return }
                     self.connState = .reconnecting
-                    self.statusMessage = "等待主机上线: \(error.localizedDescription)"
+                    self.statusMessage = "重连失败: \(error.localizedDescription)"
                 }
             }
+        }
+    }
+
+    func toggleDetailsExpanded() {
+        isDetailsExpanded.toggle()
+        syncTelemetryLoop()
+        if shouldPollIosUiTelemetry(
+            isInBackground: isInBackground,
+            isBlackoutActive: isBlackoutActive,
+            isDetailsExpanded: isDetailsExpanded,
+            isAlignmentPreviewActive: isAlignmentPreviewActive
+        ) {
+            refreshTelemetryOnce()
         }
     }
 
@@ -261,6 +281,8 @@ final class LumaController {
             isAlignmentPreviewActive = true
             resetAlignmentTimer()
             syncEffectiveCapturePipeline()
+            syncTelemetryLoop()
+            refreshTelemetryOnce()
         }
     }
 
@@ -270,6 +292,7 @@ final class LumaController {
         if isAlignmentPreviewActive {
             isAlignmentPreviewActive = false
             syncEffectiveCapturePipeline()
+            syncTelemetryLoop()
         }
     }
 
@@ -292,6 +315,7 @@ final class LumaController {
             screen.brightness = 0.01
         }
         isBlackoutActive = true
+        syncTelemetryLoop()
     }
 
     func exitBlackout() {
@@ -300,49 +324,14 @@ final class LumaController {
             savedScreenBrightness = nil
         }
         isBlackoutActive = false
-        refreshTelemetryOnce()
-    }
-
-    func handleUnpairTap() {
-        guard activeCaptureMode != .record else { return }
-        if !unpairConfirmPending {
-            unpairConfirmPending = true
-            unpairResetTask?.cancel()
-            unpairResetTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled else { return }
-                self?.unpairConfirmPending = false
-            }
-            return
-        }
-
-        unpairResetTask?.cancel()
-        unpairResetTask = nil
-        unpairConfirmPending = false
-
-        guard let client else { return }
-        Task.detached(priority: .userInitiated) { [weak self] in
-            do {
-                try client.unpair()
-                let stillPaired = client.isPaired()
-                await MainActor.run {
-                    guard let self else { return }
-                    if !stillPaired && self.isPaired {
-                        self.resetToUnpairedState(message: "")
-                    }
-                }
-            } catch {
-                let stillPaired = client.isPaired()
-                await MainActor.run {
-                    guard let self else { return }
-                    let msg = "解除配对失败: \(error.localizedDescription)"
-                    if !stillPaired && self.isPaired {
-                        self.resetToUnpairedState(message: msg)
-                    } else {
-                        self.statusMessage = msg
-                    }
-                }
-            }
+        syncTelemetryLoop()
+        if shouldPollIosUiTelemetry(
+            isInBackground: isInBackground,
+            isBlackoutActive: false,
+            isDetailsExpanded: isDetailsExpanded,
+            isAlignmentPreviewActive: isAlignmentPreviewActive
+        ) {
+            refreshTelemetryOnce()
         }
     }
 
@@ -362,6 +351,7 @@ final class LumaController {
         statusMessage = message
         syncEffectiveCapturePipeline()
         syncCellularHotStandbyGating()
+        syncTelemetryLoop()
     }
 
     private func startBindCountdown(requestId: UInt64, hostName: String, timeoutSec: UInt32) {
@@ -473,14 +463,13 @@ final class LumaController {
                     statusMessage = ""
                 }
                 closeAlignmentPreview()
-                unpairConfirmPending = false
-                unpairResetTask?.cancel()
             } else if previousMode == .record {
                 // Hold 5G drain until CaptureEngine finishes exiting .record and unackedFrames == 0.
                 postStopDraining = (isPaired && connState != .unpaired)
             }
             syncEffectiveCapturePipeline()
             syncCellularHotStandbyGating()
+            syncTelemetryLoop()
 
         case let .applyMediaSelection(selection):
             if var caps = currentCapabilities {
@@ -513,10 +502,9 @@ final class LumaController {
         case let .bindRequestCancelled(requestId, _):
             clearBindCountdown(requestId: requestId)
 
-        case let .unpaired(reason):
+        case .unpaired:
             postStopDraining = false
-            let msg = (reason.isEmpty || reason == "local_unpair") ? "" : "已解绑: \(reason)"
-            resetToUnpairedState(message: msg)
+            resetToUnpairedState(message: "")
 
         case let .storageFull(fullEpoch):
             guard hostRequestedMode == .record && (fullEpoch == epoch || fullEpoch == 0) else {
@@ -527,7 +515,8 @@ final class LumaController {
             syncEffectiveCapturePipeline()
             postStopDraining = (isPaired && connState != .unpaired)
             syncCellularHotStandbyGating()
-            statusMessage = "存储空间不足 (<512MB)，已停止录制 (E#\(fullEpoch))"
+            syncTelemetryLoop()
+            statusMessage = "存储空间不足 (<512MB)，已自动切回待命"
         }
     }
 
@@ -580,13 +569,27 @@ final class LumaController {
         }
     }
 
-    private func startTelemetryLoop() {
-        telemetryTask?.cancel()
+    private func syncTelemetryLoop() {
+        let shouldRun = shouldRunIosTelemetryTask(
+            isInBackground: isInBackground,
+            isBlackoutActive: isBlackoutActive,
+            isDetailsExpanded: isDetailsExpanded,
+            isAlignmentPreviewActive: isAlignmentPreviewActive,
+            postStopDraining: postStopDraining,
+            hasDrainBackgroundTask: backgroundTaskId != .invalid
+        )
+        if !shouldRun {
+            telemetryTask?.cancel()
+            telemetryTask = nil
+            return
+        }
+        guard telemetryTask == nil else { return }
         telemetryTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                let intervalMs: Int = (self?.postStopDraining == true) ? 500 : 1000
+                try? await Task.sleep(for: .milliseconds(intervalMs))
                 guard !Task.isCancelled, let self else { break }
-                self.pollTelemetryAndHealth()
+                self.pollTelemetryTick()
             }
         }
     }
@@ -613,21 +616,18 @@ final class LumaController {
         syncCellularHotStandbyGating()
     }
 
-    private func pollTelemetryAndHealth() {
+    private func pollTelemetryTick() {
         guard let client else { return }
 
-        let healthCode = captureEngine?.currentHealthCode ?? "ok"
-        if healthCode != lastReportedHealthCode {
-            lastReportedHealthCode = healthCode
-            if !isBlackoutActive && !isInBackground {
-                cameraHealthCode = healthCode
-            }
-            pushHealthToClient(healthCode: healthCode)
-        }
+        let wantUi = shouldPollIosUiTelemetry(
+            isInBackground: isInBackground,
+            isBlackoutActive: isBlackoutActive,
+            isDetailsExpanded: isDetailsExpanded,
+            isAlignmentPreviewActive: isAlignmentPreviewActive
+        )
 
-        // True zero-UI-refresh during OLED Blackout or Background.
-        if isBlackoutActive || isInBackground {
-            if isInBackground || postStopDraining || backgroundTaskId != .invalid {
+        if !wantUi {
+            if postStopDraining || backgroundTaskId != .invalid {
                 let snap = client.getTelemetry()
                 let pipelineRecording = captureEngine?.isRecordingPipelineActive ?? false
                 if snap.unackedFrames == 0 && activeCaptureMode != .record && !pipelineRecording {
@@ -638,13 +638,15 @@ final class LumaController {
                 }
                 syncCellularHotStandbyGating()
             }
+            syncTelemetryLoop()
             return
         }
 
-        if cameraHealthCode != healthCode {
-            cameraHealthCode = healthCode
-        }
         refreshTelemetryOnce()
+        if !postStopDraining && backgroundTaskId != .invalid {
+            endDrainBackgroundTask()
+        }
+        syncTelemetryLoop()
     }
 
     private func pushHealthToClient(healthCode: String? = nil) {
@@ -727,6 +729,7 @@ final class LumaController {
                 if pending > 0 || self.activeCaptureMode == .record {
                     self.beginDrainBackgroundTask()
                 }
+                self.syncTelemetryLoop()
             }
         }
 
@@ -744,7 +747,15 @@ final class LumaController {
                 self.client?.setMemoryPressure(underPressure: false)
                 self.captureEngine?.recoverIfNeeded()
                 self.refreshLocalHealthMetrics()
-                self.refreshTelemetryOnce()
+                self.syncTelemetryLoop()
+                if shouldPollIosUiTelemetry(
+                    isInBackground: false,
+                    isBlackoutActive: self.isBlackoutActive,
+                    isDetailsExpanded: self.isDetailsExpanded,
+                    isAlignmentPreviewActive: self.isAlignmentPreviewActive
+                ) {
+                    self.refreshTelemetryOnce()
+                }
             }
         }
 

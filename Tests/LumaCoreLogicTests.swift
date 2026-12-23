@@ -690,9 +690,9 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertNil(parseUdpRelayHostPort("2001:db8::1:39411"))
     }
 
-    func testReduceIosConnectionChangedKeepsUnpairEnabledDuringPostBindReconnect() {
+    func testReduceIosConnectionChangedPreservesPairedStateDuringPostBindReconnect() {
         // 1. Right after accepting bind, even before .connected succeeds, .connecting/.reconnecting
-        //    must keep isPaired == true so the user is never locked out of unpairing.
+        //    must keep isPaired == true so reconnect controls stay consistent.
         let postBindConnecting = reduceIosConnectionChanged(
             phase: .connecting,
             previousHostId: "",
@@ -781,6 +781,90 @@ final class LumaCoreLogicTests: XCTestCase {
                 invalidateClientTrack: true,
                 clearNormalStatusMessage: false
             )
+        )
+    }
+
+    func testIosZeroPollingTelemetryPolicyAndDisplayFormatters() {
+        // Collapsed & no preview -> zero UI polling
+        XCTAssertFalse(shouldPollIosUiTelemetry(
+            isInBackground: false, isBlackoutActive: false,
+            isDetailsExpanded: false, isAlignmentPreviewActive: false
+        ))
+        // Expanded details or active preview -> UI polling active
+        XCTAssertTrue(shouldPollIosUiTelemetry(
+            isInBackground: false, isBlackoutActive: false,
+            isDetailsExpanded: true, isAlignmentPreviewActive: false
+        ))
+        XCTAssertTrue(shouldPollIosUiTelemetry(
+            isInBackground: false, isBlackoutActive: false,
+            isDetailsExpanded: false, isAlignmentPreviewActive: true
+        ))
+        // Blackout or background stops UI polling even if details expanded
+        XCTAssertFalse(shouldPollIosUiTelemetry(
+            isInBackground: false, isBlackoutActive: true,
+            isDetailsExpanded: true, isAlignmentPreviewActive: true
+        ))
+        XCTAssertFalse(shouldPollIosUiTelemetry(
+            isInBackground: true, isBlackoutActive: false,
+            isDetailsExpanded: true, isAlignmentPreviewActive: true
+        ))
+        // Telemetry task still runs in background while draining post-stop buffer
+        XCTAssertTrue(shouldRunIosTelemetryTask(
+            isInBackground: true, isBlackoutActive: false,
+            isDetailsExpanded: false, isAlignmentPreviewActive: false,
+            postStopDraining: true, hasDrainBackgroundTask: false
+        ))
+        XCTAssertFalse(shouldRunIosTelemetryTask(
+            isInBackground: false, isBlackoutActive: false,
+            isDetailsExpanded: false, isAlignmentPreviewActive: false,
+            postStopDraining: false, hasDrainBackgroundTask: false
+        ))
+
+        // Display formatters match Carbon Slate specification
+        XCTAssertEqual(formatIosLatencyText(isDisconnected: true, srttUs: 2_800), "--")
+        XCTAssertEqual(formatIosLatencyText(isDisconnected: false, srttUs: 0), "--")
+        XCTAssertEqual(formatIosLatencyText(isDisconnected: false, srttUs: 2_800), "2.8 ms")
+
+        XCTAssertEqual(
+            formatIosSpecText(
+                activeResolutionLabel: "", activeCaptureMode: .standby,
+                isAlignmentPreviewActive: false, actualFpsX10: 0, nominalFps: 0, bitrateBps: 0
+            ),
+            "休眠中"
+        )
+        XCTAssertEqual(
+            formatIosSpecText(
+                activeResolutionLabel: "720×960", activeCaptureMode: .live,
+                isAlignmentPreviewActive: false, actualFpsX10: 300, nominalFps: 30, bitrateBps: 2_400_000
+            ),
+            "720×960 · 30fps · 2.4M"
+        )
+        XCTAssertEqual(
+            formatIosSpecText(
+                activeResolutionLabel: "1080×1440", activeCaptureMode: .record,
+                isAlignmentPreviewActive: false, actualFpsX10: 1200, nominalFps: 120, bitrateBps: 12_000_000
+            ),
+            "1080×1440 · 120fps · 12.0M"
+        )
+        XCTAssertEqual(
+            formatIosSpecText(
+                activeResolutionLabel: "960×1280", activeCaptureMode: .standby,
+                isAlignmentPreviewActive: true, actualFpsX10: 0, nominalFps: 30, bitrateBps: 0
+            ),
+            "960×1280 · 30fps"
+        )
+
+        XCTAssertEqual(
+            formatIosQueueText(activeCaptureMode: .standby, unackedFrames: 0, ramBufferBytes: 0),
+            "空闲 · 0 / 4 MB"
+        )
+        XCTAssertEqual(
+            formatIosQueueText(activeCaptureMode: .live, unackedFrames: 0, ramBufferBytes: 0),
+            "0 帧 · 0 / 4 MB"
+        )
+        XCTAssertEqual(
+            formatIosQueueText(activeCaptureMode: .record, unackedFrames: 2, ramBufferBytes: 2 * 1024 * 1024),
+            "2 帧 · 2 / 16 MB"
         )
     }
 }

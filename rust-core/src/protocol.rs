@@ -1421,10 +1421,6 @@ pub enum NetHostEvent {
         peer_endpoint_id: String,
         reason: String,
     },
-    PeerUnpaired {
-        device_id: String,
-        reason: String,
-    },
     RelayStatusChanged {
         iroh_relay_online: bool,
         udp_relay_connected: bool,
@@ -1521,9 +1517,6 @@ pub enum ClientMsg {
     },
     Telemetry(TelemetrySnapshot),
     Heartbeat,
-    Unpair {
-        reason: String,
-    },
     LanPresence {
         device_code: String,
     },

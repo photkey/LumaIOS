@@ -258,3 +258,69 @@ func shouldStopCaptureSessionOnFailure(
 ) -> Bool {
     sessionRunning && (!hasInput || (emitTrack && !hasEncoder))
 }
+
+func shouldPollIosUiTelemetry(
+    isInBackground: Bool,
+    isBlackoutActive: Bool,
+    isDetailsExpanded: Bool,
+    isAlignmentPreviewActive: Bool
+) -> Bool {
+    !isInBackground && !isBlackoutActive && (isDetailsExpanded || isAlignmentPreviewActive)
+}
+
+func shouldRunIosTelemetryTask(
+    isInBackground: Bool,
+    isBlackoutActive: Bool,
+    isDetailsExpanded: Bool,
+    isAlignmentPreviewActive: Bool,
+    postStopDraining: Bool,
+    hasDrainBackgroundTask: Bool
+) -> Bool {
+    shouldPollIosUiTelemetry(
+        isInBackground: isInBackground,
+        isBlackoutActive: isBlackoutActive,
+        isDetailsExpanded: isDetailsExpanded,
+        isAlignmentPreviewActive: isAlignmentPreviewActive
+    ) || postStopDraining || hasDrainBackgroundTask
+}
+
+func formatIosLatencyText(isDisconnected: Bool, srttUs: UInt64) -> String {
+    guard !isDisconnected, srttUs > 0 else { return "--" }
+    return String(format: "%.1f ms", Double(srttUs) / 1000.0)
+}
+
+func formatIosSpecText(
+    activeResolutionLabel: String,
+    activeCaptureMode: CaptureMode,
+    isAlignmentPreviewActive: Bool,
+    actualFpsX10: UInt16,
+    nominalFps: Int32,
+    bitrateBps: UInt32
+) -> String {
+    guard !activeResolutionLabel.isEmpty,
+          activeCaptureMode != .standby || isAlignmentPreviewActive
+    else {
+        return "休眠中"
+    }
+    let fps = actualFpsX10 > 0
+        ? Int((Double(actualFpsX10) / 10.0).rounded())
+        : max(Int(nominalFps), 30)
+    if activeCaptureMode != .standby && bitrateBps > 0 {
+        let mbps = Double(bitrateBps) / 1_000_000.0
+        return String(format: "%@ · %dfps · %.1fM", activeResolutionLabel, fps, mbps)
+    }
+    return "\(activeResolutionLabel) · \(fps)fps"
+}
+
+func formatIosQueueText(
+    activeCaptureMode: CaptureMode,
+    unackedFrames: UInt32,
+    ramBufferBytes: UInt64
+) -> String {
+    let ramMb = ramBufferBytes / (1024 * 1024)
+    let capMb: UInt64 = (activeCaptureMode == .record || unackedFrames > 0) ? 16 : 4
+    if activeCaptureMode == .standby && unackedFrames == 0 && ramMb == 0 {
+        return "空闲 · 0 / 4 MB"
+    }
+    return "\(unackedFrames) 帧 · \(ramMb) / \(capMb) MB"
+}

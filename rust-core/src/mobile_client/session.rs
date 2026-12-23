@@ -792,8 +792,6 @@ impl Drop for PendingBindGuard<'_> {
 struct ActiveConnectionHandles {
     conn_gen: u64,
     conn: Connection,
-    ctrl_tx: mpsc::UnboundedSender<ClientMsg>,
-    unpair_done: Arc<Notify>,
     shutdown: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -1809,38 +1807,6 @@ impl MobileSessionRunner {
             .map_err(|_| ClientError::InvalidState("bind waiter closed".to_string()))
     }
 
-    pub fn unpair(&self) -> Result<(), ClientError> {
-        let active_ctrl = {
-            let active = self
-                .shared
-                .active_conn
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            active
-                .as_ref()
-                .map(|a| (a.ctrl_tx.clone(), Arc::clone(&a.unpair_done)))
-        };
-        let flush_waiter = if let Some((tx, unpair_done)) = active_ctrl {
-            let notified = unpair_done.notified_owned();
-            tx.send(ClientMsg::Unpair {
-                reason: "mobile_unpaired".to_string(),
-            })
-            .is_ok()
-            .then_some(notified)
-        } else {
-            None
-        };
-        let shared = Arc::clone(&self.shared);
-        self.rt().block_on(async move {
-            if let Some(notified) = flush_waiter {
-                // Wait for ctrl_send.finish() + peer ACK (bounded at 1500ms) instead of blind sleep.
-                let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
-            }
-            apply_remote_unpair(&shared, "已解除绑定".to_string(), false);
-        });
-        Ok(())
-    }
-
     pub fn begin_track(&self, params: TrackBeginParams) -> Result<(), ClientError> {
         self.shared.ingest.begin_track(params)
     }
@@ -2847,7 +2813,6 @@ fn activate_ltp_v2_session(
 
         let conn_gen = shared.next_session_gen.fetch_add(1, Ordering::AcqRel);
         let shutdown = CancellationToken::new();
-        let unpair_done = Arc::new(Notify::new());
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ClientMsg>();
 
         shared.spool.reset_backfill_cursors_to_ack();
@@ -2866,22 +2831,15 @@ fn activate_ltp_v2_session(
         let writer_task = {
             let tok = shutdown.clone();
             let c = conn.clone();
-            let done = Arc::clone(&unpair_done);
             tokio::spawn(async move {
                 let mut hb = tokio::time::interval(HEARTBEAT_INTERVAL);
-                let mut sent_unpair = false;
                 loop {
                     tokio::select! {
                         _ = tok.cancelled() => break,
                         maybe_msg = ctrl_rx.recv() => match maybe_msg {
                             Some(msg) => {
-                                let is_unpair = matches!(msg, ClientMsg::Unpair { .. });
                                 if let Err(err) = write_ctrl_msg(&mut ctrl_send, &msg).await {
                                     debug!("mobile ctrl write failed: {err}");
-                                    break;
-                                }
-                                if is_unpair {
-                                    sent_unpair = true;
                                     break;
                                 }
                             }
@@ -2895,14 +2853,7 @@ fn activate_ltp_v2_session(
                     }
                 }
                 let _ = ctrl_send.finish();
-                if sent_unpair {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(1500),
-                        ctrl_send.stopped(),
-                    )
-                    .await;
-                    done.notify_waiters();
-                } else if !tok.is_cancelled() {
+                if !tok.is_cancelled() {
                     c.close(0u32.into(), b"ctrl_writer_ended");
                 }
             })
@@ -3077,8 +3028,6 @@ fn activate_ltp_v2_session(
         let new_handles = ActiveConnectionHandles {
             conn_gen,
             conn,
-            ctrl_tx,
-            unpair_done,
             shutdown,
             tasks: vec![
                 writer_task,
