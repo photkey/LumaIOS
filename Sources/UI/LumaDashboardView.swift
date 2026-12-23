@@ -431,6 +431,7 @@ struct LumaDashboardView: View {
                     cross.addLine(to: CGPoint(x: cx, y: cy + 24))
                     ctx.stroke(cross, with: .color(LumaPalette.accentIndigo.opacity(0.65)), lineWidth: 1)
                 }
+                .frame(width: fittedSize.width, height: fittedSize.height)
                 .allowsHitTesting(false)
 
                 // Borderless translucent 70% white real-time rows at bottom (space-between)

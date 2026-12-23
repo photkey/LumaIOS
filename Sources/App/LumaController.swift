@@ -51,7 +51,6 @@ final class LumaController {
     var batteryPercent: UInt8 = 100
     var thermalState: ThermalState = .nominal
     var bluetoothAudio: Bool = false
-    var cameraHealthCode: String = "ok"
 
     var isPaired: Bool = false
     var deviceCode: String = ""
@@ -78,7 +77,6 @@ final class LumaController {
     private var notificationTokens: [NSObjectProtocol] = []
     private var isStarted: Bool = false
     private var isInBackground: Bool = false
-    private var lastReportedHealthCode: String = "ok"
 
     var previewSession: AVCaptureSession? {
         captureEngine?.session
@@ -123,7 +121,6 @@ final class LumaController {
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
                             guard let self else { return }
-                            self.cameraHealthCode = nextHealthCode
                             self.pushHealthToClient(healthCode: nextHealthCode)
                         }
                     }
@@ -340,6 +337,9 @@ final class LumaController {
     private func resetToUnpairedState(message: String) {
         isPaired = false
         postStopDraining = false
+        actualFpsX10 = 0
+        bitrateBps = 0
+        ramBufferBytes = 0
         unackedFrames = 0
         connState = .unpaired
         boundHostId = ""
@@ -401,7 +401,21 @@ final class LumaController {
             hostRequestedMode: hostRequestedMode,
             isAlignmentPreviewActive: isAlignmentPreviewActive
         )
+        let prevActiveMode = activeCaptureMode
         activeCaptureMode = target.activeCaptureMode
+        if activeCaptureMode != prevActiveMode {
+            actualFpsX10 = 0
+            if activeCaptureMode == .standby {
+                bitrateBps = 0
+                if !postStopDraining {
+                    ramBufferBytes = 0
+                }
+            } else if let caps = currentCapabilities {
+                bitrateBps = UInt32(clamping: activeCaptureMode == .record
+                    ? caps.currentSelection.recordBitrateBps
+                    : caps.currentSelection.liveBitrateBps)
+            }
+        }
         if let caps = currentCapabilities {
             updateResolutionSummary(mode: target.effectiveMode, caps: caps)
         }
@@ -598,7 +612,7 @@ final class LumaController {
         guard let client else { return }
         let snap = client.getTelemetry()
         actualFpsX10 = snap.actualFpsX10
-        bitrateBps = snap.bitrateBps
+        bitrateBps = activeCaptureMode == .standby ? 0 : (snap.bitrateBps > 0 ? snap.bitrateBps : bitrateBps)
         ramBufferBytes = snap.ramBufferBytes
         unackedFrames = snap.unackedFrames
         if snap.pathKind == .disconnected {
@@ -652,7 +666,6 @@ final class LumaController {
     private func pushHealthToClient(healthCode: String? = nil) {
         guard let client else { return }
         let code = healthCode ?? captureEngine?.currentHealthCode ?? "ok"
-        lastReportedHealthCode = code
         client.updateHealth(
             batteryPercent: batteryPercent,
             thermalState: thermalState,
@@ -725,6 +738,7 @@ final class LumaController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isInBackground = true
+                self.closeAlignmentPreview()
                 let pending = self.client?.getTelemetry().unackedFrames ?? self.unackedFrames
                 if pending > 0 || self.activeCaptureMode == .record {
                     self.beginDrainBackgroundTask()

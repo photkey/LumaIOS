@@ -237,11 +237,34 @@ impl MediaIngest {
         }
     }
 
+    fn reset_track_state_locked(&self, g: &mut IngestInner) {
+        g.active_track = None;
+        g.live_queue.clear();
+        g.live_queue_bytes = 0;
+        g.fps_window_us.clear();
+        g.current_mode = MODE_STANDBY;
+        g.current_bitrate_bps = 0;
+        self.mode_atomic.store(MODE_STANDBY, Ordering::Release);
+    }
+
+    fn reset_to_standby(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.reset_track_state_locked(&mut g);
+        g.current_epoch = 0;
+        g.configured_live_bitrate_bps = 0;
+    }
+
     fn set_mode_epoch_hint(&self, hw_mode: u8, epoch: u64) {
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.current_mode = hw_mode;
             g.current_epoch = epoch;
+            if hw_mode == MODE_STANDBY {
+                g.live_queue.clear();
+                g.live_queue_bytes = 0;
+                g.fps_window_us.clear();
+                g.current_bitrate_bps = 0;
+            }
             self.mode_atomic.store(hw_mode, Ordering::Release);
             self.epoch_atomic.store(epoch, Ordering::Release);
         }
@@ -302,9 +325,7 @@ impl MediaIngest {
             if !ok {
                 {
                     let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    g.current_mode = MODE_STANDBY;
-                    g.fps_window_us.clear();
-                    self.mode_atomic.store(MODE_STANDBY, Ordering::Release);
+                    self.reset_track_state_locked(&mut g);
                 }
                 self.send_ctrl(ClientMsg::TrackEnded {
                     epoch: params.epoch,
@@ -507,10 +528,7 @@ impl MediaIngest {
                             .as_ref()
                             .is_some_and(|t| t.params.mode == MODE_RECORD && t.params.epoch == epoch)
                         {
-                            g.active_track = None;
-                            g.current_mode = MODE_STANDBY;
-                            g.fps_window_us.clear();
-                            self.mode_atomic.store(MODE_STANDBY, Ordering::Release);
+                            self.reset_track_state_locked(&mut g);
                         }
                     }
                     let total_frames = self
@@ -594,15 +612,13 @@ impl MediaIngest {
     fn end_track(&self) -> Result<(), ClientError> {
         let ended = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tr) = g.active_track.take() else {
-                return Ok(());
-            };
-            g.current_mode = MODE_STANDBY;
-            g.fps_window_us.clear();
-            self.mode_atomic.store(MODE_STANDBY, Ordering::Release);
-            (tr.params.epoch, tr.params.mode, tr.next_frame_id)
+            let prev = g.active_track.take();
+            self.reset_track_state_locked(&mut g);
+            prev.map(|tr| (tr.params.epoch, tr.params.mode, tr.next_frame_id))
         };
-        let (epoch, mode, pushed_frames) = ended;
+        let Some((epoch, mode, pushed_frames)) = ended else {
+            return Ok(());
+        };
         let total_frames = if mode == MODE_RECORD {
             self.spool.seal_epoch(epoch).unwrap_or(pushed_frames)
         } else {
@@ -2015,6 +2031,7 @@ impl MobileSessionRunner {
         } else {
             rt_owned.block_on(shutdown_fut);
         }
+        self.shared.ingest.reset_to_standby();
         self.shared.spool.abandon_all();
     }
 }
@@ -3896,6 +3913,7 @@ fn apply_remote_unpair(shared: &Arc<SessionShared>, reason: String, emit_unpaire
         let _ = std::fs::remove_file(&shared.config.paired_host_path);
     }
     shared.teardown_session_only_sync(b"unpaired");
+    shared.ingest.reset_to_standby();
     shared.spool.abandon_all();
     shared.sync_local_transport_policy(None);
     {
