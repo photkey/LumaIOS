@@ -154,8 +154,8 @@ impl ClockPong {
 
 // shortcut: offset-only anchor (error bound <= rtt_min/2 + age*50ppm), fit linear clock skew over raw mono timestamps if >10min sub-ms sync is needed
 const MAX_CRYSTAL_DRIFT_INV: i64 = 20_000;
-/// Margin beyond disjoint causal uncertainty bounds before declaring a clock jump (20ms).
-const CAUSAL_JUMP_MARGIN_US: i64 = 20_000;
+/// Tight timestamp jitter margin beyond disjoint causal uncertainty bounds (2ms).
+const CAUSAL_JUMP_MARGIN_US: i64 = 2_000;
 
 #[derive(Debug, Clone, Copy)]
 struct ClockAnchor {
@@ -190,10 +190,9 @@ impl Default for MasterClock {
 
 impl MasterClock {
     pub fn new() -> Self {
-        let initial_offset = host_timeline_us().saturating_sub(clock_mono_us());
         Self {
             anchor: std::sync::Mutex::new(None),
-            offset_us: AtomicI64::new(initial_offset),
+            offset_us: AtomicI64::new(0),
             best_rtt_us: AtomicI64::new(0),
             initialized: std::sync::atomic::AtomicBool::new(false),
         }
@@ -570,6 +569,8 @@ mod tests {
         assert!(b >= a, "host_timeline_us must never step backwards");
 
         let mc = MasterClock::new();
+        assert_eq!(mc.offset_us(), 0);
+        assert!(!mc.is_synchronized());
         let true_off = 8_000_000i64;
 
         // 1. Anchor on clean 1.6ms RTT sample at t = 10s.
@@ -636,5 +637,31 @@ mod tests {
         );
         assert_eq!(re_off, jumped_off);
         assert_eq!(re_rtt, 50_000);
+
+        // 5. Tight 2ms margin: a 2ms LAN anchor followed by a 25ms host-restart shift observed
+        //    over a 40ms relay RTT (1ms + 20ms + 2ms = 23ms < 25ms) re-anchors on the first pong.
+        mc.reset_filter();
+        let base_t1 = 100_000_000i64;
+        mc.update_sample(
+            &ClockPong {
+                seq: 300,
+                t1_mono_us: base_t1,
+                t2_host_utc_us: base_t1 + true_off + 1_000,
+                t3_host_utc_us: base_t1 + true_off + 1_000,
+            },
+            base_t1 + 2_000,
+        );
+        let restarted_off = true_off + 25_000;
+        let (restart_off, restart_rtt) = mc.update_sample(
+            &ClockPong {
+                seq: 301,
+                t1_mono_us: base_t1 + 1_000_000,
+                t2_host_utc_us: base_t1 + 1_000_000 + restarted_off + 20_000,
+                t3_host_utc_us: base_t1 + 1_000_000 + restarted_off + 20_000,
+            },
+            base_t1 + 1_040_000,
+        );
+        assert_eq!(restart_off, restarted_off);
+        assert_eq!(restart_rtt, 40_000);
     }
 }

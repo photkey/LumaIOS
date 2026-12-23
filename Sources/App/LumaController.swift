@@ -210,7 +210,7 @@ final class LumaController {
                 try client.respondBindRequest(requestId: requestId, accept: accept)
                 await MainActor.run {
                     guard let self else { return }
-                    self.statusMessage = ""
+                    self.statusMessage = accept ? "" : "已拒绝绑定请求"
                 }
             } catch {
                 await MainActor.run {
@@ -370,6 +370,9 @@ final class LumaController {
             exitBlackout()
         }
         closeAlignmentPreview()
+        if !statusMessage.contains("存储空间不足") {
+            statusMessage = ""
+        }
         let initial = max(1, Int(timeoutSec))
         pendingBindRequest = PendingBindRequestUi(
             requestId: requestId,

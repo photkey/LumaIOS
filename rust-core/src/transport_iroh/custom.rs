@@ -37,6 +37,7 @@ pub const LUMAUDP2_REG_CHALLENGE_LEN: usize = 34;
 pub const LUMAUDP2_FWD_HDR_LEN: usize = 10;
 pub const LUMAUDP2_REBIND_LEN: usize = 2;
 const REBIND_CLIENT_COOLDOWN_US: u64 = 200_000; // 200ms
+const REG_INFLIGHT_COOLDOWN_US: u64 = 250_000; // 250ms (> 100ms relay CHALLENGE_RATE_LIMIT)
 const UDP_RELAY_LEASE_US: u64 = 60_000_000; // 60s registration lease
 const CUSTOM_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 const CUSTOM_MAX_TRANSMIT_SEGMENTS: usize = 64;
@@ -763,6 +764,14 @@ fn random_nonzero_req_id() -> u64 {
     (clock_mono_us().max(1) as u64) | 1
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct UdpRegState {
+    cached_cookie: u64,
+    pending_req_id: u64,
+    pending_sent_cookie: u64,
+    pending_sent_mono_us: u64,
+}
+
 #[derive(Debug)]
 struct UdpRelayInner {
     secret_key: SecretKey,
@@ -775,24 +784,18 @@ struct UdpRelayInner {
     local_addrs: Watchable<Vec<CustomAddr>>,
     cellular_bind_target: AtomicU64,
     conn_tag: AtomicU64,
-    cached_cookie: AtomicU64,
-    pending_req_id: AtomicU64,
-    pending_sent_mono_us: AtomicU64,
+    reg_state: Mutex<UdpRegState>,
     last_ack_mono_us: AtomicU64,
     last_rebind_mono_us: AtomicU64,
-    last_challenge_retry_mono_us: AtomicU64,
     rtt_us: AtomicU64,
     loopback_only: bool,
 }
 
 impl UdpRelayInner {
     fn invalidate_lease(&self) {
-        self.pending_req_id.store(0, Ordering::Release);
-        self.cached_cookie.store(0, Ordering::Release);
+        *self.reg_state.lock().unwrap_or_else(|e| e.into_inner()) = UdpRegState::default();
         self.last_ack_mono_us.store(0, Ordering::Release);
         self.conn_tag.store(0, Ordering::Release);
-        self.last_challenge_retry_mono_us
-            .store(0, Ordering::Release);
         self.rtt_us.store(0, Ordering::Release);
     }
 
@@ -839,7 +842,7 @@ impl UdpRelayInner {
         Ok(())
     }
 
-    fn send_register_now(&self) {
+    fn send_register_packet(&self, req_id: u64, cookie: u64) {
         let Some(relay_sa) = *self.relay_addr.read().unwrap_or_else(|e| e.into_inner()) else {
             return;
         };
@@ -856,29 +859,93 @@ impl UdpRelayInner {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let req_id = random_nonzero_req_id();
-        let cookie = self.cached_cookie.load(Ordering::Acquire);
         let pkt = encode_lumaudp2_reg_req(&self.secret_key, req_id, cookie, 0, &token);
-        self.pending_req_id.store(req_id, Ordering::Release);
-        self.pending_sent_mono_us
-            .store((clock_mono_us().max(0) as u64).max(1), Ordering::Release);
-        if let Err(err) =
-            sock.try_send_to(&pkt, send_target_addr(is_v6, canonical_socket_addr(relay_sa)))
-            && err.kind() != io::ErrorKind::WouldBlock
-        {
-            tracing::warn!(%err, "LUMAUDP2 send_register_now try_send_to failed");
+        let target = send_target_addr(is_v6, canonical_socket_addr(relay_sa));
+        match sock.try_send_to(&pkt, target) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                // Fresh Windows mio UDP sockets report WouldBlock on try_send_to until the reactor
+                // completes an async readiness poll; finish delivery via send_to instead of dropping.
+                if let Some(rt) = self.rt_handle.get() {
+                    rt.spawn(async move {
+                        if let Err(err) = sock.send_to(&pkt, target).await {
+                            tracing::warn!(%err, "LUMAUDP2 send_register_packet send_to failed");
+                        }
+                    });
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "LUMAUDP2 send_register_packet try_send_to failed");
+            }
         }
+    }
+
+    fn send_register_fresh(&self) {
+        let req_id = random_nonzero_req_id();
+        let now_us = (clock_mono_us().max(0) as u64).max(1);
+        let cookie = {
+            let mut st = self.reg_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_req_id = req_id;
+            st.pending_sent_cookie = st.cached_cookie;
+            st.pending_sent_mono_us = now_us;
+            st.cached_cookie
+        };
+        self.send_register_packet(req_id, cookie);
+    }
+
+    fn send_register_if_not_inflight(&self) {
+        let now_us = (clock_mono_us().max(0) as u64).max(1);
+        let Some((req_id, cookie)) = ({
+            let mut st = self.reg_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.pending_req_id != 0
+                && now_us.saturating_sub(st.pending_sent_mono_us) < REG_INFLIGHT_COOLDOWN_US
+            {
+                None
+            } else {
+                let req_id = random_nonzero_req_id();
+                st.pending_req_id = req_id;
+                st.pending_sent_cookie = st.cached_cookie;
+                st.pending_sent_mono_us = now_us;
+                Some((req_id, st.cached_cookie))
+            }
+        }) else {
+            return;
+        };
+        self.send_register_packet(req_id, cookie);
+    }
+
+    fn send_register_on_network_change(&self) {
+        let now_us = (clock_mono_us().max(0) as u64).max(1);
+        let is_conn = self.is_connected_at(now_us);
+        let (req_id, cookie) = {
+            let mut st = self.reg_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !is_conn
+                && st.pending_req_id != 0
+                && now_us.saturating_sub(st.pending_sent_mono_us) < REG_INFLIGHT_COOLDOWN_US
+            {
+                // Preserve in-flight req_id so back-to-back calls never clobber a pending 0x09.
+                (st.pending_req_id, st.cached_cookie)
+            } else {
+                let req_id = random_nonzero_req_id();
+                st.pending_req_id = req_id;
+                st.pending_sent_cookie = st.cached_cookie;
+                st.pending_sent_mono_us = now_us;
+                (req_id, st.cached_cookie)
+            }
+        };
+        self.send_register_packet(req_id, cookie);
     }
 
     fn handle_server_rebind_nudge(&self) {
         let now_us = (clock_mono_us().max(0) as u64).max(1);
         // Never clobber an in-flight registration (< 200ms old) when an early 0x03 FwdData
         // packet triggers a stale 0x04 Rebind between 0x09 RegChallenge and 0x02 RegAck.
-        if !self.is_connected_at(now_us)
-            && self.pending_req_id.load(Ordering::Acquire) != 0
-            && now_us.saturating_sub(self.pending_sent_mono_us.load(Ordering::Acquire))
-                < REBIND_CLIENT_COOLDOWN_US
-        {
+        let inflight_handshake = !self.is_connected_at(now_us) && {
+            let st = self.reg_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_req_id != 0
+                && now_us.saturating_sub(st.pending_sent_mono_us) < REBIND_CLIENT_COOLDOWN_US
+        };
+        if inflight_handshake {
             return;
         }
         let prev = self.last_rebind_mono_us.load(Ordering::Acquire);
@@ -891,7 +958,7 @@ impl UdpRelayInner {
             .is_ok()
         {
             self.invalidate_lease();
-            self.send_register_now();
+            self.send_register_fresh();
         }
     }
 
@@ -899,26 +966,25 @@ impl UdpRelayInner {
         if fresh_cookie == 0 || echo_req_id == 0 {
             return;
         }
-        if self
-            .pending_req_id
-            .compare_exchange(echo_req_id, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        self.cached_cookie.store(fresh_cookie, Ordering::Release);
         let now_us = (clock_mono_us().max(0) as u64).max(1);
-        let prev = self.last_challenge_retry_mono_us.load(Ordering::Acquire);
-        if prev != 0 && now_us.saturating_sub(prev) < REBIND_CLIENT_COOLDOWN_US {
-            return;
-        }
-        if self
-            .last_challenge_retry_mono_us
-            .compare_exchange(prev, now_us, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.send_register_now();
-        }
+        let next_req_id = {
+            let mut st = self.reg_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.pending_req_id != echo_req_id {
+                return;
+            }
+            if fresh_cookie == st.pending_sent_cookie {
+                st.pending_req_id = 0;
+                return;
+            }
+            // Matching pending_req_id guarantees at most one retry per client-initiated request.
+            let next_id = random_nonzero_req_id();
+            st.cached_cookie = fresh_cookie;
+            st.pending_req_id = next_id;
+            st.pending_sent_cookie = fresh_cookie;
+            st.pending_sent_mono_us = now_us;
+            next_id
+        };
+        self.send_register_packet(next_req_id, fresh_cookie);
     }
 }
 
@@ -953,12 +1019,9 @@ impl LumaUdpRelayTransport {
                 local_addrs: Watchable::new(initial_addrs),
                 cellular_bind_target: AtomicU64::new(0),
                 conn_tag: AtomicU64::new(0),
-                cached_cookie: AtomicU64::new(0),
-                pending_req_id: AtomicU64::new(0),
-                pending_sent_mono_us: AtomicU64::new(0),
+                reg_state: Mutex::new(UdpRegState::default()),
                 last_ack_mono_us: AtomicU64::new(0),
                 last_rebind_mono_us: AtomicU64::new(0),
-                last_challenge_retry_mono_us: AtomicU64::new(0),
                 rtt_us: AtomicU64::new(0),
                 loopback_only,
             }),
@@ -982,7 +1045,7 @@ impl LumaUdpRelayTransport {
         };
         if unchanged {
             if canon.is_some() && !self.inner.is_connected() {
-                self.inner.send_register_now();
+                self.inner.send_register_if_not_inflight();
             }
             return;
         }
@@ -1013,7 +1076,7 @@ impl LumaUdpRelayTransport {
             .unwrap_or_default();
         let _ = self.inner.local_addrs.set(next_addrs);
         if canon.is_some() {
-            self.inner.send_register_now();
+            self.inner.send_register_fresh();
         }
     }
 
@@ -1047,7 +1110,7 @@ impl LumaUdpRelayTransport {
                 }
                 self.inner.invalidate_lease();
             }
-            self.inner.send_register_now();
+            self.inner.send_register_fresh();
         }
         true
     }
@@ -1066,12 +1129,11 @@ impl LumaUdpRelayTransport {
     }
 
     pub fn refresh_registration(&self) {
-        self.inner.send_register_now();
+        self.inner.send_register_if_not_inflight();
     }
 
     pub fn notify_network_change(&self) {
-        // Always send a fresh Ed25519 + token_proof authenticated RegReq so NAT changes self-heal securely.
-        self.inner.send_register_now();
+        self.inner.send_register_on_network_change();
     }
 
     #[must_use]
@@ -1094,7 +1156,7 @@ impl CustomTransport for LumaUdpRelayTransport {
         let _ = self.inner.rt_handle.set(tokio::runtime::Handle::current());
         let target = self.inner.cellular_bind_target.load(Ordering::Acquire);
         self.inner.bind_fresh_socket(target)?;
-        self.inner.send_register_now();
+        self.inner.send_register_fresh();
         Ok(Box::new(LumaUdpRelayEndpoint {
             inner: Arc::clone(&self.inner),
             scratch: vec![0u8; 4096],
@@ -1176,32 +1238,30 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                     && let Some((tag, echo_req_id)) =
                                         decode_lumaudp2_reg_ack_with_key(pkt, &derived_key)
                                     && echo_req_id != 0
-                                    && self
-                                        .inner
-                                        .pending_req_id
-                                        .compare_exchange(
-                                            echo_req_id,
-                                            0,
-                                            Ordering::AcqRel,
-                                            Ordering::Acquire,
-                                        )
-                                        .is_ok()
                                 {
-                                    let now_us = (clock_mono_us().max(0) as u64).max(1);
-                                    self.inner.conn_tag.store(tag, Ordering::Release);
-                                    self.inner.last_ack_mono_us.store(now_us, Ordering::Release);
-                                    self.inner
-                                        .last_challenge_retry_mono_us
-                                        .store(0, Ordering::Release);
-                                    let sent_us = self
-                                        .inner
-                                        .pending_sent_mono_us
-                                        .load(Ordering::Acquire);
-                                    if now_us >= sent_us {
-                                        self.inner.rtt_us.store(
-                                            (now_us - sent_us).max(1),
-                                            Ordering::Release,
-                                        );
+                                    let sent_us = {
+                                        let mut st = self
+                                            .inner
+                                            .reg_state
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if st.pending_req_id == echo_req_id {
+                                            st.pending_req_id = 0;
+                                            Some(st.pending_sent_mono_us)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(sent_us) = sent_us {
+                                        let now_us = (clock_mono_us().max(0) as u64).max(1);
+                                        self.inner.conn_tag.store(tag, Ordering::Release);
+                                        self.inner.last_ack_mono_us.store(now_us, Ordering::Release);
+                                        if now_us >= sent_us {
+                                            self.inner.rtt_us.store(
+                                                (now_us - sent_us).max(1),
+                                                Ordering::Release,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2194,5 +2254,96 @@ mod tests {
         );
         udp_tr.inner.last_ack_mono_us.store(0, Ordering::Release);
         assert!(!udp_tr.is_connected());
+    }
+
+    #[tokio::test]
+    async fn rapid_refresh_and_back_to_back_challenges_survive_relay_rate_limit() {
+        const TEST_TOK: &str = "challenge-rate-limit-token";
+        const COOKIE_1: u64 = 0x1010_2020_3030_4040;
+        const COOKIE_2: u64 = 0x5050_6060_7070_8080;
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_sa = relay.local_addr().unwrap();
+
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let mut last_chall_at: Option<Instant> = None;
+            let mut active_cookie = COOKIE_1;
+            let mut phase = 0u8;
+            loop {
+                let (n, peer) = relay.recv_from(&mut buf).await.unwrap();
+                let Ok(req) = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK) else {
+                    continue;
+                };
+                if req.cookie != active_cookie {
+                    let now = Instant::now();
+                    if last_chall_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(100))
+                    {
+                        // Simulate relay 100ms CHALLENGE_RATE_LIMIT silently dropping bursts.
+                        continue;
+                    }
+                    last_chall_at = Some(now);
+                    let chall = encode_lumaudp2_reg_challenge(active_cookie, req.req_id, TEST_TOK);
+                    relay.send_to(&chall, peer).await.unwrap();
+                    continue;
+                }
+                let tag = if phase == 0 { 0x1111 } else { 0x2222 };
+                let ack = encode_lumaudp2_reg_ack(tag, req.req_id, TEST_TOK);
+                relay.send_to(&ack, peer).await.unwrap();
+                if phase == 0 {
+                    // Simulate Wi-Fi -> 5G IP change immediately (< 20ms) after first challenge.
+                    phase = 1;
+                    active_cookie = COOKIE_2;
+                    last_chall_at = None;
+                } else {
+                    break;
+                }
+            }
+        });
+
+        let sk = SecretKey::from_bytes(&[0x3Cu8; 32]);
+        let udp_tr = LumaUdpRelayTransport::new(sk, Some(relay_sa), TEST_TOK.to_string(), true);
+        let mut udp_ep = udp_tr.bind().unwrap();
+        // Fire back-to-back calls within <1ms (mirrors startup + manual reconnect paths).
+        udp_tr.refresh_registration();
+        udp_tr.notify_network_change();
+
+        let udp_dst = encode_lumaudp2_addr(relay_sa, 0x2233);
+        let mut storage = [0u8; 256];
+        let mut metas = [noq_udp::RecvMeta::default()];
+        let mut infos = [RecvInfo::new(udp_dst, None)];
+
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            std::future::poll_fn(|cx| {
+                let mut slice = [IoSliceMut::new(&mut storage)];
+                let _ = udp_ep.poll_recv(cx, &mut slice, &mut metas, &mut infos);
+                if udp_tr.inner.conn_tag.load(Ordering::Acquire) == 0x1111 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("cold-start handshake must complete inside 80ms despite 100ms relay rate limit");
+
+        // Trigger second 0x09 challenge immediately (<20ms) with zero 200ms client-side swallow.
+        udp_tr.notify_network_change();
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            std::future::poll_fn(|cx| {
+                let mut slice = [IoSliceMut::new(&mut storage)];
+                let _ = udp_ep.poll_recv(cx, &mut slice, &mut metas, &mut infos);
+                if udp_tr.inner.conn_tag.load(Ordering::Acquire) == 0x2222 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("immediate second challenge must succeed with zero 200ms cooldown drop");
+        relay_task.await.unwrap();
     }
 }

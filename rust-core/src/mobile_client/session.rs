@@ -450,10 +450,14 @@ impl MediaIngest {
             };
             let is_record = tr.params.mode == MODE_RECORD;
             let (locked_record_offset, capture_utc_us) = if is_record {
-                let off = tr
-                    .record_offset_us
-                    .unwrap_or_else(|| self.clock.offset_us());
-                (Some(off), capture_mono_us.saturating_add(off))
+                if let Some(off) = tr.record_offset_us {
+                    (Some(off), capture_mono_us.saturating_add(off))
+                } else {
+                    let off = self.clock.offset_us();
+                    // Only freeze record_offset_us once MasterClock has a real RTT-calibrated sample.
+                    let lock_now = self.clock.is_synchronized().then_some(off);
+                    (lock_now, capture_mono_us.saturating_add(off))
+                }
             } else {
                 (None, self.clock.mono_to_utc_us(capture_mono_us))
             };
@@ -2742,7 +2746,39 @@ async fn perform_hello_and_activate(
         return Err("untrusted_host".into());
     }
 
+    if !shared.connected.load(Ordering::Acquire) {
+        shared.clock.reset_filter();
+    }
     shared.clock.seed_from_host_utc(host_utc_us);
+    if !shared.clock.is_synchronized() {
+        let sync_deadline = tokio::time::Instant::now() + Duration::from_millis(180);
+        let mut retry_tick = tokio::time::interval(Duration::from_millis(60));
+        while tokio::time::Instant::now() < sync_deadline && !shared.clock.is_synchronized() {
+            tokio::select! {
+                _ = retry_tick.tick() => {
+                    let seq = shared.ping_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                    let ping = ClockPing {
+                        seq,
+                        t1_mono_us: clock_mono_us(),
+                    };
+                    let _ = conn.send_datagram(Bytes::copy_from_slice(&ping.encode()));
+                }
+                res = tokio::time::timeout_at(sync_deadline, conn.read_datagram()) => {
+                    match res {
+                        Ok(Ok(dgram)) => {
+                            let t4 = clock_mono_us();
+                            if dgram.len() == CLOCK_PONG_LEN
+                                && let Some(pong) = ClockPong::decode(&dgram)
+                            {
+                                shared.clock.update_sample(&pong, t4);
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
     let updated = shared
         .reconcile_and_save_pairing(
             saved,
@@ -3168,13 +3204,11 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                             if s.ensure_persistent_endpoint().await.is_ok()
                                 && s.udp_relay_transport.relay_addr().is_some()
                             {
-                                for attempt in 0..25 {
+                                for _ in 0..35 {
                                     if s.udp_relay_transport.is_connected() {
                                         break;
                                     }
-                                    if attempt == 12 {
-                                        s.udp_relay_transport.refresh_registration();
-                                    }
+                                    s.udp_relay_transport.refresh_registration();
                                     tokio::time::sleep(Duration::from_millis(10)).await;
                                 }
                             }
@@ -4295,7 +4329,35 @@ mod tests {
         };
         let client = MobileSessionRunner::new(cfg, Box::new(NoopListener)).expect("mobile client");
 
-        // Sync MasterClock to offset = +10_000_000us before recording starts.
+        // Uncalibrated HelloAck seed before first ClockPong must NOT lock record_offset_us.
+        let uncal_off = 99_000_000i64;
+        client
+            .shared
+            .clock
+            .seed_from_host_utc(clock_mono_us() + uncal_off);
+        assert!(!client.shared.clock.is_synchronized());
+
+        let pre_params = TrackBeginParams {
+            mode: MODE_RECORD,
+            epoch: 6,
+            width: 1440,
+            height: 1080,
+            nominal_fps: 120,
+            bitrate_bps: 18_000_000,
+            rotation_90: 0,
+            mirror_h: false,
+        };
+        let idr = [0u8, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0, 0, 0, 1, 0x26, 0x01];
+        let pframe = [0u8, 0, 0, 1, 0x02, 0x01];
+        let step = 8_333i64;
+        client.begin_track(pre_params).expect("begin uncal record track");
+        client
+            .shared
+            .ingest
+            .push_annexb(&idr, &[], 1_500_000, true)
+            .expect("push uncal f0");
+
+        // Sync MasterClock to offset = +10_000_000us: epoch 6 must adopt & lock initial_off on next frame.
         let initial_off = 10_000_000i64;
         client.shared.clock.update_sample(
             &ClockPong {
@@ -4307,6 +4369,14 @@ mod tests {
             1_001_100,
         );
         assert_eq!(client.shared.clock.offset_us(), initial_off);
+        client
+            .shared
+            .ingest
+            .push_annexb(&pframe, &[], 1_500_000 + step, false)
+            .expect("push calibrated f1");
+        let _ = client.shared.ingest.pop_live_frame(false).expect("uncal f0");
+        let cal_f1 = client.shared.ingest.pop_live_frame(false).expect("cal f1");
+        assert_eq!(cal_f1.header.capture_utc_us, 1_500_000 + step + initial_off);
 
         let params = TrackBeginParams {
             mode: MODE_RECORD,
@@ -4320,9 +4390,6 @@ mod tests {
         };
         client.begin_track(params).expect("begin record track");
 
-        let idr = [0u8, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0, 0, 0, 1, 0x26, 0x01];
-        let pframe = [0u8, 0, 0, 1, 0x02, 0x01];
-        let step = 8_333i64;
         client
             .shared
             .ingest
