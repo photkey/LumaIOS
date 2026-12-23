@@ -3168,9 +3168,12 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                             if s.ensure_persistent_endpoint().await.is_ok()
                                 && s.udp_relay_transport.relay_addr().is_some()
                             {
-                                for _ in 0..25 {
+                                for attempt in 0..25 {
                                     if s.udp_relay_transport.is_connected() {
                                         break;
+                                    }
+                                    if attempt == 12 {
+                                        s.udp_relay_transport.refresh_registration();
                                     }
                                     tokio::time::sleep(Duration::from_millis(10)).await;
                                 }

@@ -872,6 +872,15 @@ impl UdpRelayInner {
 
     fn handle_server_rebind_nudge(&self) {
         let now_us = (clock_mono_us().max(0) as u64).max(1);
+        // Never clobber an in-flight registration (< 200ms old) when an early 0x03 FwdData
+        // packet triggers a stale 0x04 Rebind between 0x09 RegChallenge and 0x02 RegAck.
+        if !self.is_connected_at(now_us)
+            && self.pending_req_id.load(Ordering::Acquire) != 0
+            && now_us.saturating_sub(self.pending_sent_mono_us.load(Ordering::Acquire))
+                < REBIND_CLIENT_COOLDOWN_US
+        {
+            return;
+        }
         let prev = self.last_rebind_mono_us.load(Ordering::Acquire);
         if prev != 0 && now_us.saturating_sub(prev) < REBIND_CLIENT_COOLDOWN_US {
             return;
@@ -1981,6 +1990,8 @@ mod tests {
             assert_ne!(req0.req_id, 0);
             let chall = encode_lumaudp2_reg_challenge(TEST_COOKIE_1, req0.req_id, TEST_TOK);
             mock_relay.send_to(&chall, peer).await.unwrap();
+            // Stale 0x04 Rebind arriving mid-challenge must NOT clobber cached_cookie/pending_req_id.
+            mock_relay.send_to(&encode_lumaudp2_rebind(), peer).await.unwrap();
 
             // Client immediately retries with cached cookie and fresh random req_id -> 0x02 RegAck
             let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
