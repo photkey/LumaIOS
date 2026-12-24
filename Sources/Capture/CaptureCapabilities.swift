@@ -158,7 +158,10 @@ extension CaptureEngine {
             let label: String
             switch device.deviceType {
             case .builtInWideAngleCamera: label = "后置广角"
-            case .builtInUltraWideCamera: label = "后置超广角"
+            case .builtInUltraWideCamera:
+                label = isMacroCapableUltraWide(minimumFocusDistanceMm: device.minimumFocusDistance)
+                    ? "后置超广角 (微距)"
+                    : "后置超广角"
             case .builtInTelephotoCamera: label = "后置长焦"
             default: label = device.localizedName
             }

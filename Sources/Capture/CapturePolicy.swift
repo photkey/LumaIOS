@@ -40,15 +40,21 @@ func pointFocusStartupGraceSeconds(nominalFps: Int32) -> Double {
     return max(0.36, min(0.60, 8.0 / clampedFps))
 }
 
+func isMacroCapableUltraWide(minimumFocusDistanceMm: Int) -> Bool {
+    minimumFocusDistanceMm > 0 && minimumFocusDistanceMm <= 50
+}
+
 func evaluatePointFocusConvergence(
     isAdjustingNow: Bool,
     sawAdjusting: Bool,
+    deviceFocusLocked: Bool,
     elapsedSec: Double,
     sinceAdjustingEndedSec: Double?,
     lensPositionDelta: Float,
     minStartupSettleSec: Double,
     postScanSettleSec: Double = 0.040,
-    maxTimeoutSec: Double = 1.50
+    unconfirmedStartupSettleSec: Double = 0.75,
+    maxTimeoutSec: Double = 2.00
 ) -> PointFocusPollDecision {
     let timedOut = elapsedSec >= maxTimeoutSec
     if isAdjustingNow {
@@ -57,12 +63,20 @@ func evaluatePointFocusConvergence(
     let lensStable = lensPositionDelta.isFinite && lensPositionDelta <= 0.004
     if sawAdjusting {
         let settled = (sinceAdjustingEndedSec ?? 0.0) >= postScanSettleSec
-        if (settled && lensStable) || timedOut {
+        let modeConfirmed = deviceFocusLocked || (sinceAdjustingEndedSec ?? 0.0) >= 0.12
+        if (settled && modeConfirmed && lensStable) || timedOut {
             return .lockCurrentLensPosition
         }
         return .keepWaiting
     }
-    if elapsedSec < minStartupSettleSec {
+    if deviceFocusLocked {
+        if (elapsedSec >= 0.12 && lensStable) || timedOut {
+            return .lockCurrentLensPosition
+        }
+        return .keepWaiting
+    }
+    let requiredStationaryGrace = max(minStartupSettleSec, unconfirmedStartupSettleSec)
+    if elapsedSec < requiredStationaryGrace {
         return .keepWaiting
     }
     if lensStable || timedOut {

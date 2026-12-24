@@ -47,6 +47,8 @@ final class CaptureEngine: NSObject,
     private var rebalanceGeneration: UInt64 = 0
     private var focusGeneration: UInt64 = 0
     private var activePointFocusTarget: CGPoint?
+    private var lockedPointFocusPoi: CGPoint?
+    private var pendingPointFocusRebalanceNs: Int64 = 0
     private var pointFocusKvoToken: NSKeyValueObservation?
     private var pointFocusSawAdjusting: Bool = false
     private var pointFocusAdjustingEndedAt: TimeInterval?
@@ -177,6 +179,7 @@ final class CaptureEngine: NSObject,
                 || selection.lensId != previousSelection.lensId
             {
                 self.cancelActivePointFocusLocked()
+                self.lockedPointFocusPoi = nil
             }
             if selection.exposureMode != .antiBlurAutoIso
                 || previousSelection.exposureMode != .antiBlurAutoIso
@@ -257,7 +260,9 @@ final class CaptureEngine: NSObject,
                 device.automaticallyEnablesLowLightBoostWhenAvailable = false
             }
             if device.isExposurePointOfInterestSupported {
-                device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                device.exposurePointOfInterest = activePointFocusTarget
+                    ?? lockedPointFocusPoi
+                    ?? CGPoint(x: 0.5, y: 0.5)
             }
             device.exposureMode = .continuousAutoExposure
             device.setExposureTargetBias(0.0, completionHandler: nil)
@@ -265,11 +270,16 @@ final class CaptureEngine: NSObject,
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
             device.unlockForConfiguration()
-            scheduleExposureRebalanceLocked(
-                deviceUniqueId: device.uniqueID,
-                targetExposureTimeNs: targetNs,
-                frameDuration: frameDur
-            )
+            if activePointFocusTarget != nil {
+                rebalanceGeneration &+= 1
+                pendingPointFocusRebalanceNs = targetNs
+            } else {
+                scheduleExposureRebalanceLocked(
+                    deviceUniqueId: device.uniqueID,
+                    targetExposureTimeNs: targetNs,
+                    frameDuration: frameDur
+                )
+            }
         } catch {
             // Keep existing device state if lock transiently fails
         }
@@ -278,6 +288,7 @@ final class CaptureEngine: NSObject,
     private func cancelActivePointFocusLocked() {
         focusGeneration &+= 1
         activePointFocusTarget = nil
+        pendingPointFocusRebalanceNs = 0
         pointFocusSawAdjusting = false
         pointFocusAdjustingEndedAt = nil
         pointFocusKvoToken?.invalidate()
@@ -308,6 +319,19 @@ final class CaptureEngine: NSObject,
             self.cancelActivePointFocusLocked()
             let gen = self.focusGeneration
             self.activePointFocusTarget = rawPt
+            self.lockedPointFocusPoi = rawPt
+            let shouldRebalanceAfterFocus = selection.exposureMode == .antiBlurAutoIso
+                && device.isExposureModeSupported(.custom)
+                && device.isExposureModeSupported(.continuousAutoExposure)
+            if shouldRebalanceAfterFocus {
+                // Defer `setExposureModeCustom` until single-shot AF completes so `AE_UPDATE_SUSPEND`
+                // never stalls an in-flight PDAF `AF_FOCUS_NOW` sweep on the Wide lens.
+                self.rebalanceGeneration &+= 1
+                self.lockedAntiBlurShutterNs = 0
+                self.lockedAntiBlurIso = 0
+                self.lockedExposureTargetOffset = 0
+                self.pendingPointFocusRebalanceNs = selection.exposureTimeNs > 0 ? selection.exposureTimeNs : 3_333_333
+            }
             let initialLensPos = max(0.0, min(1.0, device.lensPosition))
             // Observe isAdjustingFocus via KVO so fast LiDAR/PDAF pulses shorter than the 45ms poll are never missed.
             self.pointFocusKvoToken = device.observe(\.isAdjustingFocus, options: [.new]) { [weak self] observedDevice, change in
@@ -332,7 +356,7 @@ final class CaptureEngine: NSObject,
                 }
                 device.focusPointOfInterest = rawPt
                 device.focusMode = .autoFocus
-                if selection.exposureMode == .antiBlurAutoIso,
+                if selection.exposureMode != .manual,
                    device.isExposurePointOfInterestSupported,
                    device.isExposureModeSupported(.continuousAutoExposure)
                 {
@@ -344,28 +368,20 @@ final class CaptureEngine: NSObject,
                     }
                     device.exposurePointOfInterest = rawPt
                     device.exposureMode = .continuousAutoExposure
-                    device.setExposureTargetBias(0.0, completionHandler: nil)
+                    let biasVal: Float = selection.exposureMode == .antiBlurAutoIso
+                        ? 0.0
+                        : Float(selection.exposureCompensation)
+                    let clampedBias = max(
+                        device.minExposureTargetBias,
+                        min(device.maxExposureTargetBias, biasVal)
+                    )
+                    device.setExposureTargetBias(clampedBias, completionHandler: nil)
                 }
                 device.unlockForConfiguration()
             } catch {
+                self.lockedPointFocusPoi = nil
                 self.cancelActivePointFocusLocked()
                 return
-            }
-
-            if selection.exposureMode == .antiBlurAutoIso,
-               device.isExposureModeSupported(.custom),
-               device.isExposureModeSupported(.continuousAutoExposure)
-            {
-                self.lockedAntiBlurShutterNs = 0
-                self.lockedAntiBlurIso = 0
-                self.lockedExposureTargetOffset = 0
-                let frameDur = CMTime(value: 1, timescale: CMTimeScale(max(1, self.currentFps)))
-                let targetNs = selection.exposureTimeNs > 0 ? selection.exposureTimeNs : 3_333_333
-                self.scheduleExposureRebalanceLocked(
-                    deviceUniqueId: device.uniqueID,
-                    targetExposureTimeNs: targetNs,
-                    frameDuration: frameDur
-                )
             }
 
             let startedAt = ProcessInfo.processInfo.systemUptime
@@ -443,6 +459,7 @@ final class CaptureEngine: NSObject,
         configQueue.sync {
             desiredMode = .standby
             cancelActivePointFocusLocked()
+            lockedPointFocusPoi = nil
             teardownEncoderAndTrackLocked()
             if session.isRunning {
                 session.stopRunning()
@@ -493,6 +510,7 @@ final class CaptureEngine: NSObject,
         if mode == .standby {
             rebalanceGeneration &+= 1
             cancelActivePointFocusLocked()
+            lockedPointFocusPoi = nil
             lockedAntiBlurShutterNs = 0
             lockedAntiBlurIso = 0
             lockedExposureTargetOffset = 0
@@ -804,6 +822,7 @@ final class CaptureEngine: NSObject,
         if currentInput == nil || currentLensId != targetDevice.uniqueID {
             if !currentLensId.isEmpty && currentLensId != targetDevice.uniqueID {
                 cancelActivePointFocusLocked()
+                lockedPointFocusPoi = nil
             }
             if let existingInput = currentInput {
                 session.removeInput(existingInput)
@@ -1082,7 +1101,9 @@ final class CaptureEngine: NSObject,
             device.setExposureModeCustom(duration: clampedDur, iso: clampedIso, completionHandler: nil)
         } else if device.isExposureModeSupported(.continuousAutoExposure) {
             if device.isExposurePointOfInterestSupported {
-                device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                device.exposurePointOfInterest = activePointFocusTarget
+                    ?? lockedPointFocusPoi
+                    ?? CGPoint(x: 0.5, y: 0.5)
             }
             device.exposureMode = .continuousAutoExposure
             let biasVal: Float = selection.exposureMode == .antiBlurAutoIso
@@ -1095,11 +1116,15 @@ final class CaptureEngine: NSObject,
             device.setExposureTargetBias(clampedBias, completionHandler: nil)
             if selection.exposureMode == .antiBlurAutoIso && supportsCustomExposure {
                 let targetNs: Int64 = selection.exposureTimeNs > 0 ? selection.exposureTimeNs : 3_333_333
-                scheduleExposureRebalanceLocked(
-                    deviceUniqueId: device.uniqueID,
-                    targetExposureTimeNs: targetNs,
-                    frameDuration: frameDuration
-                )
+                if activePointFocusTarget != nil {
+                    pendingPointFocusRebalanceNs = targetNs
+                } else {
+                    scheduleExposureRebalanceLocked(
+                        deviceUniqueId: device.uniqueID,
+                        targetExposureTimeNs: targetNs,
+                        frameDuration: frameDuration
+                    )
+                }
             }
         }
 
@@ -1175,6 +1200,11 @@ final class CaptureEngine: NSObject,
                   let device = self.readRuntimeMeta().0,
                   device.uniqueID == deviceUniqueId
             else {
+                return
+            }
+
+            if self.activePointFocusTarget != nil {
+                self.pendingPointFocusRebalanceNs = targetExposureTimeNs
                 return
             }
 
@@ -1292,6 +1322,7 @@ final class CaptureEngine: NSObject,
                   let device = self.readRuntimeMeta().0,
                   device.uniqueID == deviceUniqueId
             else {
+                self.lockedPointFocusPoi = nil
                 self.cancelActivePointFocusLocked()
                 return
             }
@@ -1312,6 +1343,7 @@ final class CaptureEngine: NSObject,
             let decision = evaluatePointFocusConvergence(
                 isAdjustingNow: adjustingNow,
                 sawAdjusting: self.pointFocusSawAdjusting,
+                deviceFocusLocked: device.focusMode == .locked,
                 elapsedSec: elapsed,
                 sinceAdjustingEndedSec: sinceEnded,
                 lensPositionDelta: lensDelta,
@@ -1330,7 +1362,10 @@ final class CaptureEngine: NSObject,
                 return
 
             case .fallbackContinuousAutoFocus:
+                let pendingRebalanceNs = self.pendingPointFocusRebalanceNs
+                self.lockedPointFocusPoi = nil
                 self.cancelActivePointFocusLocked()
+                let sel = self.readSelectionSnapshot()
                 do {
                     try device.lockForConfiguration()
                     if device.isFocusModeSupported(.continuousAutoFocus) {
@@ -1342,8 +1377,18 @@ final class CaptureEngine: NSObject,
                         }
                         device.focusMode = .continuousAutoFocus
                     }
+                    if sel.exposureMode != .manual,
+                       device.isExposurePointOfInterestSupported,
+                       device.isExposureModeSupported(.continuousAutoExposure)
+                    {
+                        device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                    }
                     device.unlockForConfiguration()
                 } catch {
+                    self.startDeferredPointFocusRebalanceIfNeededLocked(
+                        device: device,
+                        pendingTargetNs: pendingRebalanceNs
+                    )
                     return
                 }
                 self.capabilitiesLock.lock()
@@ -1354,15 +1399,24 @@ final class CaptureEngine: NSObject,
                 self.capabilitiesLock.unlock()
                 self.client.updateCapabilities(caps: updatedCaps)
                 self.onCapabilitiesRefreshed(updatedCaps)
+                self.startDeferredPointFocusRebalanceIfNeededLocked(
+                    device: device,
+                    pendingTargetNs: pendingRebalanceNs
+                )
                 return
 
             case .lockCurrentLensPosition:
+                let pendingRebalanceNs = self.pendingPointFocusRebalanceNs
                 self.cancelActivePointFocusLocked()
                 do {
                     try device.lockForConfiguration()
                     device.setFocusModeLocked(lensPosition: lensPos, completionHandler: nil)
                     device.unlockForConfiguration()
                 } catch {
+                    self.startDeferredPointFocusRebalanceIfNeededLocked(
+                        device: device,
+                        pendingTargetNs: pendingRebalanceNs
+                    )
                     return
                 }
 
@@ -1375,8 +1429,35 @@ final class CaptureEngine: NSObject,
                 self.capabilitiesLock.unlock()
                 self.client.updateCapabilities(caps: updatedCaps)
                 self.onCapabilitiesRefreshed(updatedCaps)
+                self.startDeferredPointFocusRebalanceIfNeededLocked(
+                    device: device,
+                    pendingTargetNs: pendingRebalanceNs
+                )
             }
         }
+    }
+
+    private func startDeferredPointFocusRebalanceIfNeededLocked(
+        device: AVCaptureDevice,
+        pendingTargetNs: Int64
+    ) {
+        let selection = readSelectionSnapshot()
+        guard pendingTargetNs > 0,
+               desiredMode != .standby,
+               session.isRunning,
+               selection.exposureMode == .antiBlurAutoIso,
+               device.isExposureModeSupported(.custom),
+               device.isExposureModeSupported(.continuousAutoExposure)
+        else {
+            return
+        }
+        let targetNs = selection.exposureTimeNs > 0 ? selection.exposureTimeNs : pendingTargetNs
+        let frameDur = CMTime(value: 1, timescale: CMTimeScale(max(1, currentFps)))
+        scheduleExposureRebalanceLocked(
+            deviceUniqueId: device.uniqueID,
+            targetExposureTimeNs: targetNs,
+            frameDuration: frameDur
+        )
     }
 
     // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate & MetadataDelegate

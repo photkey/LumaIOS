@@ -869,6 +869,13 @@ final class LumaCoreLogicTests: XCTestCase {
     }
 
     func testPointFocusConvergenceStateMachineCoversStartupScanAlreadyFocusedAndTimeout() {
+        // Macro ultra-wide identification strictly checks positive <= 50mm hardware focus distance.
+        XCTAssertTrue(isMacroCapableUltraWide(minimumFocusDistanceMm: 20))
+        XCTAssertTrue(isMacroCapableUltraWide(minimumFocusDistanceMm: 50))
+        XCTAssertFalse(isMacroCapableUltraWide(minimumFocusDistanceMm: 0))
+        XCTAssertFalse(isMacroCapableUltraWide(minimumFocusDistanceMm: -1))
+        XCTAssertFalse(isMacroCapableUltraWide(minimumFocusDistanceMm: 200))
+
         // Startup grace window stays >= 360ms at 60/120/240fps and relaxes up to ~533ms at 15fps.
         let grace60 = pointFocusStartupGraceSeconds(nominalFps: 60)
         XCTAssertEqual(grace60, 0.36, accuracy: 1e-6)
@@ -876,12 +883,15 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(pointFocusStartupGraceSeconds(nominalFps: 15), 8.0 / 15.0, accuracy: 1e-6)
         XCTAssertEqual(pointFocusStartupGraceSeconds(nominalFps: 0), 8.0 / 15.0, accuracy: 1e-6)
 
-        // 1. Regression for 160ms premature abort: ISP startup latency (180..300ms) must keep waiting.
-        for elapsed in [0.045, 0.180, 0.225, 0.315] {
+        // 1. Regression for premature abort: while focusMode is still .autoFocus (!deviceFocusLocked)
+        //    and no motor adjustment has been seen yet, wait up to 0.75s so slow ISP startup never
+        //    freezes a stale pre-click lens position.
+        for elapsed in [0.045, 0.180, 0.360, 0.540, 0.700] {
             XCTAssertEqual(
                 evaluatePointFocusConvergence(
                     isAdjustingNow: false,
                     sawAdjusting: false,
+                    deviceFocusLocked: false,
                     elapsedSec: elapsed,
                     sinceAdjustingEndedSec: nil,
                     lensPositionDelta: 0.0,
@@ -892,12 +902,14 @@ final class LumaCoreLogicTests: XCTestCase {
         }
 
         // 2. Normal scan observed: while adjusting, wait until timeout; after scan ends, wait for
-        //    post-scan settle (>= 40ms) and stable lensPosition (delta <= 0.004) before locking.
+        //    post-scan settle (>= 40ms), mode confirmation (deviceFocusLocked or >= 120ms quiet),
+        //    and stable lensPosition (delta <= 0.004) before locking.
         XCTAssertEqual(
             evaluatePointFocusConvergence(
                 isAdjustingNow: true,
                 sawAdjusting: true,
-                elapsedSec: 0.25,
+                deviceFocusLocked: false,
+                elapsedSec: 0.95,
                 sinceAdjustingEndedSec: nil,
                 lensPositionDelta: 0.05,
                 minStartupSettleSec: grace60
@@ -908,8 +920,22 @@ final class LumaCoreLogicTests: XCTestCase {
             evaluatePointFocusConvergence(
                 isAdjustingNow: false,
                 sawAdjusting: true,
+                deviceFocusLocked: true,
                 elapsedSec: 0.30,
                 sinceAdjustingEndedSec: 0.015,
+                lensPositionDelta: 0.001,
+                minStartupSettleSec: grace60
+            ),
+            .keepWaiting
+        )
+        // Brief mid-sweep pause while focusMode is still .autoFocus (!deviceFocusLocked) must wait.
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: false,
+                sawAdjusting: true,
+                deviceFocusLocked: false,
+                elapsedSec: 0.45,
+                sinceAdjustingEndedSec: 0.050,
                 lensPositionDelta: 0.001,
                 minStartupSettleSec: grace60
             ),
@@ -919,6 +945,7 @@ final class LumaCoreLogicTests: XCTestCase {
             evaluatePointFocusConvergence(
                 isAdjustingNow: false,
                 sawAdjusting: true,
+                deviceFocusLocked: true,
                 elapsedSec: 0.32,
                 sinceAdjustingEndedSec: 0.045,
                 lensPositionDelta: 0.02,
@@ -930,19 +957,21 @@ final class LumaCoreLogicTests: XCTestCase {
             evaluatePointFocusConvergence(
                 isAdjustingNow: false,
                 sawAdjusting: true,
+                deviceFocusLocked: true,
                 elapsedSec: 0.365,
-                sinceAdjustingEndedSec: 0.090,
+                sinceAdjustingEndedSec: 0.045,
                 lensPositionDelta: 0.002,
                 minStartupSettleSec: grace60
             ),
             .lockCurrentLensPosition
         )
 
-        // 3. Fast KVO-captured pulse (< 45ms between polls) locks as soon as settled and lens stable.
+        // 3. Fast KVO-captured pulse (< 45ms) locks once deviceFocusLocked confirms completion.
         XCTAssertEqual(
             evaluatePointFocusConvergence(
                 isAdjustingNow: false,
                 sawAdjusting: true,
+                deviceFocusLocked: true,
                 elapsedSec: 0.270,
                 sinceAdjustingEndedSec: 0.045,
                 lensPositionDelta: 0.001,
@@ -951,12 +980,26 @@ final class LumaCoreLogicTests: XCTestCase {
             .lockCurrentLensPosition
         )
 
-        // 4. Target already in focus (no motor movement): waits through startup grace, then locks in place.
+        // 4. Target already in focus: fast-locks once AVFoundation flips focusMode to .locked (>= 120ms),
+        //    or after 0.75s stationary fallback if focusMode stayed unconfirmed.
         XCTAssertEqual(
             evaluatePointFocusConvergence(
                 isAdjustingNow: false,
                 sawAdjusting: false,
-                elapsedSec: 0.36,
+                deviceFocusLocked: true,
+                elapsedSec: 0.180,
+                sinceAdjustingEndedSec: nil,
+                lensPositionDelta: 0.001,
+                minStartupSettleSec: grace60
+            ),
+            .lockCurrentLensPosition
+        )
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: false,
+                sawAdjusting: false,
+                deviceFocusLocked: false,
+                elapsedSec: 0.76,
                 sinceAdjustingEndedSec: nil,
                 lensPositionDelta: 0.006,
                 minStartupSettleSec: grace60
@@ -967,7 +1010,8 @@ final class LumaCoreLogicTests: XCTestCase {
             evaluatePointFocusConvergence(
                 isAdjustingNow: false,
                 sawAdjusting: false,
-                elapsedSec: 0.405,
+                deviceFocusLocked: false,
+                elapsedSec: 0.80,
                 sinceAdjustingEndedSec: nil,
                 lensPositionDelta: 0.001,
                 minStartupSettleSec: grace60
@@ -975,12 +1019,26 @@ final class LumaCoreLogicTests: XCTestCase {
             .lockCurrentLensPosition
         )
 
-        // 5. Hunting past 1.50s timeout falls back to continuous autofocus.
+        // 5. Hunting past 2.00s timeout falls back to continuous autofocus (full-stroke sweeps at
+        //    1.05..1.80s are allowed to complete cleanly).
         XCTAssertEqual(
             evaluatePointFocusConvergence(
                 isAdjustingNow: true,
                 sawAdjusting: true,
-                elapsedSec: 1.50,
+                deviceFocusLocked: false,
+                elapsedSec: 1.60,
+                sinceAdjustingEndedSec: nil,
+                lensPositionDelta: 0.01,
+                minStartupSettleSec: grace60
+            ),
+            .keepWaiting
+        )
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: true,
+                sawAdjusting: true,
+                deviceFocusLocked: false,
+                elapsedSec: 2.00,
                 sinceAdjustingEndedSec: nil,
                 lensPositionDelta: 0.01,
                 minStartupSettleSec: grace60
