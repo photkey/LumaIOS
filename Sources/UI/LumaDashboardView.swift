@@ -806,13 +806,14 @@ struct CameraPreviewRepresentable: UIViewRepresentable {
         let view = PreviewLayerHostView()
         view.setSession(session)
         view.previewLayer.videoGravity = .resizeAspect
-        view.applyOrientation(rotation90: rotation90, mirrorH: mirrorH, pipelineRevision: pipelineRevision)
+        view.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
         return view
     }
 
     func updateUIView(_ uiView: PreviewLayerHostView, context: Context) {
+        let _ = pipelineRevision
         uiView.setSession(session)
-        uiView.applyOrientation(rotation90: rotation90, mirrorH: mirrorH, pipelineRevision: pipelineRevision)
+        uiView.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
     }
 
     static func dismantleUIView(_ uiView: PreviewLayerHostView, coordinator: ()) {
@@ -823,7 +824,6 @@ struct CameraPreviewRepresentable: UIViewRepresentable {
 final class PreviewLayerHostView: UIView {
     private var desiredRotation90: Int = 1
     private var desiredMirrorH: Bool = false
-    private var lastPipelineRevision: UInt64 = 0
     private nonisolated(unsafe) var startRunningToken: NSObjectProtocol?
     private var connectionObservation: NSKeyValueObservation?
 
@@ -881,10 +881,9 @@ final class PreviewLayerHostView: UIView {
         }
     }
 
-    func applyOrientation(rotation90: Int, mirrorH: Bool, pipelineRevision: UInt64) {
+    func applyOrientation(rotation90: Int, mirrorH: Bool) {
         desiredRotation90 = ((rotation90 % 4) + 4) % 4
         desiredMirrorH = mirrorH
-        lastPipelineRevision = pipelineRevision
         syncConnectionOrientation()
     }
 

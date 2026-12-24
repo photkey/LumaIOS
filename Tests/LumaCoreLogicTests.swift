@@ -606,14 +606,14 @@ final class LumaCoreLogicTests: XCTestCase {
         ])
 
         XCTAssertEqual(
-            labeled.map { ($0.uniqueId, $0.label) },
+            labeled,
             [
-                ("back-wide", "后置广角"),
-                ("back-ultra", "后置超广角 (微距)"),
-                ("back-tele-b", "后置长焦 1"),
-                ("back-tele-a", "后置长焦 2"),
-                ("front-wide", "前置广角"),
-                ("usb-cam", "USB Capture"),
+                LabeledPhysicalCamera(uniqueId: "back-wide", label: "后置广角", position: .back, lensKind: .wide),
+                LabeledPhysicalCamera(uniqueId: "back-ultra", label: "后置超广角 (微距)", position: .back, lensKind: .ultraWide),
+                LabeledPhysicalCamera(uniqueId: "back-tele-b", label: "后置长焦 1", position: .back, lensKind: .telephoto),
+                LabeledPhysicalCamera(uniqueId: "back-tele-a", label: "后置长焦 2", position: .back, lensKind: .telephoto),
+                LabeledPhysicalCamera(uniqueId: "front-wide", label: "前置广角", position: .front, lensKind: .wide),
+                LabeledPhysicalCamera(uniqueId: "usb-cam", label: "USB Capture", position: .other, lensKind: .other),
             ]
         )
 
