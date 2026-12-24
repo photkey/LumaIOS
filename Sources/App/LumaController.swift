@@ -516,6 +516,9 @@ final class LumaController {
             captureEngine?.applyDynamicLiveBitrate(bitrateBps: nextBitrateBps)
 
         case let .bindRequestReceived(requestId, hostName, timeoutSec):
+            if !statusMessage.contains("存储空间不足") {
+                statusMessage = ""
+            }
             startBindCountdown(
                 requestId: requestId,
                 hostName: hostName,
@@ -541,6 +544,14 @@ final class LumaController {
             syncCellularHotStandbyGating()
             syncTelemetryLoop()
             statusMessage = "存储空间不足 (<512MB)，已自动切回待命"
+
+        case let .protocolVersionMismatch(_, _, reason):
+            hostRequestedMode = .standby
+            postStopDraining = false
+            statusMessage = reason
+            syncEffectiveCapturePipeline()
+            syncCellularHotStandbyGating()
+            syncTelemetryLoop()
         }
     }
 

@@ -2554,6 +2554,8 @@ public enum MobileEvent: Equatable, Hashable {
     )
     case storageFull(epoch: UInt64
     )
+    case protocolVersionMismatch(mobileVersion: UInt16, hostVersion: UInt16, reason: String
+    )
 
 
 
@@ -2609,6 +2611,9 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         )
         
         case 12: return .storageFull(epoch: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        case 13: return .protocolVersionMismatch(mobileVersion: try FfiConverterUInt16.read(from: &buf), hostVersion: try FfiConverterUInt16.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -2686,6 +2691,13 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         case let .storageFull(epoch):
             writeInt(&buf, Int32(12))
             FfiConverterUInt64.write(epoch, into: &buf)
+            
+        
+        case let .protocolVersionMismatch(mobileVersion,hostVersion,reason):
+            writeInt(&buf, Int32(13))
+            FfiConverterUInt16.write(mobileVersion, into: &buf)
+            FfiConverterUInt16.write(hostVersion, into: &buf)
+            FfiConverterString.write(reason, into: &buf)
             
         }
     }

@@ -29,16 +29,17 @@ use crate::mobile_client::spool::{
 };
 use crate::protocol::{
     ALPN_LTP_V2, BACKFILL_INFLIGHT_DRAIN_MAX_BYTES, BACKFILL_INFLIGHT_STREAMING_MAX_BYTES,
-    BIND_CONFIRM_TIMEOUT_SECS, ClientConfig, ClientError, ClientMsg, ColorSpec, DeviceCapabilities,
-    HostMsg, IrohRelayMode, LIVE_MOBILE_RAM_BUDGET_BYTES, LTP_FRAME_HEADER_LEN,
-    LTP_PROTOCOL_VERSION, LinkPathKind, LtpFrameHeader, LumaRoutingMode, MIN_LIVE_ABR_BITRATE_BPS,
-    MODE_LIVE, MODE_RECORD, MODE_STANDBY, MobileConnState, MobileEvent, MobileEventListener,
-    MobileNetworkKind, PRIO_BACKFILL, PRIO_CONTROL, PRIO_LIVE_BASE, PRIO_LIVE_ENH,
+    BIND_CONFIRM_TIMEOUT_SECS, ClientConfig, ClientError, ClientMsg, ColorSpec, CtrlStreamStatus,
+    DeviceCapabilities, HostMsg, IrohRelayMode, LIVE_MOBILE_RAM_BUDGET_BYTES,
+    LTP_FRAME_HEADER_LEN, LTP_PROTOCOL_VERSION, LinkPathKind, LtpFrameHeader, LumaRoutingMode,
+    MIN_LIVE_ABR_BITRATE_BPS, MODE_LIVE, MODE_RECORD, MODE_STANDBY, MobileConnState, MobileEvent,
+    MobileEventListener, MobileNetworkKind, PRIO_BACKFILL, PRIO_LIVE_BASE, PRIO_LIVE_ENH,
     Rotation90, TelemetrySnapshot, ThermalState, TrackBeginParams, TrackStopReason,
-    UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, annexb_has_parameter_sets,
+    UNI_STREAM_BACKFILL, UNI_STREAM_LIVE_FRAME, accept_ctrl_uni, annexb_has_parameter_sets,
     encode_endpoint_id, extract_hevc_sps_max_sub_layers_minus1, extract_hevc_tid,
-    format_device_code, hvcc_to_annexb, is_ctrl_wire_format_error, next_conn_gen,
-    normalize_device_code, parse_endpoint_id, read_ctrl_msg, write_ctrl_msg,
+    format_device_code, format_protocol_version_mismatch, hvcc_to_annexb, next_conn_gen,
+    normalize_device_code, open_ctrl_uni, parse_endpoint_id, read_ctrl_msg, reject_ctrl_uni,
+    write_ctrl_msg,
 };
 use crate::registry::acquire_device_code_udp;
 use crate::transport_iroh::{
@@ -839,6 +840,7 @@ struct SessionShared {
     network_kind: AtomicU8,
     connected: AtomicBool,
     manual_disconnect: AtomicBool,
+    version_mismatch_paused: AtomicBool,
     reconnect_seq: AtomicU64,
     short_session_backoff_ms: AtomicU64,
     ping_seq: AtomicU64,
@@ -1658,6 +1660,9 @@ impl LumaMobileClient {
     pub fn start(&self, capabilities: DeviceCapabilities) -> Result<(), ClientError> {
         self.shared.manual_disconnect.store(false, Ordering::Release);
         self.shared
+            .version_mismatch_paused
+            .store(false, Ordering::Release);
+        self.shared
             .ingest
             .set_configured_live_bitrate(capabilities.current_selection.live_bitrate_bps.max(0) as u32);
         *self
@@ -1727,6 +1732,12 @@ impl LumaMobileClient {
             .clone()
             .ok_or(ClientError::NotPaired)?;
         self.shared.manual_disconnect.store(false, Ordering::Release);
+        self.shared
+            .version_mismatch_paused
+            .store(false, Ordering::Release);
+        self.shared
+            .short_session_backoff_ms
+            .store(0, Ordering::Release);
         spawn_device_code_acquire_supervisor(Arc::clone(&self.shared));
         if !self.shared.connected.load(Ordering::Acquire) {
             let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
@@ -1865,7 +1876,7 @@ impl LumaMobileClient {
                         )
                 })
             };
-            if should_upgrade_mbb {
+            if should_upgrade_mbb && !self.shared.version_mismatch_paused.load(Ordering::Acquire) {
                 self.shared
                     .short_session_backoff_ms
                     .store(0, Ordering::Release);
@@ -2034,6 +2045,7 @@ impl LumaMobileClient {
             network_kind: AtomicU8::new(MobileNetworkKind::Unknown.to_u8()),
             connected: AtomicBool::new(false),
             manual_disconnect: AtomicBool::new(false),
+            version_mismatch_paused: AtomicBool::new(false),
             reconnect_seq: AtomicU64::new(0),
             short_session_backoff_ms: AtomicU64::new(0),
             ping_seq: AtomicU64::new(1),
@@ -2141,47 +2153,45 @@ async fn handle_incoming_ltp_v2(
     }
     let remote_id = conn.remote_id();
 
-    let mut ctrl_recv = tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            let mut uni = conn
-                .accept_uni()
-                .await
-                .map_err(|e| format!("accept_uni bind ctrl: {e}"))?;
-            let mut kind = [0u8; 1];
-            match uni.read_exact(&mut kind).await {
-                Ok(()) if kind[0] == UNI_STREAM_CONTROL => return Ok::<_, String>(uni),
-                Ok(_) => continue,
-                Err(e) => return Err(format!("read uni prelude: {e}")),
-            }
-        }
-    })
-    .await
-    .map_err(|_| "incoming control stream timeout".to_string())??;
+    let (mut ctrl_recv, status, host_ver) =
+        tokio::time::timeout(Duration::from_secs(6), accept_ctrl_uni(&conn))
+            .await
+            .map_err(|_| "incoming control stream timeout".to_string())??;
+
+    if status != CtrlStreamStatus::Ok {
+        conn.close(1u32.into(), b"unexpected_ctrl_status");
+        return Ok(());
+    }
+    if host_ver != LTP_PROTOCOL_VERSION {
+        let reason =
+            format_protocol_version_mismatch("手机", LTP_PROTOCOL_VERSION, "电脑", host_ver);
+        shared.listener.on_event(MobileEvent::ProtocolVersionMismatch {
+            mobile_version: LTP_PROTOCOL_VERSION,
+            host_version: host_ver,
+            reason,
+        });
+        reject_ctrl_uni(
+            &conn,
+            CtrlStreamStatus::VersionMismatch,
+            1,
+            b"protocol_version_mismatch",
+        )
+        .await;
+        return Ok(());
+    }
 
     let Some(first_msg) = tokio::time::timeout(
         Duration::from_secs(6),
         read_ctrl_msg::<_, HostMsg>(&mut ctrl_recv),
     )
     .await
-    .map_err(|_| "incoming first HostMsg timeout".to_string())??
+    .map_err(|_| "incoming first HostMsg timeout".to_string())?
+    .map_err(|e| e.to_string())?
     else {
         return Ok(());
     };
 
-    let mut ctrl_send = conn
-        .open_uni()
-        .await
-        .map_err(|e| format!("open_uni bind resp: {e}"))?;
-    ctrl_send
-        .set_incremental(false)
-        .map_err(|e| format!("set_incremental: {e}"))?;
-    ctrl_send
-        .set_priority(PRIO_CONTROL)
-        .map_err(|e| format!("set_priority: {e}"))?;
-    ctrl_send
-        .write_all(&[UNI_STREAM_CONTROL])
-        .await
-        .map_err(|e| format!("write ctrl prelude: {e}"))?;
+    let mut ctrl_send = open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await?;
 
     match first_msg {
         HostMsg::BindRequest {
@@ -2328,6 +2338,9 @@ async fn handle_incoming_ltp_v2(
                 return Ok(());
             }
 
+            shared
+                .version_mismatch_paused
+                .store(false, Ordering::Release);
             shared.stop_unpaired_presence_supervisor();
             shared.clock.seed_from_host_utc(host_utc_us);
             shared.sync_endpoint_relay_policy().await;
@@ -2524,10 +2537,7 @@ fn spawn_unpaired_presence_supervisor(shared: Arc<SessionShared>) {
                     let code_c = advertised_code.clone();
                     let _ = tokio::time::timeout(Duration::from_secs(3), async move {
                         if let Ok(conn) = ep_c.connect(dial_addr, ALPN_LTP_V2).await {
-                            if let Ok(mut send) = conn.open_uni().await {
-                                let _ = send.set_incremental(false);
-                                let _ = send.set_priority(PRIO_CONTROL);
-                                let _ = send.write_all(&[UNI_STREAM_CONTROL]).await;
+                            if let Ok(mut send) = open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await {
                                 let _ = write_ctrl_msg(
                                     &mut send,
                                     &ClientMsg::LanPresence {
@@ -2561,6 +2571,9 @@ fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
 }
 
 fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_backoff: Duration) {
+    if shared.version_mismatch_paused.load(Ordering::Acquire) {
+        return;
+    }
     let mut guard = shared
         .reconnect_task
         .lock()
@@ -2574,7 +2587,9 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
         let mut backoff = initial_backoff;
         let mut reconnecting_emitted = false;
         loop {
-            if s.manual_disconnect.load(Ordering::Acquire) {
+            if s.manual_disconnect.load(Ordering::Acquire)
+                || s.version_mismatch_paused.load(Ordering::Acquire)
+            {
                 break;
             }
             let Some(saved) = s
@@ -2637,18 +2652,35 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 Ok(Ok(conn)) => {
                     if conn.remote_id() != saved.host_endpoint_id {
                         conn.close(401u32.into(), b"host_id_mismatch");
-                    } else if let Err(err) =
-                        perform_hello_and_activate(Arc::clone(&s), ep, conn, saved.clone()).await
-                    {
-                        debug!("mobile Hello/MBB attempt failed: {err}");
-                        if err == "untrusted_host" {
-                            apply_remote_unpair(&s, "桌面端已解除绑定".to_string(), false);
-                            break;
-                        }
                     } else {
-                        backoff = Duration::from_millis(300);
-                        reconnecting_emitted = false;
-                        continue;
+                        match perform_hello_and_activate(Arc::clone(&s), ep, conn, saved.clone())
+                            .await
+                        {
+                            Ok(()) => {
+                                backoff = Duration::from_millis(300);
+                                reconnecting_emitted = false;
+                                continue;
+                            }
+                            Err(HelloError::UntrustedHost) => {
+                                apply_remote_unpair(&s, "桌面端已解除绑定".to_string(), false);
+                                break;
+                            }
+                            Err(HelloError::VersionMismatch {
+                                mobile_version,
+                                host_version,
+                            }) => {
+                                apply_protocol_version_mismatch(
+                                    &s,
+                                    &saved,
+                                    mobile_version,
+                                    host_version,
+                                );
+                                break;
+                            }
+                            Err(HelloError::Transient(err)) => {
+                                debug!("mobile Hello/MBB attempt failed: {err}");
+                            }
+                        }
                     }
                 }
                 Ok(Err(err)) => {
@@ -2692,26 +2724,28 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
     *guard = Some((my_seq, task));
 }
 
+enum HelloError {
+    UntrustedHost,
+    VersionMismatch {
+        mobile_version: u16,
+        host_version: u16,
+    },
+    Transient(String),
+}
+
 async fn perform_hello_and_activate(
     shared: Arc<SessionShared>,
     ep: Endpoint,
     conn: Connection,
     saved: SavedPairingRecord,
-) -> Result<(), String> {
-    let mut ctrl_send = tokio::time::timeout(Duration::from_secs(4), conn.open_uni())
-        .await
-        .map_err(|_| "open_uni Hello timeout".to_string())?
-        .map_err(|e| format!("open_uni Hello: {e}"))?;
-    ctrl_send
-        .set_incremental(false)
-        .map_err(|e| format!("set_incremental: {e}"))?;
-    ctrl_send
-        .set_priority(PRIO_CONTROL)
-        .map_err(|e| format!("set_priority: {e}"))?;
-    ctrl_send
-        .write_all(&[UNI_STREAM_CONTROL])
-        .await
-        .map_err(|e| format!("write ctrl prelude: {e}"))?;
+) -> Result<(), HelloError> {
+    let mut ctrl_send = tokio::time::timeout(
+        Duration::from_secs(4),
+        open_ctrl_uni(&conn, CtrlStreamStatus::Ok),
+    )
+    .await
+    .map_err(|_| HelloError::Transient("open_uni Hello timeout".to_string()))?
+    .map_err(HelloError::Transient)?;
 
     let spooled_epochs = shared.spool.summaries();
     let device_code = {
@@ -2723,41 +2757,43 @@ async fn perform_hello_and_activate(
         }
     };
     let hello = ClientMsg::Hello {
-        protocol_version: LTP_PROTOCOL_VERSION,
         device_code,
         spooled_epochs,
     };
-    write_ctrl_msg(&mut ctrl_send, &hello).await?;
+    write_ctrl_msg(&mut ctrl_send, &hello)
+        .await
+        .map_err(HelloError::Transient)?;
 
-    let mut ctrl_recv = tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            let mut uni = conn
-                .accept_uni()
-                .await
-                .map_err(|e| format!("accept_uni HelloAck: {e}"))?;
-            let mut kind = [0u8; 1];
-            match uni.read_exact(&mut kind).await {
-                Ok(()) if kind[0] == UNI_STREAM_CONTROL => return Ok::<_, String>(uni),
-                Ok(_) => continue,
-                Err(e) => return Err(format!("read HelloAck prelude: {e}")),
-            }
-        }
-    })
-    .await
-    .map_err(|_| "accept_uni HelloAck timeout".to_string())??;
+    let (mut ctrl_recv, status, host_ver) =
+        tokio::time::timeout(Duration::from_secs(6), accept_ctrl_uni(&conn))
+            .await
+            .map_err(|_| HelloError::Transient("accept_uni HelloAck timeout".to_string()))?
+            .map_err(HelloError::Transient)?;
+
+    if status == CtrlStreamStatus::VersionMismatch || host_ver != LTP_PROTOCOL_VERSION {
+        conn.close(1u32.into(), b"protocol_version_mismatch");
+        return Err(HelloError::VersionMismatch {
+            mobile_version: LTP_PROTOCOL_VERSION,
+            host_version: host_ver,
+        });
+    }
+    if status == CtrlStreamStatus::UntrustedPeer {
+        conn.close(401u32.into(), b"untrusted_host");
+        return Err(HelloError::UntrustedHost);
+    }
 
     let Some(ack) = tokio::time::timeout(
         Duration::from_secs(6),
         read_ctrl_msg::<_, HostMsg>(&mut ctrl_recv),
     )
     .await
-    .map_err(|_| "read HelloAck timeout".to_string())??
+    .map_err(|_| HelloError::Transient("read HelloAck timeout".to_string()))?
+    .map_err(|e| HelloError::Transient(e.to_string()))?
     else {
-        return Err("closed before HelloAck".into());
+        return Err(HelloError::Transient("closed before HelloAck".into()));
     };
 
     let HostMsg::HelloAck {
-        accepted,
         host_utc_us,
         iroh_relay_mode,
         custom_iroh_relay_urls,
@@ -2767,13 +2803,8 @@ async fn perform_hello_and_activate(
     } = ack
     else {
         conn.close(1u32.into(), b"expected_hello_ack");
-        return Err("expected HostMsg::HelloAck".into());
+        return Err(HelloError::Transient("expected HostMsg::HelloAck".into()));
     };
-
-    if !accepted {
-        conn.close(401u32.into(), b"hello_rejected");
-        return Err("untrusted_host".into());
-    }
 
     if !shared.connected.load(Ordering::Acquire) {
         shared.clock.reset_filter();
@@ -2819,7 +2850,7 @@ async fn perform_hello_and_activate(
             &conn,
         )
         .await
-        .ok_or_else(|| "pairing cleared during handshake".to_string())?;
+        .ok_or_else(|| HelloError::Transient("pairing cleared during handshake".to_string()))?;
 
     let caps_opt = shared
         .last_capabilities
@@ -2831,6 +2862,7 @@ async fn perform_hello_and_activate(
     }
 
     activate_ltp_v2_session(shared, ep, conn, ctrl_send, ctrl_recv, updated)
+        .map_err(HelloError::Transient)
 }
 
 async fn finish_and_drain_ctrl(
@@ -2881,6 +2913,9 @@ fn activate_ltp_v2_session(
         shared.spool.reset_backfill_cursors_to_ack();
         shared.ingest.set_ctrl_sender(Some(ctrl_tx.clone()));
         shared.active_session_gen.store(conn_gen, Ordering::Release);
+        shared
+            .version_mismatch_paused
+            .store(false, Ordering::Release);
         shared.connected.store(true, Ordering::Release);
         shared.path_kind.store(pk.to_u8(), Ordering::Release);
         shared.srtt_us.store(srtt, Ordering::Release);
@@ -2951,7 +2986,7 @@ fn activate_ltp_v2_session(
                             }
                             Ok(None) => break,
                             Err(err) => {
-                                wire_err = is_ctrl_wire_format_error(&err);
+                                wire_err = err.is_wire_format();
                                 debug!("mobile ctrl read error: {err}");
                                 break;
                             }
@@ -2977,6 +3012,7 @@ fn activate_ltp_v2_session(
                         .unwrap_or_else(|e| e.into_inner())
                         .is_some()
                         && !s.manual_disconnect.load(Ordering::Acquire)
+                        && !s.version_mismatch_paused.load(Ordering::Acquire)
                     {
                         s.emit_connection_changed(MobileConnState::Reconnecting, &host_id);
                         spawn_reconnect_supervisor(Arc::clone(&s));
@@ -3945,7 +3981,37 @@ fn compute_backfill_inflight_cap(conn: &Connection, is_streaming: bool) -> usize
         .clamp(64 * 1024, BACKFILL_INFLIGHT_STREAMING_MAX_BYTES)
 }
 
+fn apply_protocol_version_mismatch(
+    shared: &Arc<SessionShared>,
+    saved: &SavedPairingRecord,
+    mobile_version: u16,
+    host_version: u16,
+) {
+    shared
+        .version_mismatch_paused
+        .store(true, Ordering::Release);
+    shared.teardown_session_only_sync(b"protocol_version_mismatch");
+    shared
+        .path_kind
+        .store(LinkPathKind::Disconnected.to_u8(), Ordering::Release);
+    shared.srtt_us.store(0, Ordering::Release);
+    let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
+    shared.emit_connection_changed(MobileConnState::Idle, &bound_host_id);
+    let reason =
+        format_protocol_version_mismatch("手机", mobile_version, "电脑", host_version);
+    shared
+        .listener
+        .on_event(MobileEvent::ProtocolVersionMismatch {
+            mobile_version,
+            host_version,
+            reason,
+        });
+}
+
 fn apply_remote_unpair(shared: &Arc<SessionShared>, reason: String, emit_unpaired_ev: bool) {
+    shared
+        .version_mismatch_paused
+        .store(false, Ordering::Release);
     shared.stop_reconnect_supervisor();
     {
         let _io_guard = shared
@@ -4085,11 +4151,26 @@ mod tests {
 
     #[test]
     fn ctrl_wire_format_error_and_reconnect_delay_backoff() {
-        assert!(is_ctrl_wire_format_error("ctrl decode: bad enum"));
-        assert!(is_ctrl_wire_format_error("trailing 3 bytes in ctrl frame"));
-        assert!(is_ctrl_wire_format_error("invalid ctrl payload length: 0"));
-        assert!(!is_ctrl_wire_format_error("ctrl read header: reset by peer"));
-        assert!(!is_ctrl_wire_format_error("ctrl read payload: unexpected eof"));
+        use crate::protocol::{
+            CTRL_STREAM_HEADER_LEN, CtrlFrameError, UNI_STREAM_CONTROL, decode_ctrl_stream_header,
+            encode_ctrl_stream_header,
+        };
+
+        for st in [
+            CtrlStreamStatus::Ok,
+            CtrlStreamStatus::VersionMismatch,
+            CtrlStreamStatus::UntrustedPeer,
+        ] {
+            let hdr = encode_ctrl_stream_header(st, 42);
+            assert_eq!(hdr.len(), CTRL_STREAM_HEADER_LEN);
+            assert_eq!(hdr[0], UNI_STREAM_CONTROL);
+            assert_eq!(decode_ctrl_stream_header(&hdr).unwrap(), (st, 42));
+        }
+        assert!(decode_ctrl_stream_header(&[UNI_STREAM_CONTROL, 0xFF, 5, 0]).is_err());
+        assert!(decode_ctrl_stream_header(&[0x02, 0x00, 5, 0]).is_err());
+
+        assert!(CtrlFrameError::WireFormat("ctrl decode: bad enum".into()).is_wire_format());
+        assert!(!CtrlFrameError::Io("ctrl read header: reset".into()).is_wire_format());
 
         let mut prev = 0u64;
         for expected_ms in [300u64, 600, 1200, 2400, 4800, 9600, 15_000, 15_000] {

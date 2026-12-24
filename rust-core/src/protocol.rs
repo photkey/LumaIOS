@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Single unified LTP v2 QUIC ALPN and DNS-SD service name.
 pub const ALPN_LTP_V2: &[u8] = b"luma/v2";
-pub const LTP_PROTOCOL_VERSION: u16 = 4;
+pub const LTP_PROTOCOL_VERSION: u16 = 5;
 pub const LUMA_MDNS_SERVICE_NAME: &str = "luma1";
 
 /// Default desktop LAN UDP port and stateless `LUMAUDP2` relay port.
@@ -25,6 +25,137 @@ pub const PRIO_BACKFILL: i32 = 0;
 pub const UNI_STREAM_CONTROL: u8 = 0x01;
 pub const UNI_STREAM_LIVE_FRAME: u8 = 0x02;
 pub const UNI_STREAM_BACKFILL: u8 = 0x03;
+
+/// Fixed 4-byte `UNI_STREAM_CONTROL` stream header (`[0x01, status: u8, protocol_version: u16 LE]`),
+/// parsed and verified BEFORE any `postcard`-encoded control frame is read or written.
+pub const CTRL_STREAM_HEADER_LEN: usize = 4;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtrlStreamStatus {
+    Ok = 0x00,
+    VersionMismatch = 0x01,
+    UntrustedPeer = 0x02,
+}
+
+impl CtrlStreamStatus {
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+impl TryFrom<u8> for CtrlStreamStatus {
+    type Error = String;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0x00 => Ok(Self::Ok),
+            0x01 => Ok(Self::VersionMismatch),
+            0x02 => Ok(Self::UntrustedPeer),
+            _ => Err(format!("invalid control stream status {value:#04x}")),
+        }
+    }
+}
+
+#[inline]
+#[must_use]
+pub const fn encode_ctrl_stream_header(
+    status: CtrlStreamStatus,
+    protocol_version: u16,
+) -> [u8; CTRL_STREAM_HEADER_LEN] {
+    let ver = protocol_version.to_le_bytes();
+    [UNI_STREAM_CONTROL, status.as_u8(), ver[0], ver[1]]
+}
+
+#[inline]
+pub fn decode_ctrl_stream_header(
+    bytes: &[u8; CTRL_STREAM_HEADER_LEN],
+) -> Result<(CtrlStreamStatus, u16), String> {
+    if bytes[0] != UNI_STREAM_CONTROL {
+        return Err(format!(
+            "invalid control stream prelude {:#04x} (expected {UNI_STREAM_CONTROL:#04x})",
+            bytes[0]
+        ));
+    }
+    let status = CtrlStreamStatus::try_from(bytes[1])?;
+    let version = u16::from_le_bytes([bytes[2], bytes[3]]);
+    Ok((status, version))
+}
+
+#[must_use]
+pub fn format_protocol_version_mismatch(
+    local_role: &str,
+    local_ver: u16,
+    remote_role: &str,
+    remote_ver: u16,
+) -> String {
+    format!("协议版本不匹配（{local_role} v{local_ver} / {remote_role} v{remote_ver}），请将两端升级至同一版本")
+}
+
+/// Opens a `PRIO_CONTROL` unidirectional QUIC stream and writes the fixed 4-byte control header.
+pub async fn open_ctrl_uni(
+    conn: &iroh::endpoint::Connection,
+    status: CtrlStreamStatus,
+) -> Result<iroh::endpoint::SendStream, String> {
+    let mut send = conn
+        .open_uni()
+        .await
+        .map_err(|e| format!("open_uni ctrl: {e}"))?;
+    send.set_incremental(false)
+        .map_err(|e| format!("set_incremental: {e}"))?;
+    send.set_priority(PRIO_CONTROL)
+        .map_err(|e| format!("set_priority: {e}"))?;
+    let hdr = encode_ctrl_stream_header(status, LTP_PROTOCOL_VERSION);
+    send.write_all(&hdr)
+        .await
+        .map_err(|e| format!("write ctrl stream header: {e}"))?;
+    Ok(send)
+}
+
+/// Sends a zero-payload 4-byte rejection control stream (`VersionMismatch` or `UntrustedPeer`),
+/// drains delivery briefly, and closes the QUIC connection.
+pub async fn reject_ctrl_uni(
+    conn: &iroh::endpoint::Connection,
+    status: CtrlStreamStatus,
+    close_code: u32,
+    close_reason: &[u8],
+) {
+    if let Ok(mut send) = open_ctrl_uni(conn, status).await {
+        let _ = send.finish();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), send.stopped()).await;
+    }
+    conn.close(close_code.into(), close_reason);
+}
+
+/// Accepts the next `UNI_STREAM_CONTROL` unidirectional QUIC stream on `conn` (skipping any
+/// media streams) and parses its fixed 4-byte `(CtrlStreamStatus, peer_protocol_version)` header.
+pub async fn accept_ctrl_uni(
+    conn: &iroh::endpoint::Connection,
+) -> Result<(iroh::endpoint::RecvStream, CtrlStreamStatus, u16), String> {
+    loop {
+        let mut uni = conn
+            .accept_uni()
+            .await
+            .map_err(|e| format!("accept_uni ctrl: {e}"))?;
+        let mut kind = [0u8; 1];
+        match uni.read_exact(&mut kind).await {
+            Ok(()) if kind[0] == UNI_STREAM_CONTROL => {
+                let mut tail = [0u8; CTRL_STREAM_HEADER_LEN - 1];
+                uni.read_exact(&mut tail)
+                    .await
+                    .map_err(|e| format!("read ctrl stream header: {e}"))?;
+                let hdr = [UNI_STREAM_CONTROL, tail[0], tail[1], tail[2]];
+                let (status, peer_ver) = decode_ctrl_stream_header(&hdr)?;
+                return Ok((uni, status, peer_ver));
+            }
+            Ok(()) | Err(iroh::endpoint::ReadExactError::FinishedEarly(_)) => continue,
+            Err(e) => return Err(format!("read uni prelude: {e}")),
+        }
+    }
+}
 
 /// Monotonic process-wide connection generation counter replacing `Connection::stable_id()`.
 #[inline]
@@ -983,6 +1114,11 @@ pub enum MobileEvent {
     StorageFull {
         epoch: u64,
     },
+    ProtocolVersionMismatch {
+        mobile_version: u16,
+        host_version: u16,
+        reason: String,
+    },
 }
 
 #[cfg_attr(feature = "mobile", uniffi::export(callback_interface))]
@@ -1420,7 +1556,6 @@ pub enum ClientMsg {
         reason: String,
     },
     Hello {
-        protocol_version: u16,
         device_code: String,
         spooled_epochs: Vec<EpochSpoolSummary>,
     },
@@ -1452,7 +1587,6 @@ pub enum HostMsg {
         routing_mode: LumaRoutingMode,
     },
     HelloAck {
-        accepted: bool,
         host_utc_us: i64,
         iroh_relay_mode: IrohRelayMode,
         custom_iroh_relay_urls: Vec<String>,
@@ -1520,7 +1654,23 @@ where
         .map_err(|e| format!("ctrl write: {e}"))
 }
 
-pub async fn read_ctrl_msg<R, T>(reader: &mut R) -> Result<Option<T>, String>
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CtrlFrameError {
+    #[error("{0}")]
+    Io(String),
+    #[error("{0}")]
+    WireFormat(String),
+}
+
+impl CtrlFrameError {
+    #[inline]
+    #[must_use]
+    pub const fn is_wire_format(&self) -> bool {
+        matches!(self, Self::WireFormat(_))
+    }
+}
+
+pub async fn read_ctrl_msg<R, T>(reader: &mut R) -> Result<Option<T>, CtrlFrameError>
 where
     R: tokio::io::AsyncRead + Unpin,
     T: DeserializeOwned,
@@ -1530,31 +1680,28 @@ where
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(format!("ctrl read header: {e}")),
+        Err(e) => return Err(CtrlFrameError::Io(format!("ctrl read header: {e}"))),
     }
     let len = u32::from_le_bytes(header) as usize;
     if len == 0 || len > MAX_CTRL_FRAME_LEN {
-        return Err(format!("invalid ctrl payload length: {len}"));
+        return Err(CtrlFrameError::WireFormat(format!(
+            "invalid ctrl payload length: {len}"
+        )));
     }
     let mut payload = vec![0u8; len];
     reader
         .read_exact(&mut payload)
         .await
-        .map_err(|e| format!("ctrl read payload: {e}"))?;
-    let (msg, rest) =
-        postcard::take_from_bytes::<T>(&payload).map_err(|e| format!("ctrl decode: {e}"))?;
+        .map_err(|e| CtrlFrameError::Io(format!("ctrl read payload: {e}")))?;
+    let (msg, rest) = postcard::take_from_bytes::<T>(&payload)
+        .map_err(|e| CtrlFrameError::WireFormat(format!("ctrl decode: {e}")))?;
     if !rest.is_empty() {
-        return Err(format!("trailing {} bytes in ctrl frame", rest.len()));
+        return Err(CtrlFrameError::WireFormat(format!(
+            "trailing {} bytes in ctrl frame",
+            rest.len()
+        )));
     }
     Ok(Some(msg))
-}
-
-#[inline]
-#[must_use]
-pub fn is_ctrl_wire_format_error(err: &str) -> bool {
-    err.starts_with("ctrl decode:")
-        || err.starts_with("trailing ")
-        || err.starts_with("invalid ctrl payload length:")
 }
 
 /// Checks if Annex-B bytes already contain both SPS (NAL type 33) and PPS (NAL type 34)

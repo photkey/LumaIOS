@@ -23,15 +23,15 @@ use crate::crypto::{
     default_iroh_relay_url, default_relay_token, default_udp_relay_addr, write_file_atomic,
 };
 use crate::protocol::{
-    ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, EpochSpoolSummary,
-    FLAG_KEYFRAME, HostMsg, IrohRelayMode, LTP_FRAME_HEADER_LEN, LTP_PROTOCOL_VERSION,
-    LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader, LumaRoutingMode,
-    MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection, NetHostEvent,
-    PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PRIO_CONTROL, PersistedPairedDevice,
-    PersistedPairedStore, TrackDrainProgress, TrackSpec, TrackStopReason,
-    UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, VideoPostParams,
-    encode_endpoint_id, format_device_display_name, next_conn_gen, normalize_device_code,
-    parse_endpoint_id, read_ctrl_msg, write_ctrl_msg,
+    ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, CtrlStreamStatus,
+    EpochSpoolSummary, FLAG_KEYFRAME, HostMsg, IrohRelayMode, LTP_FRAME_HEADER_LEN,
+    LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader,
+    LumaRoutingMode, MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection, NetHostEvent,
+    PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PersistedPairedDevice, PersistedPairedStore,
+    TrackDrainProgress, TrackSpec, TrackStopReason, UNI_STREAM_BACKFILL, UNI_STREAM_LIVE_FRAME,
+    VideoPostParams, accept_ctrl_uni, encode_endpoint_id, format_device_display_name,
+    format_protocol_version_mismatch, next_conn_gen, normalize_device_code, open_ctrl_uni,
+    parse_endpoint_id, read_ctrl_msg, reject_ctrl_uni, write_ctrl_msg,
 };
 use crate::registry::resolve_device_code_udp;
 use crate::transport_iroh::{
@@ -995,17 +995,9 @@ impl LumaHost {
             return Err(ClientError::Transport("远端公钥校验不匹配".into()));
         }
 
-        let mut send = conn
-            .open_uni()
+        let mut send = open_ctrl_uni(&conn, CtrlStreamStatus::Ok)
             .await
-            .map_err(|e| ClientError::Transport(format!("open_uni bind: {e}")))?;
-        send.set_incremental(false)
-            .map_err(|e| ClientError::Transport(format!("set_incremental: {e}")))?;
-        send.set_priority(PRIO_CONTROL)
-            .map_err(|e| ClientError::Transport(format!("set_priority: {e}")))?;
-        send.write_all(&[UNI_STREAM_CONTROL])
-            .await
-            .map_err(|e| ClientError::Transport(format!("write bind prelude: {e}")))?;
+            .map_err(ClientError::Transport)?;
 
         let req_msg = HostMsg::BindRequest {
             request_id,
@@ -1557,73 +1549,58 @@ impl LumaHost {
 async fn accept_and_read_bind_resp(
     conn: &Connection,
 ) -> Result<Option<(ClientMsg, RecvStream)>, String> {
-    loop {
-        let mut recv = match conn.accept_uni().await {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        };
-        let mut kind = [0u8; 1];
-        if recv.read_exact(&mut kind).await.is_err() {
-            return Ok(None);
-        }
-        if kind[0] != UNI_STREAM_CONTROL {
-            continue;
-        }
-        let msg = read_ctrl_msg::<_, ClientMsg>(&mut recv).await?;
-        return Ok(msg.map(|m| (m, recv)));
+    let Ok((mut recv, status, peer_ver)) = accept_ctrl_uni(conn).await else {
+        return Ok(None);
+    };
+    if status == CtrlStreamStatus::VersionMismatch || peer_ver != LTP_PROTOCOL_VERSION {
+        return Err(format_protocol_version_mismatch(
+            "电脑",
+            LTP_PROTOCOL_VERSION,
+            "手机",
+            peer_ver,
+        ));
     }
-}
-
-async fn reject_hello(
-    ctrl_send: &mut SendStream,
-    conn: &Connection,
-    code: u32,
-    reason: &[u8],
-) {
-    let _ = write_ctrl_msg(
-        ctrl_send,
-        &HostMsg::HelloAck {
-            accepted: false,
-            host_utc_us: host_timeline_us(),
-            iroh_relay_mode: IrohRelayMode::Disabled,
-            custom_iroh_relay_urls: Vec::new(),
-            iroh_relay_token: String::new(),
-            udp_relay_addr: String::new(),
-            routing_mode: LumaRoutingMode::Auto,
-        },
-    )
-    .await;
-    let _ = ctrl_send.finish();
-    let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_send.stopped()).await;
-    conn.close(code.into(), reason);
+    if status != CtrlStreamStatus::Ok {
+        return Err(format!("手机端返回异常控制流状态 ({status:?})"));
+    }
+    let msg = read_ctrl_msg::<_, ClientMsg>(&mut recv)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(msg.map(|m| (m, recv)))
 }
 
 async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Result<(), String> {
     let remote_id = conn.remote_id();
 
-    let mut ctrl_recv = tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            let mut uni = conn
-                .accept_uni()
-                .await
-                .map_err(|e| format!("host accept_uni ctrl: {e}"))?;
-            let mut kind = [0u8; 1];
-            match uni.read_exact(&mut kind).await {
-                Ok(()) if kind[0] == UNI_STREAM_CONTROL => return Ok::<_, String>(uni),
-                Ok(_) => continue,
-                Err(e) => return Err(format!("host read ctrl prelude: {e}")),
-            }
-        }
-    })
-    .await
-    .map_err(|_| "host control stream timeout".to_string())??;
+    let (mut ctrl_recv, status, peer_ver) =
+        tokio::time::timeout(Duration::from_secs(6), accept_ctrl_uni(&conn))
+            .await
+            .map_err(|_| "host control stream timeout".to_string())??;
+
+    if status != CtrlStreamStatus::Ok {
+        conn.close(1u32.into(), b"unexpected_ctrl_status");
+        return Ok(());
+    }
+    if peer_ver != LTP_PROTOCOL_VERSION {
+        reject_ctrl_uni(
+            &conn,
+            CtrlStreamStatus::VersionMismatch,
+            1,
+            b"protocol_version_mismatch",
+        )
+        .await;
+        return Err(format!(
+            "unsupported mobile protocol_version {peer_ver} (expected {LTP_PROTOCOL_VERSION})"
+        ));
+    }
 
     let Some(first_msg) = tokio::time::timeout(
         Duration::from_secs(6),
         read_ctrl_msg::<_, ClientMsg>(&mut ctrl_recv),
     )
     .await
-    .map_err(|_| "host read first ClientMsg timeout".to_string())??
+    .map_err(|_| "host read first ClientMsg timeout".to_string())?
+    .map_err(|e| e.to_string())?
     else {
         return Ok(());
     };
@@ -1635,35 +1612,16 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
             Ok(())
         }
         ClientMsg::Hello {
-            protocol_version,
             device_code,
             spooled_epochs,
         } => {
-            let mut ctrl_send = conn
-                .open_uni()
-                .await
-                .map_err(|e| format!("host open_uni HelloAck: {e}"))?;
-            ctrl_send
-                .set_incremental(false)
-                .map_err(|e| format!("set_incremental: {e}"))?;
-            ctrl_send
-                .set_priority(PRIO_CONTROL)
-                .map_err(|e| format!("set_priority: {e}"))?;
-            ctrl_send
-                .write_all(&[UNI_STREAM_CONTROL])
-                .await
-                .map_err(|e| format!("write ctrl prelude: {e}"))?;
-
-            if protocol_version != LTP_PROTOCOL_VERSION {
-                reject_hello(&mut ctrl_send, &conn, 1, b"protocol_version_mismatch").await;
-                return Err(format!("unsupported protocol_version {protocol_version}"));
-            }
-
             let Ok((device_id, alias)) = shared.verify_hello(&remote_id, &device_code) else {
-                reject_hello(&mut ctrl_send, &conn, 401, b"untrusted_host").await;
+                reject_ctrl_uni(&conn, CtrlStreamStatus::UntrustedPeer, 401, b"untrusted_host")
+                    .await;
                 return Err("untrusted mobile Hello".into());
             };
 
+            let mut ctrl_send = open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await?;
             let (
                 iroh_relay_mode,
                 custom_iroh_relay_urls,
@@ -1674,7 +1632,6 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
             write_ctrl_msg(
                 &mut ctrl_send,
                 &HostMsg::HelloAck {
-                    accepted: true,
                     host_utc_us: host_timeline_us(),
                     iroh_relay_mode,
                     custom_iroh_relay_urls,
