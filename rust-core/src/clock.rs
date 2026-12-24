@@ -1,5 +1,5 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Wire type tags for LTP v2 QUIC datagram clock sync.
@@ -284,140 +284,6 @@ impl MasterClock {
     }
 }
 
-/// Snapshot of end-to-end display latency quantiles computed from [`LatencyHistogram`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LatencyStats {
-    pub count: u64,
-    pub p50_ms: u32,
-    pub p95_ms: u32,
-    pub latest_ms: u32,
-}
-
-const LATENCY_BUCKET_COUNT: usize = 32;
-/// Inclusive upper bounds in milliseconds for the 32 lock-free buckets of [`LatencyHistogram`].
-const LATENCY_BUCKET_UPPER_MS: [u32; LATENCY_BUCKET_COUNT] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128,
-    160, 192, 256, 384, 512, u32::MAX,
-];
-
-/// Lock-free 32-bucket atomic end-to-end latency histogram (`display_utc_us - capture_utc_us`)
-/// with periodic exponential halving every 256 samples so P50/P95 track recent conditions.
-pub struct LatencyHistogram {
-    buckets: [AtomicU64; LATENCY_BUCKET_COUNT],
-    count: AtomicU64,
-    latest_us: AtomicU64,
-}
-
-const LATENCY_DECAY_STRIDE: u64 = 256;
-
-impl Default for LatencyHistogram {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LatencyHistogram {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            buckets: [const { AtomicU64::new(0) }; LATENCY_BUCKET_COUNT],
-            count: AtomicU64::new(0),
-            latest_us: AtomicU64::new(0),
-        }
-    }
-
-    #[inline]
-    pub fn record_us(&self, latency_us: u64) {
-        let ms = (latency_us / 1_000).min(u64::from(u32::MAX)) as u32;
-        let idx = LATENCY_BUCKET_UPPER_MS
-            .iter()
-            .position(|&upper| ms <= upper)
-            .unwrap_or(LATENCY_BUCKET_COUNT - 1);
-        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.latest_us.store(latency_us, Ordering::Relaxed);
-        let prev = self.count.fetch_add(1, Ordering::Release);
-        if (prev.wrapping_add(1) & (LATENCY_DECAY_STRIDE - 1)) == 0 {
-            for b in &self.buckets {
-                let mut cur = b.load(Ordering::Relaxed);
-                while cur > 0 {
-                    match b.compare_exchange_weak(
-                        cur,
-                        cur >> 1,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur = actual,
-                    }
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub fn record_display_delta(&self, display_utc_us: i64, capture_utc_us: i64) {
-        let delta_us = display_utc_us.saturating_sub(capture_utc_us).max(0) as u64;
-        self.record_us(delta_us);
-    }
-
-    #[must_use]
-    pub fn snapshot(&self) -> LatencyStats {
-        let mut counts = [0u64; LATENCY_BUCKET_COUNT];
-        let mut total = 0u64;
-        for (dst, src) in counts.iter_mut().zip(&self.buckets) {
-            let v = src.load(Ordering::Relaxed);
-            *dst = v;
-            total = total.saturating_add(v);
-        }
-        if total == 0 {
-            return LatencyStats::default();
-        }
-        let latest_ms = (self
-            .latest_us
-            .load(Ordering::Relaxed)
-            .saturating_add(500)
-            / 1_000)
-            .min(u64::from(u32::MAX)) as u32;
-        let p50_target = total.div_ceil(2);
-        let p95_target = (total * 95).div_ceil(100);
-        let mut cum = 0u64;
-        let mut p50_ms = 0u32;
-        let mut p95_ms = 0u32;
-        let mut p50_done = false;
-
-        for (idx, &c) in counts.iter().enumerate() {
-            cum = cum.saturating_add(c);
-            let rep_ms = if idx == LATENCY_BUCKET_COUNT - 1 {
-                512
-            } else {
-                LATENCY_BUCKET_UPPER_MS[idx]
-            };
-            if !p50_done && cum >= p50_target {
-                p50_ms = rep_ms;
-                p50_done = true;
-            }
-            if cum >= p95_target {
-                p95_ms = rep_ms;
-                break;
-            }
-        }
-        LatencyStats {
-            count: total,
-            p50_ms,
-            p95_ms,
-            latest_ms,
-        }
-    }
-
-    pub fn reset(&self) {
-        for b in &self.buckets {
-            b.store(0, Ordering::Relaxed);
-        }
-        self.latest_us.store(0, Ordering::Relaxed);
-        self.count.store(0, Ordering::Release);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,42 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn latency_histogram_quantiles_and_latest() {
-        let hist = LatencyHistogram::new();
-        assert_eq!(hist.snapshot(), LatencyStats::default());
-        for _ in 0..90 {
-            hist.record_us(12_000);
-        }
-        for _ in 0..5 {
-            hist.record_us(20_000);
-        }
-        for _ in 0..5 {
-            hist.record_us(64_000);
-        }
-        let stats = hist.snapshot();
-        assert_eq!(stats.count, 100);
-        assert_eq!(stats.p50_ms, 12);
-        assert_eq!(stats.p95_ms, 20);
-        assert_eq!(stats.latest_ms, 64);
-
-        hist.reset();
-        assert_eq!(hist.snapshot().count, 0);
-
-        // Periodic exponential halving every 256 samples decays historical spikes cleanly.
-        for _ in 0..200 {
-            hist.record_us(200_000);
-        }
-        assert!(hist.snapshot().p95_ms >= 192);
-        for _ in 0..1024 {
-            hist.record_us(10_000);
-        }
-        let decayed = hist.snapshot();
-        assert!(decayed.p50_ms <= 12, "p50 should recover: {decayed:?}");
-        assert!(decayed.p95_ms <= 16, "p95 should decay after sustained low latency: {decayed:?}");
-    }
-
-    #[test]
-    fn master_clock_rejects_non_causal_negative_rtt_and_histogram_overflow_is_stable() {
+    fn master_clock_rejects_non_causal_negative_rtt() {
         let clock = MasterClock::new();
         let good = ClockPong {
             seq: 1,
@@ -551,15 +382,6 @@ mod tests {
         assert_eq!(clock.update_sample(&reversed, 4_000), (off0, rtt0));
         assert_eq!(clock.offset_us(), off0);
         assert_eq!(clock.best_rtt_us(), 200);
-
-        // Overflow bucket representative value is deterministic 512ms and latest_us saturates cleanly.
-        let hist = LatencyHistogram::new();
-        hist.record_us(u64::MAX);
-        let snap = hist.snapshot();
-        assert_eq!(snap.count, 1);
-        assert_eq!(snap.p50_ms, 512);
-        assert_eq!(snap.p95_ms, 512);
-        assert_eq!(snap.latest_ms, u32::MAX);
     }
 
     #[test]

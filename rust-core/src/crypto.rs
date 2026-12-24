@@ -61,21 +61,18 @@ fn env_or_default(var_name: &str, compile_default: &str) -> String {
 
 /// Returns the default `iroh-relay` HTTPS URL (`LUMA_IROH_RELAY_URL` or compile-time default;
 /// empty when unconfigured).
-#[cfg_attr(feature = "mobile", uniffi::export)]
 pub fn default_iroh_relay_url() -> String {
     env_or_default("LUMA_IROH_RELAY_URL", DEFAULT_IROH_RELAY_URL)
 }
 
 /// Returns the default `LUMAUDP2` UDP relay socket address (`LUMA_UDP_RELAY_ADDR` or compile-time default;
 /// empty when unconfigured).
-#[cfg_attr(feature = "mobile", uniffi::export)]
 pub fn default_udp_relay_addr() -> String {
     env_or_default("LUMA_UDP_RELAY_ADDR", DEFAULT_UDP_RELAY_ADDR)
 }
 
 /// Returns the default relay Bearer token (`LUMA_RELAY_TOKEN` or compile-time default;
 /// empty when unconfigured).
-#[cfg_attr(feature = "mobile", uniffi::export)]
 pub fn default_relay_token() -> String {
     env_or_default("LUMA_RELAY_TOKEN", DEFAULT_RELAY_TOKEN)
 }
@@ -286,6 +283,68 @@ pub fn jitter_duration(base: std::time::Duration) -> std::time::Duration {
     let b = random_bytes::<1>().map(|x| x[0]).unwrap_or(128);
     let scale = 0.8 + (f64::from(b) / 255.0) * 0.4;
     std::time::Duration::from_secs_f64((base.as_secs_f64() * scale).max(0.1))
+}
+
+#[cfg(all(windows, any(feature = "host", feature = "mobile-core")))]
+pub(crate) fn write_all_at(
+    file: &std::fs::File,
+    mut offset: u64,
+    mut buf: &[u8],
+) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                format!("short positional write at {offset}"),
+            ));
+        }
+        offset += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, any(feature = "host", feature = "mobile-core")))]
+pub(crate) fn write_all_at(
+    file: &std::fs::File,
+    offset: u64,
+    buf: &[u8],
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(all(windows, any(feature = "host", feature = "mobile-core")))]
+pub(crate) fn read_exact_at(
+    file: &std::fs::File,
+    mut offset: u64,
+    mut buf: &mut [u8],
+) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("unexpected EOF at {offset}"),
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, any(feature = "host", feature = "mobile-core")))]
+pub(crate) fn read_exact_at(
+    file: &std::fs::File,
+    offset: u64,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
 }
 
 #[cfg(test)]

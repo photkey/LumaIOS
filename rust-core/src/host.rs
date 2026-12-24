@@ -28,7 +28,7 @@ use crate::protocol::{
     LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader, LumaRoutingMode,
     MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection, NetHostEvent,
     PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PRIO_CONTROL, PersistedPairedDevice,
-    PersistedPairedStore, SessionStoreReader, TrackDrainProgress, TrackSpec, TrackStopReason,
+    PersistedPairedStore, TrackDrainProgress, TrackSpec, TrackStopReason,
     UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, VideoPostParams,
     encode_endpoint_id, format_device_display_name, next_conn_gen, normalize_device_code,
     parse_endpoint_id, read_ctrl_msg, write_ctrl_msg,
@@ -37,7 +37,8 @@ use crate::registry::resolve_device_code_udp;
 use crate::transport_iroh::{
     EndpointBindOptions, LumaPathSelector, LumaUdpRelayTransport, MdnsHandle,
     apply_endpoint_relay_map, bind_endpoint_with_opts, canonical_socket_addr,
-    encode_lumaudp2_addr, inspect_connection_path, peer_short_id, resolve_relay_map,
+    collect_conn_ip_addrs, encode_lumaudp2_addr, inspect_connection_path, peer_short_id,
+    resolve_relay_map, resolve_socket_addr_async,
 };
 use crate::unified_store::{IngestFrame, UnifiedSessionStore};
 
@@ -46,7 +47,6 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const UNPAIRED_LAN_HINT_TTL: Duration = Duration::from_secs(120);
 const MAX_UNPAIRED_LAN_HINTS: usize = 64;
 const EXTRA_EVENT_CONTROL_RESERVE: usize = 16;
-const EXTRA_EVENT_KEYFRAME_RESERVE: usize = EXTRA_EVENT_CONTROL_RESERVE / 2;
 const ARCHIVE_WATERMARK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_MEDIA_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -78,10 +78,7 @@ enum HostIngestCmd {
 #[inline]
 fn try_send_extra_event(tx: &mpsc::Sender<NetHostEvent>, ev: NetHostEvent) -> Option<NetHostEvent> {
     match &ev {
-        NetHostEvent::LiveFrameArrived {
-            is_keyframe: false, ..
-        }
-        | NetHostEvent::TelemetryUpdated { .. }
+        NetHostEvent::TelemetryUpdated { .. }
         | NetHostEvent::SessionWriteAdvanced {
             progress:
                 TrackDrainProgress {
@@ -91,14 +88,6 @@ fn try_send_extra_event(tx: &mpsc::Sender<NetHostEvent>, ev: NetHostEvent) -> Op
             ..
         } => {
             if tx.capacity() > EXTRA_EVENT_CONTROL_RESERVE {
-                let _ = tx.try_send(ev);
-            }
-            None
-        }
-        NetHostEvent::LiveFrameArrived {
-            is_keyframe: true, ..
-        } => {
-            if tx.capacity() > EXTRA_EVENT_KEYFRAME_RESERVE {
                 let _ = tx.try_send(ev);
             }
             None
@@ -190,7 +179,8 @@ struct UnpairedLanHint {
 struct HostShared {
     config: RwLock<LumaHostConfig>,
     endpoint: Endpoint,
-    endpoint_relay_map: Mutex<RelayMap>,
+    endpoint_relay_map: tokio::sync::Mutex<RelayMap>,
+    relay_policy_gen: AtomicU64,
     udp_relay_transport: Arc<LumaUdpRelayTransport>,
     path_selector: Arc<LumaPathSelector>,
     _mdns: Option<MdnsHandle>,
@@ -407,15 +397,7 @@ impl HostShared {
 
     fn record_conn_addr_hints(&self, conn: &Connection) {
         let peer_id = conn.remote_id();
-        let mut addrs = Vec::new();
-        for p in conn.paths().iter() {
-            if let TransportAddr::Ip(sa) = p.remote_addr() {
-                let c = canonical_socket_addr(*sa);
-                if !addrs.contains(&c) {
-                    addrs.push(c);
-                }
-            }
-        }
+        let addrs = collect_conn_ip_addrs(conn);
         if !addrs.is_empty() {
             self.addr_hints
                 .write()
@@ -429,15 +411,7 @@ impl HostShared {
         if self.find_paired_by_endpoint(&peer_id).is_some() {
             return;
         }
-        let mut addrs = Vec::new();
-        for p in conn.paths().iter() {
-            if let TransportAddr::Ip(sa) = p.remote_addr() {
-                let c = canonical_socket_addr(*sa);
-                if !addrs.contains(&c) {
-                    addrs.push(c);
-                }
-            }
-        }
+        let addrs = collect_conn_ip_addrs(conn);
         if addrs.is_empty() {
             return;
         }
@@ -760,7 +734,8 @@ impl LumaHost {
         let shared = Arc::new(HostShared {
             config: RwLock::new(config),
             endpoint: endpoint.clone(),
-            endpoint_relay_map: Mutex::new(init_relay_map),
+            endpoint_relay_map: tokio::sync::Mutex::new(init_relay_map),
+            relay_policy_gen: AtomicU64::new(0),
             udp_relay_transport,
             path_selector,
             _mdns: mdns,
@@ -907,7 +882,13 @@ impl LumaHost {
                 self.shared.resolve_registry_udp_target();
             let mut udp_err: Option<String> = None;
             let resolved_via_udp = if let Some(udp_str) = udp_target_opt {
-                if let Some(relay_sa) = resolve_socket_addr_async(&udp_str).await {
+                let relay_sa_opt = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ClientError::BindCancelled),
+                    _ = self.shared.shutdown.cancelled() => return Err(ClientError::BindCancelled),
+                    resolved = resolve_socket_addr_async(&udp_str) => resolved,
+                };
+                if let Some(relay_sa) = relay_sa_opt {
                     let rpc_fut = resolve_device_code_udp(
                         relay_sa,
                         &udp_token,
@@ -915,6 +896,7 @@ impl LumaHost {
                         loopback_only,
                     );
                     let res = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => return Err(ClientError::BindCancelled),
                         _ = self.shared.shutdown.cancelled() => return Err(ClientError::BindCancelled),
                         r = rpc_fut => r,
@@ -1087,7 +1069,6 @@ impl LumaHost {
             request_id: resp_id,
             accepted,
             reason,
-            identity: _,
         } = msg
         else {
             conn.close(1u32.into(), b"unexpected_bind_resp");
@@ -1471,9 +1452,15 @@ impl LumaHost {
             Some(&iroh_relay_token),
         )
         .map_err(ClientError::InvalidConfig)?;
+        let policy_gen = self.shared.relay_policy_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let eff_iroh_token = resolve_effective_relay_token(iroh_relay_mode, &iroh_relay_token);
         let eff_udp_str = resolve_effective_udp_relay_str(iroh_relay_mode, &udp_relay_addr);
         let resolved_udp_sa = resolve_udp_relay_socket_addr(iroh_relay_mode, &udp_relay_addr).await;
+
+        let mut current_relay_map = self.shared.endpoint_relay_map.lock().await;
+        if self.shared.relay_policy_gen.load(Ordering::Acquire) != policy_gen {
+            return Ok(());
+        }
 
         {
             let mut cfg = self
@@ -1492,18 +1479,9 @@ impl LumaHost {
             .udp_relay_transport
             .set_relay_config(resolved_udp_sa, eff_iroh_token.clone());
 
-        let prev_relay_map = self
-            .shared
-            .endpoint_relay_map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        apply_endpoint_relay_map(&self.shared.endpoint, &prev_relay_map, &target_relay_map).await;
-        *self
-            .shared
-            .endpoint_relay_map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = target_relay_map;
+        apply_endpoint_relay_map(&self.shared.endpoint, &current_relay_map, &target_relay_map)
+            .await;
+        *current_relay_map = target_relay_map;
 
         let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         for peer in peers.values() {
@@ -1659,8 +1637,6 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
         ClientMsg::Hello {
             protocol_version,
             device_code,
-            identity: _,
-            active_epoch: _,
             spooled_epochs,
         } => {
             let mut ctrl_send = conn
@@ -2257,8 +2233,7 @@ async fn dispatch_live_frame_bytes(
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(sink) = sink_opt {
-            let has_ev = shared.event_tx.receiver_count() > 0;
-            let sink_bytes = if has_ev || need_store {
+            let sink_bytes = if need_store {
                 annexb.as_ref().expect("live payload").clone()
             } else {
                 annexb.take().expect("live payload")
@@ -2274,43 +2249,6 @@ async fn dispatch_live_frame_bytes(
                 is_keyframe: hdr.is_irap(),
                 capture_utc_us: hdr.capture_utc_us,
                 annexb: sink_bytes,
-            });
-            if has_ev {
-                let ev_bytes = if need_store {
-                    annexb.as_ref().expect("live payload").clone()
-                } else {
-                    annexb.take().expect("live payload")
-                };
-                let _ = shared.event_tx.send(NetHostEvent::LiveFrameArrived {
-                    device_id: device_id.to_string(),
-                    epoch: hdr.epoch,
-                    spec,
-                    frame_id: hdr.frame_id,
-                    gop_idr_frame_id: hdr.gop_idr_frame_id,
-                    base_seq: hdr.base_seq,
-                    tid: hdr.tid(),
-                    is_keyframe: hdr.is_irap(),
-                    capture_utc_us: hdr.capture_utc_us,
-                    annexb: ev_bytes,
-                });
-            }
-        } else {
-            let ev_bytes = if need_store {
-                annexb.as_ref().expect("live payload").clone()
-            } else {
-                annexb.take().expect("live payload")
-            };
-            shared.emit(NetHostEvent::LiveFrameArrived {
-                device_id: device_id.to_string(),
-                epoch: hdr.epoch,
-                spec,
-                frame_id: hdr.frame_id,
-                gop_idr_frame_id: hdr.gop_idr_frame_id,
-                base_seq: hdr.base_seq,
-                tid: hdr.tid(),
-                is_keyframe: hdr.is_irap(),
-                capture_utc_us: hdr.capture_utc_us,
-                annexb: ev_bytes,
             });
         }
     }
@@ -2576,21 +2514,6 @@ fn resolve_effective_udp_relay_str(iroh_relay_mode: IrohRelayMode, raw: &str) ->
     } else {
         trimmed.to_string()
     }
-}
-
-async fn resolve_socket_addr_async(raw: &str) -> Option<SocketAddr> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("disabled") {
-        return None;
-    }
-    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        return Some(canonical_socket_addr(sa));
-    }
-    tokio::net::lookup_host(trimmed)
-        .await
-        .ok()
-        .and_then(|mut it| it.next())
-        .map(canonical_socket_addr)
 }
 
 async fn resolve_udp_relay_socket_addr(

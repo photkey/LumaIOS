@@ -64,7 +64,7 @@ enum LumaPalette {
 }
 
 struct LumaDashboardView: View {
-    @Bindable var controller: LumaController
+    let controller: LumaController
 
     private var isSyncing: Bool {
         controller.activeCaptureMode == .record
@@ -394,7 +394,6 @@ struct LumaDashboardView: View {
                     if let session = controller.previewSession {
                         CameraPreviewRepresentable(
                             session: session,
-                            videoGravity: .resizeAspect,
                             rotation90: controller.activeRotation90,
                             mirrorH: controller.activeMirrorH
                         )
@@ -690,7 +689,13 @@ struct LumaDashboardView: View {
     }
 
     private var neutralChannelText: String {
-        guard controller.pathKind != .disconnected else { return "未接入" }
+        let suffix: String
+        switch controller.pathKind {
+        case .disconnected: return "未接入"
+        case .lan: suffix = "局域网"
+        case .directP2p: suffix = "直连"
+        case .irohRelay, .udpRelay: suffix = "中继"
+        }
         let effectiveNet: MobileNetworkKind
         if controller.pathKind == .lan,
            controller.networkKind == .cellular5g || controller.networkKind == .cellular4g || controller.networkKind == .cellular3g {
@@ -707,13 +712,6 @@ struct LumaDashboardView: View {
         case .cellular3g: netLabel = "3G"
         case .unknown: netLabel = ""
         }
-        let suffix: String
-        switch controller.pathKind {
-        case .lan: suffix = "局域网"
-        case .directP2p: suffix = "直连"
-        case .irohRelay, .udpRelay: suffix = "中继"
-        case .disconnected: return "未接入"
-        }
         if netLabel.isEmpty { return "\(suffix)通道" }
         if netLabel == "Wi-Fi" { return "\(netLabel) \(suffix)" }
         return "\(netLabel)\(suffix)"
@@ -722,23 +720,19 @@ struct LumaDashboardView: View {
 
 struct CameraPreviewRepresentable: UIViewRepresentable {
     let session: AVCaptureSession
-    let videoGravity: AVLayerVideoGravity
     let rotation90: Int
     let mirrorH: Bool
 
     func makeUIView(context: Context) -> PreviewLayerHostView {
         let view = PreviewLayerHostView()
         view.setSession(session)
-        view.previewLayer.videoGravity = videoGravity
+        view.previewLayer.videoGravity = .resizeAspect
         view.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
         return view
     }
 
     func updateUIView(_ uiView: PreviewLayerHostView, context: Context) {
         uiView.setSession(session)
-        if uiView.previewLayer.videoGravity != videoGravity {
-            uiView.previewLayer.videoGravity = videoGravity
-        }
         uiView.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
     }
 

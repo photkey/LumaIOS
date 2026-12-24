@@ -15,10 +15,14 @@ pub use custom::{
     encode_lumaudp2_addr, encode_lumaudp2_rebind, encode_lumaudp2_reg_ack,
     encode_lumaudp2_reg_ack_with_key, encode_lumaudp2_reg_challenge,
     encode_lumaudp2_reg_challenge_with_key, encode_lumaudp2_reg_req, encode_sim_addr,
-    is_lumaudp2_rebind, peer_short_id, set_lan_network_handle,
+    is_lumaudp2_rebind, peer_short_id, send_target_addr, set_lan_network_handle,
 };
 pub use endpoint::{
     EndpointBindOptions, MdnsHandle, apply_endpoint_relay_map, bind_client_endpoint_with_opts,
     bind_endpoint_with_opts, build_quic_transport_config, filter_candidate_addrs,
     inspect_connection_path, is_filtered_candidate_ip, resolve_relay_map,
 };
+#[cfg(any(feature = "host", feature = "mobile-core"))]
+pub(crate) use endpoint::{collect_conn_ip_addrs, resolve_socket_addr_async};
+#[cfg(feature = "mobile-core")]
+pub(crate) use endpoint::is_lan_ip_with_local_prefixes;

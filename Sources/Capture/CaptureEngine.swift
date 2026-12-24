@@ -19,6 +19,8 @@ final class CaptureEngine: NSObject,
     AVCaptureVideoDataOutputSampleBufferDelegate,
     @unchecked Sendable
 {
+    private static let defaultAntiBlurShutterNs: Int64 = 3_333_333
+
     private let client: LumaMobileClient
     private let onCapabilitiesRefreshed: @Sendable (DeviceCapabilities) -> Void
     private let configQueue = DispatchQueue(label: "com.luma.capture.config", qos: .userInitiated)
@@ -36,7 +38,6 @@ final class CaptureEngine: NSObject,
     private var desiredMode: CaptureMode = .standby
     private var desiredEpoch: UInt64 = 1
     private var desiredEmitTrack: Bool = false
-    private var currentSelection: MediaSelection
     private var cachedCapabilities: DeviceCapabilities
     private var primaryLensId: String
     private var unsupportedProfileIds: Set<String> = []
@@ -79,7 +80,6 @@ final class CaptureEngine: NSObject,
         self.onHealthChanged = onHealthChanged
         let initialCaps = Self.discoverCapabilities(bluetoothAudio: bluetoothAudio)
         self.cachedCapabilities = initialCaps
-        self.currentSelection = initialCaps.currentSelection
         self.primaryLensId = initialCaps.currentSelection.lensId
         super.init()
         setupSessionNotifications()
@@ -118,7 +118,6 @@ final class CaptureEngine: NSObject,
         capabilitiesLock.lock()
         defer { capabilitiesLock.unlock() }
         cachedCapabilities.bluetoothAudio = bluetoothAudio
-        cachedCapabilities.currentSelection = currentSelection
         return cachedCapabilities
     }
 
@@ -170,7 +169,7 @@ final class CaptureEngine: NSObject,
             var selection = rawSelection
             if selection.exposureMode == .antiBlurAutoIso {
                 if selection.exposureTimeNs <= 0 {
-                    selection.exposureTimeNs = 3_333_333
+                    selection.exposureTimeNs = Self.defaultAntiBlurShutterNs
                 }
                 selection.sensitivityIso = 0
             }
@@ -185,15 +184,12 @@ final class CaptureEngine: NSObject,
                 || previousSelection.exposureMode != .antiBlurAutoIso
                 || selection.lensId != previousSelection.lensId
             {
-                self.rebalanceGeneration &+= 1
-                self.lockedAntiBlurShutterNs = 0
-                self.lockedAntiBlurIso = 0
-                self.lockedExposureTargetOffset = 0
+                self.resetAntiBlurLockLocked()
             } else if self.lockedAntiBlurIso > 0,
                       self.lockedAntiBlurShutterNs > 0,
                       (selection.exposureTimeNs != previousSelection.exposureTimeNs
                           || selection.antibandingMode != previousSelection.antibandingMode),
-                      let device = self.readRuntimeMeta().0
+                      let device = self.currentInput?.device
             {
                 let frameDur = CMTime(value: 1, timescale: CMTimeScale(max(1, self.currentFps)))
                 let (newSh, newIso) = Self.solveMatchedExposure(
@@ -208,7 +204,6 @@ final class CaptureEngine: NSObject,
                 self.lockedAntiBlurIso = newIso
             }
             self.capabilitiesLock.lock()
-            self.currentSelection = selection
             self.cachedCapabilities.currentSelection = selection
             self.capabilitiesLock.unlock()
             if self.desiredMode != .standby {
@@ -223,28 +218,42 @@ final class CaptureEngine: NSObject,
         }
     }
 
+    private func resetAntiBlurLockLocked() {
+        rebalanceGeneration &+= 1
+        lockedAntiBlurShutterNs = 0
+        lockedAntiBlurIso = 0
+        lockedExposureTargetOffset = 0
+    }
+
+    private func publishFocusSelectionLocked(mode: FocusMode, distanceMd: Int32) {
+        capabilitiesLock.lock()
+        cachedCapabilities.currentSelection.focusMode = mode
+        cachedCapabilities.currentSelection.focusDistanceMillidiopters = distanceMd
+        let updatedCaps = cachedCapabilities
+        capabilitiesLock.unlock()
+        client.updateCapabilities(caps: updatedCaps)
+        onCapabilitiesRefreshed(updatedCaps)
+    }
+
     private func rebalanceExposureLocked(targetExposureTimeNs: Int64) {
         capabilitiesLock.lock()
-        let fallbackNs = currentSelection.exposureTimeNs
+        let fallbackNs = cachedCapabilities.currentSelection.exposureTimeNs
         let targetNs: Int64 = if targetExposureTimeNs > 0 {
             targetExposureTimeNs
         } else if fallbackNs > 0 {
             fallbackNs
         } else {
-            3_333_333
+            Self.defaultAntiBlurShutterNs
         }
-        currentSelection.exposureMode = .antiBlurAutoIso
-        currentSelection.exposureTimeNs = targetNs
-        currentSelection.sensitivityIso = 0
-        cachedCapabilities.currentSelection = currentSelection
+        cachedCapabilities.currentSelection.exposureMode = .antiBlurAutoIso
+        cachedCapabilities.currentSelection.exposureTimeNs = targetNs
+        cachedCapabilities.currentSelection.sensitivityIso = 0
         capabilitiesLock.unlock()
-        lockedAntiBlurShutterNs = 0
-        lockedAntiBlurIso = 0
-        lockedExposureTargetOffset = 0
+        resetAntiBlurLockLocked()
 
         guard desiredMode != .standby,
               session.isRunning,
-              let device = readRuntimeMeta().0,
+              let device = currentInput?.device,
               device.isExposureModeSupported(.custom),
               device.isExposureModeSupported(.continuousAutoExposure)
         else {
@@ -271,7 +280,6 @@ final class CaptureEngine: NSObject,
             }
             device.unlockForConfiguration()
             if activePointFocusTarget != nil {
-                rebalanceGeneration &+= 1
                 pendingPointFocusRebalanceNs = targetNs
             } else {
                 scheduleExposureRebalanceLocked(
@@ -300,7 +308,7 @@ final class CaptureEngine: NSObject,
             guard let self else { return }
             guard self.desiredMode != .standby,
                   self.session.isRunning,
-                  let device = self.readRuntimeMeta().0,
+                  let device = self.currentInput?.device,
                   device.isFocusPointOfInterestSupported,
                   device.isFocusModeSupported(.autoFocus),
                   device.isLockingFocusWithCustomLensPositionSupported
@@ -326,11 +334,10 @@ final class CaptureEngine: NSObject,
             if shouldRebalanceAfterFocus {
                 // Defer `setExposureModeCustom` until single-shot AF completes so `AE_UPDATE_SUSPEND`
                 // never stalls an in-flight PDAF `AF_FOCUS_NOW` sweep on the Wide lens.
-                self.rebalanceGeneration &+= 1
-                self.lockedAntiBlurShutterNs = 0
-                self.lockedAntiBlurIso = 0
-                self.lockedExposureTargetOffset = 0
-                self.pendingPointFocusRebalanceNs = selection.exposureTimeNs > 0 ? selection.exposureTimeNs : 3_333_333
+                self.resetAntiBlurLockLocked()
+                self.pendingPointFocusRebalanceNs = selection.exposureTimeNs > 0
+                    ? selection.exposureTimeNs
+                    : Self.defaultAntiBlurShutterNs
             }
             let initialLensPos = max(0.0, min(1.0, device.lensPosition))
             // Observe isAdjustingFocus via KVO so fast LiDAR/PDAF pulses shorter than the 45ms poll are never missed.
@@ -464,6 +471,7 @@ final class CaptureEngine: NSObject,
             if session.isRunning {
                 session.stopRunning()
             }
+            setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
         }
     }
 
@@ -479,10 +487,8 @@ final class CaptureEngine: NSObject,
 
         capabilitiesLock.lock()
         refreshed.bluetoothAudio = cachedCapabilities.bluetoothAudio
-        if currentSelection.lensId.isEmpty {
-            currentSelection = refreshed.currentSelection
-        } else {
-            refreshed.currentSelection = currentSelection
+        if !cachedCapabilities.currentSelection.lensId.isEmpty {
+            refreshed.currentSelection = cachedCapabilities.currentSelection
         }
         cachedCapabilities = refreshed
         capabilitiesLock.unlock()
@@ -508,16 +514,14 @@ final class CaptureEngine: NSObject,
         let emitTrack = desiredEmitTrack
 
         if mode == .standby {
-            rebalanceGeneration &+= 1
+            resetAntiBlurLockLocked()
             cancelActivePointFocusLocked()
             lockedPointFocusPoi = nil
-            lockedAntiBlurShutterNs = 0
-            lockedAntiBlurIso = 0
-            lockedExposureTargetOffset = 0
             teardownEncoderAndTrackLocked()
             if session.isRunning {
                 session.stopRunning()
             }
+            setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
             currentWidth = 0
             currentHeight = 0
             currentFps = 0
@@ -542,16 +546,12 @@ final class CaptureEngine: NSObject,
             return
         }
 
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera],
-            mediaType: .video,
-            position: .back
-        )
+        let devices = Self.discoverBackCameras()
 
         var lastFailureCode = "hs_config_failed"
         for candidate in candidates {
-            guard let targetDevice = discovery.devices.first(where: { $0.uniqueID == candidate.lensId })
-                ?? discovery.devices.first
+            guard let targetDevice = devices.first(where: { $0.uniqueID == candidate.lensId })
+                ?? devices.first
             else {
                 lastFailureCode = "no_back_camera"
                 continue
@@ -596,6 +596,7 @@ final class CaptureEngine: NSObject,
             hasEncoder: currentEncoder() != nil
         ) {
             session.stopRunning()
+            setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
             currentWidth = 0
             currentHeight = 0
             currentFps = 0
@@ -771,9 +772,6 @@ final class CaptureEngine: NSObject,
                     fps: fps,
                     bitrateBps: bitrateBps,
                     mode: mode,
-                    onColorSpecChanged: { [client] colorSpec in
-                        client.updateTrackColorSpec(colorSpec: colorSpec)
-                    },
                     onEncoderError: { [weak self] failedEnc, status in
                         guard let self else { return }
                         self.configQueue.async {
@@ -827,6 +825,7 @@ final class CaptureEngine: NSObject,
             if let existingInput = currentInput {
                 session.removeInput(existingInput)
                 currentInput = nil
+                setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
                 currentLensId = ""
                 currentWidth = 0
                 currentHeight = 0
@@ -876,12 +875,11 @@ final class CaptureEngine: NSObject,
             targetDevice.activeVideoMaxFrameDuration = frameDuration
             if selection.exposureMode == .antiBlurAutoIso && lockedAntiBlurIso > 0 {
                 if previousLensId != targetDevice.uniqueID {
-                    rebalanceGeneration &+= 1
-                    lockedAntiBlurShutterNs = 0
-                    lockedAntiBlurIso = 0
-                    lockedExposureTargetOffset = 0
+                    resetAntiBlurLockLocked()
                 } else if previousFps != fps && lockedAntiBlurShutterNs > 0 {
-                    let targetNs = selection.exposureTimeNs > 0 ? selection.exposureTimeNs : 3_333_333
+                    let targetNs = selection.exposureTimeNs > 0
+                        ? selection.exposureTimeNs
+                        : Self.defaultAntiBlurShutterNs
                     let (newSh, newIso) = Self.solveMatchedExposure(
                         device: targetDevice,
                         frameDuration: frameDuration,
@@ -906,6 +904,8 @@ final class CaptureEngine: NSObject,
         configureVideoConnectionZeroRotationLocked()
         session.commitConfiguration()
 
+        setRuntimeMeta(device: targetDevice, fallbackExposureSec: 1.0 / Double(max(1, fps)))
+
         if emitTrack, let newEncoder {
             do {
                 try client.beginTrack(params: trackParams)
@@ -916,6 +916,7 @@ final class CaptureEngine: NSObject,
                 newEncoder.stop()
                 activeTrackKey = nil
                 updateRecordingPipelineActiveLocked()
+                setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
                 failureCodeOut = "track_begin_failed"
                 return false
             }
@@ -929,7 +930,6 @@ final class CaptureEngine: NSObject,
         currentWidth = width
         currentHeight = height
         currentFps = fps
-        setRuntimeMeta(device: targetDevice, fallbackExposureSec: 1.0 / Double(max(1, fps)))
         return true
     }
 
@@ -943,7 +943,6 @@ final class CaptureEngine: NSObject,
         }
         cachedCapabilities.recordProfiles = prunedRecord
         cachedCapabilities.currentSelection = updatedSelection
-        currentSelection = updatedSelection
         let updatedCaps = cachedCapabilities
         capabilitiesLock.unlock()
 
@@ -1030,18 +1029,20 @@ final class CaptureEngine: NSObject,
         let livePool = capsSnapshot.liveProfiles
         guard !livePool.isEmpty else { return [] }
         var ordered: [MediaProfile] = []
+        var seen: Set<String> = []
+        func appendUnique(_ p: MediaProfile) {
+            if seen.insert(p.profileId).inserted {
+                ordered.append(p)
+            }
+        }
         if let exact = livePool.first(where: { $0.profileId == selection.liveProfileId && $0.lensId == selection.lensId }) {
-            ordered.append(exact)
+            appendUnique(exact)
         }
-        for p in livePool.filter({ $0.lensId == selection.lensId }).sorted(by: Self.liveProfileHigherPriority)
-            where !ordered.contains(where: { $0.profileId == p.profileId })
-        {
-            ordered.append(p)
+        for p in livePool.filter({ $0.lensId == selection.lensId }).sorted(by: Self.liveProfileHigherPriority) {
+            appendUnique(p)
         }
-        for p in livePool.sorted(by: Self.liveProfileHigherPriority)
-            where !ordered.contains(where: { $0.profileId == p.profileId })
-        {
-            ordered.append(p)
+        for p in livePool.sorted(by: Self.liveProfileHigherPriority) {
+            appendUnique(p)
         }
         return ordered
     }
@@ -1093,7 +1094,7 @@ final class CaptureEngine: NSObject,
             let fmtMaxIso = max(fmtMinIso, device.activeFormat.maxISO)
             let (minDur, maxDur) = Self.exposureDurationBounds(device: device, frameDuration: frameDuration)
             let appliedNs = isAntiBlurLocked ? lockedAntiBlurShutterNs : selection.exposureTimeNs
-            let reqNs = appliedNs > 0 ? appliedNs : 3_333_333
+            let reqNs = appliedNs > 0 ? appliedNs : Self.defaultAntiBlurShutterNs
             let reqDur = CMTime(value: max(1, reqNs), timescale: 1_000_000_000)
             let clampedDur = CMTimeMaximum(minDur, CMTimeMinimum(maxDur, reqDur))
             let appliedIso = isAntiBlurLocked ? lockedAntiBlurIso : Float(selection.sensitivityIso)
@@ -1115,7 +1116,9 @@ final class CaptureEngine: NSObject,
             )
             device.setExposureTargetBias(clampedBias, completionHandler: nil)
             if selection.exposureMode == .antiBlurAutoIso && supportsCustomExposure {
-                let targetNs: Int64 = selection.exposureTimeNs > 0 ? selection.exposureTimeNs : 3_333_333
+                let targetNs: Int64 = selection.exposureTimeNs > 0
+                    ? selection.exposureTimeNs
+                    : Self.defaultAntiBlurShutterNs
                 if activePointFocusTarget != nil {
                     pendingPointFocusRebalanceNs = targetNs
                 } else {
@@ -1197,7 +1200,7 @@ final class CaptureEngine: NSObject,
                   generation == self.rebalanceGeneration,
                   self.desiredMode != .standby,
                   self.session.isRunning,
-                  let device = self.readRuntimeMeta().0,
+                  let device = self.currentInput?.device,
                   device.uniqueID == deviceUniqueId
             else {
                 return
@@ -1319,7 +1322,7 @@ final class CaptureEngine: NSObject,
             }
             guard self.desiredMode != .standby,
                   self.session.isRunning,
-                  let device = self.readRuntimeMeta().0,
+                  let device = self.currentInput?.device,
                   device.uniqueID == deviceUniqueId
             else {
                 self.lockedPointFocusPoi = nil
@@ -1350,8 +1353,7 @@ final class CaptureEngine: NSObject,
                 minStartupSettleSec: minStartupSettleSec
             )
 
-            switch decision {
-            case .keepWaiting:
+            if decision == .keepWaiting {
                 self.pollPointFocusConvergenceLocked(
                     deviceUniqueId: deviceUniqueId,
                     generation: generation,
@@ -1360,11 +1362,25 @@ final class CaptureEngine: NSObject,
                     lastLensPosition: lensPos
                 )
                 return
+            }
+
+            let pendingRebalanceNs = self.pendingPointFocusRebalanceNs
+            if decision == .fallbackContinuousAutoFocus {
+                self.lockedPointFocusPoi = nil
+            }
+            self.cancelActivePointFocusLocked()
+            defer {
+                self.startDeferredPointFocusRebalanceIfNeededLocked(
+                    device: device,
+                    pendingTargetNs: pendingRebalanceNs
+                )
+            }
+
+            switch decision {
+            case .keepWaiting:
+                return
 
             case .fallbackContinuousAutoFocus:
-                let pendingRebalanceNs = self.pendingPointFocusRebalanceNs
-                self.lockedPointFocusPoi = nil
-                self.cancelActivePointFocusLocked()
                 let sel = self.readSelectionSnapshot()
                 do {
                     try device.lockForConfiguration()
@@ -1385,54 +1401,21 @@ final class CaptureEngine: NSObject,
                     }
                     device.unlockForConfiguration()
                 } catch {
-                    self.startDeferredPointFocusRebalanceIfNeededLocked(
-                        device: device,
-                        pendingTargetNs: pendingRebalanceNs
-                    )
                     return
                 }
-                self.capabilitiesLock.lock()
-                self.currentSelection.focusMode = .auto
-                self.currentSelection.focusDistanceMillidiopters = 0
-                self.cachedCapabilities.currentSelection = self.currentSelection
-                let updatedCaps = self.cachedCapabilities
-                self.capabilitiesLock.unlock()
-                self.client.updateCapabilities(caps: updatedCaps)
-                self.onCapabilitiesRefreshed(updatedCaps)
-                self.startDeferredPointFocusRebalanceIfNeededLocked(
-                    device: device,
-                    pendingTargetNs: pendingRebalanceNs
-                )
-                return
+                self.publishFocusSelectionLocked(mode: .auto, distanceMd: 0)
 
             case .lockCurrentLensPosition:
-                let pendingRebalanceNs = self.pendingPointFocusRebalanceNs
-                self.cancelActivePointFocusLocked()
                 do {
                     try device.lockForConfiguration()
                     device.setFocusModeLocked(lensPosition: lensPos, completionHandler: nil)
                     device.unlockForConfiguration()
                 } catch {
-                    self.startDeferredPointFocusRebalanceIfNeededLocked(
-                        device: device,
-                        pendingTargetNs: pendingRebalanceNs
-                    )
                     return
                 }
 
                 let lockedMd = Int32(((1.0 - lensPos) * 10_000.0).rounded())
-                self.capabilitiesLock.lock()
-                self.currentSelection.focusMode = .manual
-                self.currentSelection.focusDistanceMillidiopters = max(0, min(10_000, lockedMd))
-                self.cachedCapabilities.currentSelection = self.currentSelection
-                let updatedCaps = self.cachedCapabilities
-                self.capabilitiesLock.unlock()
-                self.client.updateCapabilities(caps: updatedCaps)
-                self.onCapabilitiesRefreshed(updatedCaps)
-                self.startDeferredPointFocusRebalanceIfNeededLocked(
-                    device: device,
-                    pendingTargetNs: pendingRebalanceNs
-                )
+                self.publishFocusSelectionLocked(mode: .manual, distanceMd: max(0, min(10_000, lockedMd)))
             }
         }
     }
@@ -1460,7 +1443,7 @@ final class CaptureEngine: NSObject,
         )
     }
 
-    // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate & MetadataDelegate
+    // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
 
     func captureOutput(
         _ output: AVCaptureOutput,
@@ -1488,8 +1471,8 @@ final class CaptureEngine: NSObject,
             sampleBuffer,
             key: kCGImagePropertyExifDictionary,
             attachmentModeOut: nil
-        ) as? [CFString: Any],
-           let rawExp = exif[kCGImagePropertyExifExposureTime] as? Double,
+        ) as? NSDictionary,
+           let rawExp = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue,
            rawExp.isFinite, rawExp > 0, rawExp < 60.0
         {
             expSec = rawExp
@@ -1535,7 +1518,7 @@ final class CaptureEngine: NSObject,
     private func readSelectionSnapshot() -> MediaSelection {
         capabilitiesLock.lock()
         defer { capabilitiesLock.unlock() }
-        return currentSelection
+        return cachedCapabilities.currentSelection
     }
 
     private func readCapabilitiesSnapshot() -> DeviceCapabilities {
@@ -1544,14 +1527,10 @@ final class CaptureEngine: NSObject,
         return cachedCapabilities
     }
 
-    private func setRuntimeMeta(device: AVCaptureDevice?, fallbackExposureSec: Double?) {
+    private func setRuntimeMeta(device: AVCaptureDevice?, fallbackExposureSec: Double) {
         runtimeMetaLock.lock()
-        if let device {
-            currentDevice = device
-        }
-        if let fallbackExposureSec {
-            fallbackExposureDurationSec = fallbackExposureSec
-        }
+        currentDevice = device
+        fallbackExposureDurationSec = fallbackExposureSec
         runtimeMetaLock.unlock()
     }
 
@@ -1608,7 +1587,7 @@ final class CaptureEngine: NSObject,
                       selection.exposureMode == .antiBlurAutoIso,
                       self.lockedAntiBlurIso > 0,
                       now - self.lastSubjectAreaRebalanceAt >= 3.0,
-                      let device = self.readRuntimeMeta().0,
+                      let device = self.currentInput?.device,
                       senderUniqueId == nil || senderUniqueId == device.uniqueID,
                       abs(device.exposureTargetOffset - self.lockedExposureTargetOffset) >= 0.80
                 else {

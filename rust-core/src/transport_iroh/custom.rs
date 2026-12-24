@@ -216,7 +216,7 @@ fn apply_cellular_bind_socket(sock: &tokio::net::UdpSocket, is_v6: bool, target:
 }
 
 #[inline]
-fn send_target_addr(is_v6: bool, canonical_dst: SocketAddr) -> SocketAddr {
+pub fn send_target_addr(is_v6: bool, canonical_dst: SocketAddr) -> SocketAddr {
     if !is_v6 {
         return canonical_dst;
     }
@@ -2345,5 +2345,27 @@ mod tests {
         .await
         .expect("immediate second challenge must succeed with zero 200ms cooldown drop");
         relay_task.await.unwrap();
+    }
+
+    #[test]
+    fn send_target_addr_maps_ipv4_for_dual_stack_v6_sockets() {
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), 39411));
+        let v6 = SocketAddr::V6(SocketAddrV6::new(
+            "2001:db8::1".parse::<Ipv6Addr>().unwrap(),
+            39411,
+            0,
+            0,
+        ));
+        let mapped_v4 = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped(),
+            39411,
+            0,
+            0,
+        ));
+
+        assert_eq!(send_target_addr(false, v4), v4);
+        assert_eq!(send_target_addr(false, v6), v6);
+        assert_eq!(send_target_addr(true, v4), mapped_v4);
+        assert_eq!(send_target_addr(true, v6), v6);
     }
 }

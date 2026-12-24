@@ -711,8 +711,6 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     
     func notifyNetworkChange(clearLanAddrs: Bool) 
     
-    func pushAnnexbFrame(nalData: Data, csdAnnexb: Data, captureMonoUs: Int64, isKeyframe: Bool) throws 
-    
     func pushHvccFrame(hvccData: Data, csdAnnexb: Data, nalLenSize: UInt8, captureMonoUs: Int64, isKeyframe: Bool) throws 
     
     func respondBindRequest(requestId: UInt64, accept: Bool) throws 
@@ -912,22 +910,6 @@ open func notifyNetworkChange(clearLanAddrs: Bool)  {try! rustCall() {
 }
 }
     
-open func pushAnnexbFrame(nalData: Data, csdAnnexb: Data, captureMonoUs: Int64, isKeyframe: Bool)throws   {try rustCallWithError(FfiConverterTypeClientError_lift) {
-        uniffiCallStatus in
-        FfiConverterByRefBytes.lower(nalData) { nalDataFb in
-        FfiConverterByRefBytes.lower(csdAnnexb) { csdAnnexbFb in
-    uniffi_luma_fn_method_lumamobileclient_push_annexb_frame(
-            self.uniffiCloneHandle(),
-        nalDataFb,
-        csdAnnexbFb,
-        FfiConverterInt64.lower(captureMonoUs),
-        FfiConverterBool.lower(isKeyframe),uniffiCallStatus
-    )
-        }
-        }
-}
-}
-    
 open func pushHvccFrame(hvccData: Data, csdAnnexb: Data, nalLenSize: UInt8, captureMonoUs: Int64, isKeyframe: Bool)throws   {try rustCallWithError(FfiConverterTypeClientError_lift) {
         uniffiCallStatus in
         FfiConverterByRefBytes.lower(hvccData) { hvccDataFb in
@@ -1087,9 +1069,6 @@ public func FfiConverterTypeLumaMobileClient_lift(_ handle: UInt64) throws -> Lu
 
 
 public struct ClientConfig: Equatable, Hashable {
-    public var deviceModel: String
-    public var os: String
-    public var osVersion: String
     /**
      * Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
      * When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
@@ -1118,7 +1097,7 @@ public struct ClientConfig: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(deviceModel: String, os: String, osVersion: String, 
+    public init(
         /**
          * Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
          * When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
@@ -1136,9 +1115,6 @@ public struct ClientConfig: Equatable, Hashable {
         /**
          * Stateless `LUMAUDP2` UDP relay `ip:port` address. Empty uses `default_udp_relay_addr()`; `"disabled"` disables UDP relay.
          */udpRelayAddr: String) {
-        self.deviceModel = deviceModel
-        self.os = os
-        self.osVersion = osVersion
         self.deviceSeed = deviceSeed
         self.secretPath = secretPath
         self.pairedHostPath = pairedHostPath
@@ -1165,9 +1141,6 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClientConfig {
         return
             try ClientConfig(
-                deviceModel: FfiConverterString.read(from: &buf), 
-                os: FfiConverterString.read(from: &buf), 
-                osVersion: FfiConverterString.read(from: &buf), 
                 deviceSeed: FfiConverterString.read(from: &buf), 
                 secretPath: FfiConverterString.read(from: &buf), 
                 pairedHostPath: FfiConverterString.read(from: &buf), 
@@ -1180,9 +1153,6 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: ClientConfig, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.deviceModel, into: &buf)
-        FfiConverterString.write(value.os, into: &buf)
-        FfiConverterString.write(value.osVersion, into: &buf)
         FfiConverterString.write(value.deviceSeed, into: &buf)
         FfiConverterString.write(value.secretPath, into: &buf)
         FfiConverterString.write(value.pairedHostPath, into: &buf)
@@ -3269,39 +3239,6 @@ fileprivate struct FfiConverterSequenceTypeAntibandingMode: FfiConverterRustBuff
     }
 }
 /**
- * Returns the default `iroh-relay` HTTPS URL (`LUMA_IROH_RELAY_URL` or compile-time default;
- * empty when unconfigured).
- */
-public func defaultIrohRelayUrl() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_luma_fn_func_default_iroh_relay_url(uniffiCallStatus
-    )
-})
-}
-/**
- * Returns the default relay Bearer token (`LUMA_RELAY_TOKEN` or compile-time default;
- * empty when unconfigured).
- */
-public func defaultRelayToken() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_luma_fn_func_default_relay_token(uniffiCallStatus
-    )
-})
-}
-/**
- * Returns the default `LUMAUDP2` UDP relay socket address (`LUMA_UDP_RELAY_ADDR` or compile-time default;
- * empty when unconfigured).
- */
-public func defaultUdpRelayAddr() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_luma_fn_func_default_udp_relay_addr(uniffiCallStatus
-    )
-})
-}
-/**
  * Single-source-of-truth HEVC bitrate estimator scaling continuously by pixel count and frame rate
  * across all hardware-probed resolutions and frame rates.
  */
@@ -3331,30 +3268,6 @@ public func computeGopFrames(mode: UInt8, nominalFps: UInt16) -> UInt16  {
 })
 }
 /**
- * Formats a 12-digit device code as `"1234 5678 9012"` for UI display.
- */
-public func formatDeviceCode(code: String) -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_luma_fn_func_format_device_code(
-        FfiConverterString.lower(code),uniffiCallStatus
-    )
-})
-}
-/**
- * Formats the canonical cross-platform link label (e.g. `WiFi LAN`, `5G P2P`, `5G Relay`, `ETH LAN`).
- * Normalizes cellular+LAN (e.g. offline local router Wi-Fi with 5G default data) to `WiFi LAN`.
- */
-public func formatLinkLabel(networkKind: MobileNetworkKind, pathKind: LinkPathKind) -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_luma_fn_func_format_link_label(
-        FfiConverterTypeMobileNetworkKind_lower(networkKind),
-        FfiConverterTypeLinkPathKind_lower(pathKind),uniffiCallStatus
-    )
-})
-}
-/**
  * Returns `true` when `(width, height)` matches the physical sensor's native aspect ratio
  * within 3% tolerance.
  */
@@ -3366,18 +3279,6 @@ public func isFullFrameAspect(width: Int32, height: Int32, sensorWidth: Int32, s
         FfiConverterInt32.lower(height),
         FfiConverterInt32.lower(sensorWidth),
         FfiConverterInt32.lower(sensorHeight),uniffiCallStatus
-    )
-})
-}
-/**
- * Returns `true` for standard ~16:9 widescreen aspect ratios (`[1.70, 1.86]`).
- */
-public func isStandardWidescreen(width: Int32, height: Int32) -> Bool  {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_luma_fn_func_is_standard_widescreen(
-        FfiConverterInt32.lower(width),
-        FfiConverterInt32.lower(height),uniffiCallStatus
     )
 })
 }
@@ -3397,100 +3298,79 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_luma_checksum_func_default_iroh_relay_url() != 59936) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_luma_checksum_func_default_relay_token() != 48073) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_luma_checksum_func_default_udp_relay_addr() != 2279) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_luma_checksum_func_compute_default_bitrate_bps() != 12806) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_func_compute_gop_frames() != 6009) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_func_format_device_code() != 2312) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_luma_checksum_func_format_link_label() != 57924) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_luma_checksum_func_is_full_frame_aspect() != 29409) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_func_is_standard_widescreen() != 65128) {
+    if (uniffi_luma_checksum_method_lumamobileclient_add_lan_addr() != 59537) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_add_lan_addr() != 52600) {
+    if (uniffi_luma_checksum_method_lumamobileclient_begin_track() != 41148) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_begin_track() != 64240) {
+    if (uniffi_luma_checksum_method_lumamobileclient_connect_saved_host() != 15596) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_connect_saved_host() != 17904) {
+    if (uniffi_luma_checksum_method_lumamobileclient_device_code() != 32358) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_device_code() != 19207) {
+    if (uniffi_luma_checksum_method_lumamobileclient_device_code_formatted() != 36815) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_device_code_formatted() != 53608) {
+    if (uniffi_luma_checksum_method_lumamobileclient_disconnect() != 6764) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_disconnect() != 59253) {
+    if (uniffi_luma_checksum_method_lumamobileclient_effective_udp_relay_addr() != 56348) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_effective_udp_relay_addr() != 30175) {
+    if (uniffi_luma_checksum_method_lumamobileclient_end_track() != 33011) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_end_track() != 27131) {
+    if (uniffi_luma_checksum_method_lumamobileclient_get_telemetry() != 6476) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_get_telemetry() != 30428) {
+    if (uniffi_luma_checksum_method_lumamobileclient_is_paired() != 18267) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_is_paired() != 5211) {
+    if (uniffi_luma_checksum_method_lumamobileclient_notify_network_change() != 52662) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_notify_network_change() != 6151) {
+    if (uniffi_luma_checksum_method_lumamobileclient_push_hvcc_frame() != 59965) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_push_annexb_frame() != 42858) {
+    if (uniffi_luma_checksum_method_lumamobileclient_respond_bind_request() != 12260) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_push_hvcc_frame() != 54304) {
+    if (uniffi_luma_checksum_method_lumamobileclient_set_cellular_backup_interface() != 34104) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_respond_bind_request() != 41581) {
+    if (uniffi_luma_checksum_method_lumamobileclient_set_lan_network_handle() != 30233) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_set_cellular_backup_interface() != 5253) {
+    if (uniffi_luma_checksum_method_lumamobileclient_set_memory_pressure() != 18246) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_set_lan_network_handle() != 1178) {
+    if (uniffi_luma_checksum_method_lumamobileclient_set_network_kind() != 52896) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_set_memory_pressure() != 56493) {
+    if (uniffi_luma_checksum_method_lumamobileclient_start() != 43370) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_set_network_kind() != 20928) {
+    if (uniffi_luma_checksum_method_lumamobileclient_update_capabilities() != 46596) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_start() != 51635) {
+    if (uniffi_luma_checksum_method_lumamobileclient_update_health() != 19639) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_update_capabilities() != 30940) {
+    if (uniffi_luma_checksum_method_lumamobileclient_update_track_color_spec() != 6534) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_update_health() != 29175) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_luma_checksum_method_lumamobileclient_update_track_color_spec() != 15838) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_luma_checksum_constructor_lumamobileclient_new() != 52447) {
+    if (uniffi_luma_checksum_constructor_lumamobileclient_new() != 1751) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_mobileeventlistener_on_event() != 62799) {

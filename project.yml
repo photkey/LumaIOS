@@ -14,7 +14,6 @@ targets:
   Luma:
     type: application
     platform: iOS
-    deploymentTarget: "17.5"
     sources:
       - path: Sources
     dependencies:

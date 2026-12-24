@@ -19,18 +19,9 @@ use crate::protocol::{
     hvc1_sample_to_annexb,
 };
 
-pub struct ArchiveSampleInput<'a> {
-    pub frame_id: u32,
-    pub gop_idr_frame_id: u32,
-    pub flags: u32,
-    pub pts_us: i64,
-    pub annexb: &'a [u8],
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct ArchiveSampleMeta {
     pub frame_id: u32,
-    pub gop_idr_frame_id: u32,
     pub flags: u32,
     pub pts_us: i64,
 }
@@ -97,42 +88,6 @@ impl MmapMp4Track {
     pub fn byte_len(&self) -> usize {
         self.mmap.len()
     }
-}
-
-pub fn archive_hevc_to_faststart_mp4<'a>(
-    mp4_path: &Path,
-    spec: TrackSpec,
-    samples: Vec<ArchiveSampleInput<'a>>,
-    cancel: &AtomicBool,
-) -> Result<ArchiveResult, String> {
-    let tmp_path = mp4_path.with_extension("mp4.tmp");
-    let metas: Vec<ArchiveSampleMeta> = samples
-        .iter()
-        .map(|s| ArchiveSampleMeta {
-            frame_id: s.frame_id,
-            gop_idr_frame_id: s.gop_idr_frame_id,
-            flags: s.flags,
-            pts_us: s.pts_us,
-        })
-        .collect();
-    let res = write_faststart_mp4_streaming_to_tmp(
-        &tmp_path,
-        mp4_path,
-        spec,
-        &metas,
-        |idx, out| {
-            out.clear();
-            out.extend_from_slice(samples[idx].annexb);
-            Ok(())
-        },
-        cancel,
-    )?;
-    if cancel.load(Ordering::Acquire) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err("archive cancelled".to_string());
-    }
-    commit_faststart_mp4_tmp(&tmp_path, mp4_path)?;
-    Ok(res)
 }
 
 pub(crate) fn commit_faststart_mp4_tmp(tmp_path: &Path, mp4_path: &Path) -> Result<(), String> {

@@ -6,10 +6,7 @@ import VideoToolbox
 
 final class VideoToolboxEncoder: @unchecked Sendable {
     private let client: LumaMobileClient
-    private let width: Int32
-    private let height: Int32
     private let fps: Int32
-    private let onColorSpecChanged: @Sendable (ColorSpec) -> Void
     private let onEncoderError: (@Sendable (VideoToolboxEncoder, OSStatus) -> Void)?
 
     private static let pliCooldownSeconds: TimeInterval = 0.12
@@ -23,7 +20,6 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     private var forceNextKeyframe: Bool = true
     private var lastKeyFrameRequestUptime: TimeInterval? = nil
     private var isStopped: Bool = false
-    private var outputSuppressed: Bool = false
     private var hasReportedError: Bool = false
 
     private var cachedFormatDesc: CMFormatDescription?
@@ -39,14 +35,10 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         fps: Int32,
         bitrateBps: Int32,
         mode: CaptureMode,
-        onColorSpecChanged: @escaping @Sendable (ColorSpec) -> Void,
         onEncoderError: (@Sendable (VideoToolboxEncoder, OSStatus) -> Void)? = nil
     ) throws {
         self.client = client
-        self.width = width
-        self.height = height
         self.fps = fps
-        self.onColorSpecChanged = onColorSpecChanged
         self.onEncoderError = onEncoderError
 
         let spec: [CFString: Any] = [
@@ -208,7 +200,6 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     func stop() {
         stateLock.lock()
         isStopped = true
-        outputSuppressed = true
         stateLock.unlock()
 
         sessionLock.lock()
@@ -240,7 +231,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
 
     private func reportEncoderErrorIfActive(_ status: OSStatus) {
         stateLock.lock()
-        let shouldReport = !isStopped && !outputSuppressed && !hasReportedError
+        let shouldReport = !isStopped && !hasReportedError
         if shouldReport {
             hasReportedError = true
         }
@@ -292,15 +283,14 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         }
 
         stateLock.lock()
-        let suppressed = outputSuppressed || isStopped
+        let stopped = isStopped
         stateLock.unlock()
-        guard !suppressed else { return }
+        guard !stopped else { return }
 
         var isKeyframe = true
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
-           let first = attachments.first,
-           let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool,
-           notSync
+        if let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
+           let first = (rawAttachments as NSArray).firstObject as? NSDictionary,
+           (first[kCMSampleAttachmentKey_NotSync] as? Bool) == true
         {
             isKeyframe = false
         }
@@ -339,7 +329,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
             stateLock.unlock()
         }
         if let colorSpecToReport {
-            onColorSpecChanged(colorSpecToReport)
+            client.updateTrackColorSpec(colorSpec: colorSpecToReport)
         }
 
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
@@ -372,8 +362,8 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         } else {
             let copyLen = totalLen > 0 ? totalLen : CMBlockBufferGetDataLength(blockBuffer)
             if copyLen > 0 {
-                var copyBuf = [UInt8](repeating: 0, count: copyLen)
-                let copyStatus = copyBuf.withUnsafeMutableBytes { buf -> OSStatus in
+                var copyData = Data(count: copyLen)
+                let copyStatus = copyData.withUnsafeMutableBytes { buf -> OSStatus in
                     guard let base = buf.baseAddress else { return OSStatus(kCMBlockBufferBadPointerParameterErr) }
                     return CMBlockBufferCopyDataBytes(
                         blockBuffer,
@@ -384,7 +374,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
                 }
                 if copyStatus == kCMBlockBufferNoErr {
                     try? client.pushHvccFrame(
-                        hvccData: Data(copyBuf),
+                        hvccData: copyData,
                         csdAnnexb: csdData,
                         nalLenSize: nalLenSize,
                         captureMonoUs: captureCenterMonoUs,

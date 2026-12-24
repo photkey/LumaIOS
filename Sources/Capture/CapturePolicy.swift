@@ -149,7 +149,6 @@ struct ProfilePriorityKey: Equatable, Sendable {
     let width: Int32
     let height: Int32
     let framesPerSecond: Int32
-    let constrainedHighSpeed: Bool
     let bitrateBps: Int32
 
     var near1080pTier: UInt8 {
@@ -182,9 +181,6 @@ struct ProfilePriorityKey: Equatable, Sendable {
         if lhs.shortSide1080Distance != rhs.shortSide1080Distance {
             return lhs.shortSide1080Distance < rhs.shortSide1080Distance
         }
-        if lhs.constrainedHighSpeed != rhs.constrainedHighSpeed {
-            return !lhs.constrainedHighSpeed
-        }
         return lhs.bitrateBps > rhs.bitrateBps
     }
 
@@ -202,9 +198,6 @@ struct ProfilePriorityKey: Equatable, Sendable {
         }
         if lhs.framesPerSecond != rhs.framesPerSecond {
             return lhs.framesPerSecond > rhs.framesPerSecond
-        }
-        if lhs.constrainedHighSpeed != rhs.constrainedHighSpeed {
-            return !lhs.constrainedHighSpeed
         }
         if lhs.shortSide1080Distance != rhs.shortSide1080Distance {
             return lhs.shortSide1080Distance < rhs.shortSide1080Distance
@@ -251,7 +244,6 @@ func resolveEffectivePipelineTarget(
 }
 
 enum IosConnectionPhase: Equatable, Sendable {
-    case unpaired
     case idle
     case connecting
     case connected
@@ -261,7 +253,6 @@ enum IosConnectionPhase: Equatable, Sendable {
 struct IosConnectionTransition: Equatable, Sendable {
     let boundHostId: String
     let isPaired: Bool
-    let clearPostStopDraining: Bool
     let nextRequestedMode: CaptureMode
     let invalidateClientTrack: Bool
     let clearNormalStatusMessage: Bool
@@ -274,23 +265,12 @@ func reduceIosConnectionChanged(
     clientReportsPaired: Bool,
     currentRequestedMode: CaptureMode
 ) -> IosConnectionTransition {
-    if phase == .unpaired {
-        return IosConnectionTransition(
-            boundHostId: "",
-            isPaired: false,
-            clearPostStopDraining: true,
-            nextRequestedMode: .standby,
-            invalidateClientTrack: true,
-            clearNormalStatusMessage: false
-        )
-    }
     let resolvedHostId = nextHostId.isEmpty ? previousHostId : nextHostId
     let paired = clientReportsPaired || !resolvedHostId.isEmpty || phase == .connected
     if phase == .connected {
         return IosConnectionTransition(
             boundHostId: resolvedHostId,
             isPaired: paired,
-            clearPostStopDraining: false,
             nextRequestedMode: currentRequestedMode,
             invalidateClientTrack: !nextHostId.isEmpty && nextHostId != previousHostId,
             clearNormalStatusMessage: true
@@ -299,7 +279,6 @@ func reduceIosConnectionChanged(
     return IosConnectionTransition(
         boundHostId: resolvedHostId,
         isPaired: paired,
-        clearPostStopDraining: false,
         nextRequestedMode: currentRequestedMode == .live ? .standby : currentRequestedMode,
         invalidateClientTrack: false,
         clearNormalStatusMessage: false

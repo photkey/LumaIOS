@@ -178,35 +178,35 @@ final class LumaCoreLogicTests: XCTestCase {
     func testLiveAndRecordProfilePriorityOrdering() {
         let full12Mp30 = ProfilePriorityKey(
             isFullFrame: true, width: 4032, height: 3024, framesPerSecond: 30,
-            constrainedHighSpeed: false, bitrateBps: 25_000_000
+            bitrateBps: 25_000_000
         )
         let cropped4k60 = ProfilePriorityKey(
             isFullFrame: false, width: 3840, height: 2160, framesPerSecond: 60,
-            constrainedHighSpeed: false, bitrateBps: 20_000_000
+            bitrateBps: 20_000_000
         )
         let full4x3_1440_120 = ProfilePriorityKey(
             isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 120,
-            constrainedHighSpeed: false, bitrateBps: 24_000_000
+            bitrateBps: 24_000_000
         )
         let full4x3_1080_120 = ProfilePriorityKey(
             isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 120,
-            constrainedHighSpeed: false, bitrateBps: 18_000_000
+            bitrateBps: 18_000_000
         )
         let full4x3_1440_60 = ProfilePriorityKey(
             isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 60,
-            constrainedHighSpeed: false, bitrateBps: 12_000_000
+            bitrateBps: 12_000_000
         )
         let full4x3_1080_60 = ProfilePriorityKey(
             isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 60,
-            constrainedHighSpeed: false, bitrateBps: 10_000_000
+            bitrateBps: 10_000_000
         )
         let full4x3_1080_30 = ProfilePriorityKey(
             isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 30,
-            constrainedHighSpeed: false, bitrateBps: 6_000_000
+            bitrateBps: 6_000_000
         )
         let cropped1080p240 = ProfilePriorityKey(
             isFullFrame: false, width: 1920, height: 1080, framesPerSecond: 240,
-            constrainedHighSpeed: false, bitrateBps: 30_000_000
+            bitrateBps: 30_000_000
         )
 
         let liveSorted = [
@@ -531,15 +531,15 @@ final class LumaCoreLogicTests: XCTestCase {
     func testSelectBestLensId() {
         let full1080p60 = ProfilePriorityKey(
             isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 60,
-            constrainedHighSpeed: false, bitrateBps: 12_000_000
+            bitrateBps: 12_000_000
         )
         let full1080p120 = ProfilePriorityKey(
             isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 120,
-            constrainedHighSpeed: false, bitrateBps: 18_000_000
+            bitrateBps: 18_000_000
         )
         let cropped1080p240 = ProfilePriorityKey(
             isFullFrame: false, width: 1920, height: 1080, framesPerSecond: 240,
-            constrainedHighSpeed: false, bitrateBps: 25_000_000
+            bitrateBps: 25_000_000
         )
 
         // 1. Full-frame non-wide beats cropped wide.
@@ -705,7 +705,6 @@ final class LumaCoreLogicTests: XCTestCase {
             IosConnectionTransition(
                 boundHostId: "host-endpoint-a",
                 isPaired: true,
-                clearPostStopDraining: false,
                 nextRequestedMode: .standby,
                 invalidateClientTrack: false,
                 clearNormalStatusMessage: false
@@ -724,7 +723,6 @@ final class LumaCoreLogicTests: XCTestCase {
             IosConnectionTransition(
                 boundHostId: "host-endpoint-a",
                 isPaired: true,
-                clearPostStopDraining: false,
                 nextRequestedMode: .record,
                 invalidateClientTrack: false,
                 clearNormalStatusMessage: false
@@ -762,26 +760,6 @@ final class LumaCoreLogicTests: XCTestCase {
         )
         XCTAssertEqual(switchedHostConn.boundHostId, "host-endpoint-b")
         XCTAssertTrue(switchedHostConn.invalidateClientTrack)
-
-        // 4. Unpaired resets all pairing/drain/track state cleanly.
-        let unpaired = reduceIosConnectionChanged(
-            phase: .unpaired,
-            previousHostId: "host-endpoint-b",
-            nextHostId: "",
-            clientReportsPaired: false,
-            currentRequestedMode: .record
-        )
-        XCTAssertEqual(
-            unpaired,
-            IosConnectionTransition(
-                boundHostId: "",
-                isPaired: false,
-                clearPostStopDraining: true,
-                nextRequestedMode: .standby,
-                invalidateClientTrack: true,
-                clearNormalStatusMessage: false
-            )
-        )
     }
 
     func testIosZeroPollingTelemetryPolicyAndDisplayFormatters() {

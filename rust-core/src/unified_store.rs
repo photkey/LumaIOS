@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex, RwLock};
 pub use bytes::Bytes;
 
 use crate::clock::clock_mono_us;
+use crate::crypto::{read_exact_at, write_all_at};
 use crate::mp4_archive::{
     ArchiveSampleMeta, MmapMp4Track, commit_faststart_mp4_tmp, write_faststart_mp4_streaming_to_tmp,
 };
 use crate::protocol::{
     ColorSpec, DEFAULT_HOST_RAM_BUDGET_BYTES, EncodedFramePacket, FrameMeta,
-    HOST_TRACK_HOT_RAM_BYTES, SessionStoreReader, TimelineColumn, TrackDrainProgress, TrackSpec,
-    device_mp4_filename,
+    HOST_TRACK_HOT_RAM_BYTES, TimelineColumn, TrackDrainProgress, TrackSpec, device_mp4_filename,
 };
 
 pub const DEFAULT_HOT_RAM_LIMIT_BYTES: usize = DEFAULT_HOST_RAM_BUDGET_BYTES;
@@ -176,7 +176,8 @@ impl ReadFramePlan {
                 len,
             } => {
                 let mut buf = vec![0u8; len];
-                read_exact_at(&file, file_offset, &mut buf)?;
+                read_exact_at(&file, file_offset, &mut buf)
+                    .map_err(|e| format!("tempfile read at {file_offset}: {e}"))?;
                 Ok(Bytes::from(buf))
             }
             Self::Mmap {
@@ -486,7 +487,8 @@ impl UnifiedSessionStore {
 
         let tf = track.ensure_temp_file()?;
         let file_offset = track.temp_file_len.load(Ordering::Acquire);
-        write_all_at(&tf, file_offset, &frame.annexb_bytes)?;
+        write_all_at(&tf, file_offset, &frame.annexb_bytes)
+            .map_err(|e| format!("tempfile write at {file_offset}: {e}"))?;
         let len = frame.annexb_bytes.len();
         track
             .temp_file_len
@@ -563,18 +565,15 @@ impl UnifiedSessionStore {
         let bytes = plan.execute_to_bytes()?;
         Ok((meta, spec, bytes))
     }
-}
-
-impl SessionStoreReader for UnifiedSessionStore {
-    fn session_id(&self) -> &str {
+    pub fn session_id(&self) -> &str {
         &self.session_id
     }
 
-    fn epoch(&self) -> u64 {
+    pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    fn device_ids(&self) -> Vec<String> {
+    pub fn device_ids(&self) -> Vec<String> {
         let tracks = self.tracks.read().unwrap_or_else(|e| e.into_inner());
         let hints = self
             .pending_hints
@@ -590,12 +589,12 @@ impl SessionStoreReader for UnifiedSessionStore {
         ids.into_iter().collect()
     }
 
-    fn track_spec(&self, device_id: &str) -> Option<TrackSpec> {
+    pub fn track_spec(&self, device_id: &str) -> Option<TrackSpec> {
         self.get_track(device_id)
             .map(|t| t.index.read().unwrap_or_else(|e| e.into_inner()).spec)
     }
 
-    fn frame_count(&self, device_id: &str) -> usize {
+    pub fn frame_count(&self, device_id: &str) -> usize {
         self.get_track(device_id)
             .map(|t| {
                 t.index
@@ -607,7 +606,7 @@ impl SessionStoreReader for UnifiedSessionStore {
             .unwrap_or(0)
     }
 
-    fn contiguous_write_head(&self, device_id: &str) -> Option<FrameMeta> {
+    pub fn contiguous_write_head(&self, device_id: &str) -> Option<FrameMeta> {
         self.get_track(device_id).and_then(|t| {
             t.index
                 .read()
@@ -616,7 +615,7 @@ impl SessionStoreReader for UnifiedSessionStore {
         })
     }
 
-    fn live_edge_head(&self, device_id: &str) -> Option<FrameMeta> {
+    pub fn live_edge_head(&self, device_id: &str) -> Option<FrameMeta> {
         self.get_track(device_id).and_then(|t| {
             t.index
                 .read()
@@ -625,7 +624,7 @@ impl SessionStoreReader for UnifiedSessionStore {
         })
     }
 
-    fn capture_bounds(&self, device_id: &str) -> Option<(i64, i64)> {
+    pub fn capture_bounds(&self, device_id: &str) -> Option<(i64, i64)> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
         let first = idx.sorted_by_utc.first()?.0;
@@ -633,13 +632,13 @@ impl SessionStoreReader for UnifiedSessionStore {
         Some((first, last))
     }
 
-    fn by_frame_id(&self, device_id: &str, frame_id: u32) -> Option<FrameMeta> {
+    pub fn by_frame_id(&self, device_id: &str, frame_id: u32) -> Option<FrameMeta> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
         idx.frames.get(&frame_id).map(|f| f.meta)
     }
 
-    fn nearest_utc(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
+    pub fn nearest_utc(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
         if idx.sorted_by_utc.is_empty() {
@@ -662,7 +661,7 @@ impl SessionStoreReader for UnifiedSessionStore {
         idx.frames.get(&candidate_id).map(|f| f.meta)
     }
 
-    fn at_or_before(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
+    pub fn at_or_before(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
         let &(_, id) = idx
@@ -672,14 +671,14 @@ impl SessionStoreReader for UnifiedSessionStore {
         idx.frames.get(&id).map(|f| f.meta)
     }
 
-    fn at_or_after(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
+    pub fn at_or_after(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
         let &(_, id) = idx.sorted_by_utc.range((utc_us, 0)..).next()?;
         idx.frames.get(&id).map(|f| f.meta)
     }
 
-    fn neighbor(&self, device_id: &str, frame_id: u32, delta: i32) -> Option<FrameMeta> {
+    pub fn neighbor(&self, device_id: &str, frame_id: u32, delta: i32) -> Option<FrameMeta> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
         let cur = idx.frames.get(&frame_id)?;
@@ -702,7 +701,7 @@ impl SessionStoreReader for UnifiedSessionStore {
         }
     }
 
-    fn timeline_pixel_columns(
+    pub fn timeline_pixel_columns(
         &self,
         device_id: &str,
         start_utc_us: i64,
@@ -740,7 +739,7 @@ impl SessionStoreReader for UnifiedSessionStore {
             .collect()
     }
 
-    fn drain_progress(&self, device_id: &str) -> TrackDrainProgress {
+    pub fn drain_progress(&self, device_id: &str) -> TrackDrainProgress {
         let tracks = self.tracks.read().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = tracks.get(device_id) {
             return t
@@ -765,11 +764,11 @@ impl SessionStoreReader for UnifiedSessionStore {
         TrackDrainProgress::default()
     }
 
-    fn hot_ram_bytes(&self) -> usize {
+    pub fn hot_ram_bytes(&self) -> usize {
         self.total_hot_bytes.load(Ordering::Relaxed)
     }
 
-    fn with_encoded_frame<R>(
+    pub fn with_encoded_frame<R>(
         &self,
         device_id: &str,
         frame_id: u32,
@@ -787,7 +786,7 @@ impl SessionStoreReader for UnifiedSessionStore {
         }))
     }
 
-    fn archive_and_hot_swap_to_mmap(
+    pub fn archive_and_hot_swap_to_mmap(
         &self,
         device_id: &str,
         alias: &str,
@@ -812,7 +811,6 @@ impl SessionStoreReader for UnifiedSessionStore {
             for stored in idx.frames.values() {
                 sample_metas.push(ArchiveSampleMeta {
                     frame_id: stored.meta.frame_id,
-                    gop_idr_frame_id: stored.meta.gop_idr_frame_id,
                     flags: stored.meta.flags,
                     pts_us: stored.pts_us,
                 });
@@ -845,6 +843,7 @@ impl SessionStoreReader for UnifiedSessionStore {
                             .ok_or_else(|| "track tempfile missing during archive".to_string())?;
                         out.resize(len, 0);
                         read_exact_at(tf, file_offset, out)
+                            .map_err(|e| format!("tempfile read at {file_offset}: {e}"))
                     }
                     FrameStorage::MmapMp4 { sample_index } => {
                         let mmap = mmap_snapshot
@@ -946,8 +945,10 @@ impl SessionStoreReader for UnifiedSessionStore {
             let mut new_offset = 0u64;
             for (fid, old_off, len) in late_temp_frames {
                 copy_buf.resize(len, 0);
-                read_exact_at(&old_tf, old_off, &mut copy_buf)?;
-                write_all_at(&new_tf, new_offset, &copy_buf)?;
+                read_exact_at(&old_tf, old_off, &mut copy_buf)
+                    .map_err(|e| format!("tempfile read at {old_off}: {e}"))?;
+                write_all_at(&new_tf, new_offset, &copy_buf)
+                    .map_err(|e| format!("tempfile write at {new_offset}: {e}"))?;
                 new_locs.push((fid, new_offset, len));
                 new_offset += len as u64;
             }
@@ -989,70 +990,6 @@ impl SessionStoreReader for UnifiedSessionStore {
         drop(_write_guard);
         Ok((mp4_filename, mapped_bytes))
     }
-}
-
-#[cfg(windows)]
-fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> Result<(), String> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file
-            .seek_write(buf, offset)
-            .map_err(|e| format!("tempfile seek_write at {offset}: {e}"))?;
-        if n == 0 {
-            return Err(format!("short seek_write to tempfile at {offset}"));
-        }
-        offset += n as u64;
-        buf = &buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file
-            .write_at(buf, offset)
-            .map_err(|e| format!("tempfile write_at at {offset}: {e}"))?;
-        if n == 0 {
-            return Err(format!("short write_at to tempfile at {offset}"));
-        }
-        offset += n as u64;
-        buf = &buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), String> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file
-            .seek_read(buf, offset)
-            .map_err(|e| format!("tempfile seek_read at {offset}: {e}"))?;
-        if n == 0 {
-            return Err(format!("unexpected EOF reading tempfile at {offset}"));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), String> {
-    use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file
-            .read_at(buf, offset)
-            .map_err(|e| format!("tempfile read_at at {offset}: {e}"))?;
-        if n == 0 {
-            return Err(format!("unexpected EOF reading tempfile at {offset}"));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
 }
 
 #[cfg(test)]

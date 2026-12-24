@@ -151,12 +151,10 @@ mod tests {
                 color_spec: spec.to_u8(),
                 reserved: 0,
             };
-            let annexb = b"\x00\x00\x00\x01\x26\x01\xaf\x88\x99hevc_idr_payload";
-            let packet = hdr.pack_frame(annexb);
-            assert_eq!(packet.len(), LTP_FRAME_HEADER_LEN + annexb.len());
+            let encoded = hdr.encode();
+            assert_eq!(encoded.len(), LTP_FRAME_HEADER_LEN);
 
-            let (decoded_hdr, sliced_payload) =
-                LtpFrameHeader::unpack_frame(&packet).expect("unpack");
+            let decoded_hdr = LtpFrameHeader::decode(&encoded).expect("decode");
             assert_eq!(decoded_hdr, hdr);
             assert_eq!(decoded_hdr.decoded_color_spec().expect("spec"), spec);
             assert!(decoded_hdr.is_irap());
@@ -164,10 +162,6 @@ mod tests {
             assert!(decoded_hdr.is_mode_record());
             assert_eq!(decoded_hdr.rotation_90(), Rotation90::Deg90);
             assert_eq!(decoded_hdr.tid(), 2);
-            assert_eq!(sliced_payload.as_ref(), annexb.as_slice());
-            assert_eq!(sliced_payload.as_ptr(), unsafe {
-                packet.as_ptr().add(LTP_FRAME_HEADER_LEN)
-            });
         }
         for bad in 12..=15u8 {
             assert!(crate::protocol::ColorSpec::try_from(bad).is_err());
@@ -367,9 +361,7 @@ mod tests {
     #[tokio::test]
     async fn next_epoch_preempts_old_backlog() {
         use crate::host::{LumaHost, LumaHostConfig};
-        use crate::protocol::{
-            IrohRelayMode, MobileEvent, MobileEventListener, NetHostEvent, SessionStoreReader,
-        };
+        use crate::protocol::{IrohRelayMode, MobileEvent, MobileEventListener, NetHostEvent};
         use std::sync::Arc;
 
         let cfg = LumaHostConfig {
@@ -409,9 +401,6 @@ mod tests {
         }
 
         let client_cfg = crate::protocol::ClientConfig {
-            device_model: "TestPhone".to_string(),
-            os: "TestOS".to_string(),
-            os_version: "1.0".to_string(),
             device_seed: String::new(),
             secret_path: tmp_dir.join("secret.txt").to_string_lossy().into_owned(),
             paired_host_path: tmp_dir.join("paired.json").to_string_lossy().into_owned(),
@@ -561,7 +550,7 @@ mod tests {
     fn unified_store_pageout_and_mmap_hotswap_frees_ram() {
         use std::sync::atomic::AtomicBool;
 
-        use crate::protocol::{FLAG_KEYFRAME, SessionStoreReader, TrackSpec};
+        use crate::protocol::{FLAG_KEYFRAME, TrackSpec};
         use crate::unified_store::{IngestFrame, UnifiedSessionStore};
 
         let store = UnifiedSessionStore::with_limits("sess-pageout", 1, 128 * 1024);

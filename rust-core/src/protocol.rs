@@ -1,15 +1,14 @@
 use std::borrow::Cow;
+#[cfg(feature = "host")]
 use std::io::Cursor;
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Single unified LTP v2 QUIC ALPN and DNS-SD service name.
 pub const ALPN_LTP_V2: &[u8] = b"luma/v2";
-pub const LTP_PROTOCOL_VERSION: u16 = 3;
+pub const LTP_PROTOCOL_VERSION: u16 = 4;
 pub const LUMA_MDNS_SERVICE_NAME: &str = "luma1";
 
 /// Default desktop LAN UDP port and stateless `LUMAUDP2` relay port.
@@ -195,22 +194,6 @@ impl LtpFrameHeader {
             color_spec,
             reserved: bytes[31],
         })
-    }
-
-    /// Packs `[32B LtpFrameHeader][Annex-B]` (for spool or zero-copy unpack testing).
-    #[inline]
-    pub fn pack_frame(&self, annexb: &[u8]) -> Bytes {
-        let mut out = BytesMut::with_capacity(LTP_FRAME_HEADER_LEN + annexb.len());
-        out.put_slice(&self.encode());
-        out.put_slice(annexb);
-        out.freeze()
-    }
-
-    /// Zero-copy unpack of `[32B LtpFrameHeader][Annex-B]`.
-    #[inline]
-    pub fn unpack_frame(packet: &Bytes) -> Result<(Self, Bytes), String> {
-        let header = Self::decode(packet)?;
-        Ok((header, packet.slice(LTP_FRAME_HEADER_LEN..)))
     }
 }
 
@@ -578,7 +561,6 @@ impl MobileNetworkKind {
 
 /// Formats the canonical cross-platform link label (e.g. `WiFi LAN`, `5G P2P`, `5G Relay`, `ETH LAN`).
 /// Normalizes cellular+LAN (e.g. offline local router Wi-Fi with 5G default data) to `WiFi LAN`.
-#[cfg_attr(feature = "mobile", uniffi::export)]
 #[must_use]
 pub fn format_link_label(network_kind: MobileNetworkKind, path_kind: LinkPathKind) -> String {
     let path_str = match path_kind {
@@ -923,9 +905,6 @@ pub struct TelemetrySnapshot {
 #[cfg_attr(feature = "mobile", derive(uniffi::Record))]
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    pub device_model: String,
-    pub os: String,
-    pub os_version: String,
     /// Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
     /// When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
     pub device_seed: String,
@@ -1075,7 +1054,6 @@ pub fn normalize_device_code(raw: &str) -> Result<String, String> {
 }
 
 /// Formats a 12-digit device code as `"1234 5678 9012"` for UI display.
-#[cfg_attr(feature = "mobile", uniffi::export)]
 #[must_use]
 pub fn format_device_code(code: String) -> String {
     if let Ok(c) = normalize_device_code(&code) {
@@ -1108,7 +1086,6 @@ pub fn compute_gop_frames(mode: u8, nominal_fps: u16) -> u16 {
 }
 
 /// Returns `true` for standard ~16:9 widescreen aspect ratios (`[1.70, 1.86]`).
-#[cfg_attr(feature = "mobile", uniffi::export)]
 #[must_use]
 pub fn is_standard_widescreen(width: i32, height: i32) -> bool {
     let long = width.max(height);
@@ -1372,44 +1349,6 @@ impl Default for PersistedPairedStore {
     }
 }
 
-pub trait SessionStoreReader: Send + Sync + 'static {
-    fn session_id(&self) -> &str;
-    fn epoch(&self) -> u64;
-    fn device_ids(&self) -> Vec<String>;
-    fn track_spec(&self, device_id: &str) -> Option<TrackSpec>;
-    fn frame_count(&self, device_id: &str) -> usize;
-    fn contiguous_write_head(&self, device_id: &str) -> Option<FrameMeta>;
-    fn live_edge_head(&self, device_id: &str) -> Option<FrameMeta>;
-    fn capture_bounds(&self, device_id: &str) -> Option<(i64, i64)>;
-    fn by_frame_id(&self, device_id: &str, frame_id: u32) -> Option<FrameMeta>;
-    fn nearest_utc(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta>;
-    fn at_or_before(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta>;
-    fn at_or_after(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta>;
-    fn neighbor(&self, device_id: &str, frame_id: u32, delta: i32) -> Option<FrameMeta>;
-    fn timeline_pixel_columns(
-        &self,
-        device_id: &str,
-        start_utc_us: i64,
-        end_utc_us: i64,
-        width_px: u16,
-    ) -> Vec<TimelineColumn>;
-    fn drain_progress(&self, device_id: &str) -> TrackDrainProgress;
-    fn hot_ram_bytes(&self) -> usize;
-    fn with_encoded_frame<R>(
-        &self,
-        device_id: &str,
-        frame_id: u32,
-        f: impl FnOnce(EncodedFramePacket<'_>) -> R,
-    ) -> Result<R, String>;
-    fn archive_and_hot_swap_to_mmap(
-        &self,
-        device_id: &str,
-        alias: &str,
-        session_dir: &Path,
-        cancel: &AtomicBool,
-    ) -> Result<(String, usize), String>;
-}
-
 #[derive(Debug, Clone)]
 pub enum NetHostEvent {
     BindSucceeded {
@@ -1444,18 +1383,6 @@ pub enum NetHostEvent {
         path_kind: LinkPathKind,
         telemetry: TelemetrySnapshot,
     },
-    LiveFrameArrived {
-        device_id: String,
-        epoch: u32,
-        spec: TrackSpec,
-        frame_id: u32,
-        gop_idr_frame_id: u32,
-        base_seq: u32,
-        tid: u8,
-        is_keyframe: bool,
-        capture_utc_us: i64,
-        annexb: Bytes,
-    },
     SessionWriteAdvanced {
         session_id: String,
         epoch: u64,
@@ -1477,20 +1404,11 @@ pub enum NetHostEvent {
     },
 }
 
-/// Mobile device identity sent during binding and connection handshakes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MobileIdentity {
-    pub device_model: String,
-    pub os: String,
-    pub os_version: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochSpoolSummary {
     pub epoch: u64,
     pub total_frames: Option<u32>,
     pub received_watermark: u32,
-    pub complete: bool,
 }
 
 /// Control plane messages sent from mobile client to desktop host over `PRIO_CONTROL` uni stream.
@@ -1500,13 +1418,10 @@ pub enum ClientMsg {
         request_id: u64,
         accepted: bool,
         reason: String,
-        identity: MobileIdentity,
     },
     Hello {
         protocol_version: u16,
         device_code: String,
-        identity: MobileIdentity,
-        active_epoch: u64,
         spooled_epochs: Vec<EpochSpoolSummary>,
     },
     Capabilities(DeviceCapabilities),
@@ -1775,6 +1690,7 @@ pub fn hvcc_to_annexb(
 }
 
 /// Extracted HEVC parameter sets (raw NAL units without start codes).
+#[cfg(feature = "host")]
 #[derive(Debug, Clone, Default)]
 pub struct HevcParameterSets {
     pub vps: Vec<Vec<u8>>,
@@ -1784,6 +1700,7 @@ pub struct HevcParameterSets {
 
 /// Converts an Annex-B frame into MP4 `hvc1` 4-byte big-endian length-prefixed sample bytes
 /// inside caller-provided reusable buffer `out`, returning any extracted VPS/SPS/PPS NALUs.
+#[cfg(feature = "host")]
 pub fn annexb_to_hvc1_sample_into(annexb: &[u8], out: &mut Vec<u8>) -> HevcParameterSets {
     out.clear();
     out.reserve(annexb.len());
@@ -1805,6 +1722,7 @@ pub fn annexb_to_hvc1_sample_into(annexb: &[u8], out: &mut Vec<u8>) -> HevcParam
 }
 
 /// Converts an MP4 `hvc1` 4-byte BE length-prefixed sample back to Annex-B (`0x00000001` start codes).
+#[cfg(feature = "host")]
 pub fn hvc1_sample_to_annexb(
     sample: &[u8],
     csd_annexb: &[u8],

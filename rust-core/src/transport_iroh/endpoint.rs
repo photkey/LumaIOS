@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,9 @@ use crate::crypto::{
     ensure_rustls_crypto_provider,
 };
 use crate::protocol::{IrohRelayMode, LinkPathKind};
-use crate::transport_iroh::custom::{LUMALAN0_TRANSPORT_ID, LUMAUDP2_TRANSPORT_ID};
+use crate::transport_iroh::custom::{
+    LUMALAN0_TRANSPORT_ID, LUMAUDP2_TRANSPORT_ID, canonical_socket_addr,
+};
 
 /// Returns true for local proxy/TUN virtual interfaces, link-local APIPA/IPv6 addresses,
 /// and carrier IMS/vgate point-to-point tunnels (`vgate0` `172.30.244.0/24`) that must never
@@ -207,7 +209,7 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xe000) == 0x2000
 }
 
-fn is_lan_ip_with_local_prefixes(ip: IpAddr, local_v6_prefixes: &[[u16; 4]]) -> bool {
+pub(crate) fn is_lan_ip_with_local_prefixes(ip: IpAddr, local_v6_prefixes: &[[u16; 4]]) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
         IpAddr::V6(v6) => {
@@ -220,6 +222,37 @@ fn is_lan_ip_with_local_prefixes(ip: IpAddr, local_v6_prefixes: &[[u16; 4]]) -> 
             is_global_unicast_v6(v6) && local_v6_prefixes.contains(&v6_prefix64(v6))
         }
     }
+}
+
+#[cfg(any(feature = "host", feature = "mobile-core"))]
+pub(crate) async fn resolve_socket_addr_async(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("disabled") {
+        return None;
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(canonical_socket_addr(sa));
+    }
+    tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(trimmed))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|mut it| it.next())
+        .map(canonical_socket_addr)
+}
+
+#[cfg(any(feature = "host", feature = "mobile-core"))]
+pub(crate) fn collect_conn_ip_addrs(conn: &Connection) -> Vec<SocketAddr> {
+    let mut addrs = Vec::new();
+    for p in conn.paths().iter() {
+        if let TransportAddr::Ip(sa) = p.remote_addr() {
+            let c = canonical_socket_addr(*sa);
+            if !addrs.contains(&c) {
+                addrs.push(c);
+            }
+        }
+    }
+    addrs
 }
 
 /// Converts typed `IrohRelayMode`, optional custom URLs, and Bearer token into `iroh::RelayMap`.

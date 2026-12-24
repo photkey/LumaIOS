@@ -21,7 +21,6 @@ private extension MediaProfile {
             width: width,
             height: height,
             framesPerSecond: framesPerSecond,
-            constrainedHighSpeed: constrainedHighSpeed,
             bitrateBps: bitrateBps
         )
     }
@@ -78,38 +77,25 @@ extension CaptureEngine {
         return dims
     }
 
-    private static func maxFullSensorFieldOfView(for device: AVCaptureDevice) -> Float {
-        var maxFov: Float = 0
-        for fmt in device.formats where isValidDynamicFormat(fmt) != nil {
-            if fmt.videoFieldOfView > maxFov {
-                maxFov = fmt.videoFieldOfView
-            }
-        }
-        return maxFov
+    static func discoverBackCameras() -> [AVCaptureDevice] {
+        AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera],
+            mediaType: .video,
+            position: .back
+        ).devices
     }
 
-    static func isFullSensorFieldOfView(_ format: AVCaptureDevice.Format, maxFullFov: Float) -> Bool {
-        Luma.isFullSensorFieldOfView(fieldOfView: format.videoFieldOfView, maxFullFov: maxFullFov)
-    }
-
-    static func selectBestFormat(
-        device: AVCaptureDevice,
-        width: Int32,
-        height: Int32,
+    private static func selectBestFormat(
+        in formats: [AVCaptureDevice.Format],
+        maxFullFov: Float,
         fps: Int32
     ) -> (AVCaptureDevice.Format, CMTime)? {
         let targetFps = Double(fps)
         let requestedDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-        let maxFullFov = maxFullSensorFieldOfView(for: device)
         var bestMatch: (AVCaptureDevice.Format, CMTime)?
         var bestScore = -Double.infinity
 
-        for format in device.formats {
-            guard let dims = isValidDynamicFormat(format),
-                  dims.width == width && dims.height == height
-            else {
-                continue
-            }
+        for format in formats {
             guard let matchedRange = format.videoSupportedFrameRateRanges.first(where: { range in
                 range.minFrameRate <= targetFps + 0.01 && range.maxFrameRate >= targetFps - 0.01
             }) else {
@@ -143,18 +129,34 @@ extension CaptureEngine {
         return bestMatch
     }
 
+    static func selectBestFormat(
+        device: AVCaptureDevice,
+        width: Int32,
+        height: Int32,
+        fps: Int32
+    ) -> (AVCaptureDevice.Format, CMTime)? {
+        var maxFullFov: Float = 0
+        var matchingFormats: [AVCaptureDevice.Format] = []
+        for format in device.formats {
+            guard let dims = isValidDynamicFormat(format) else { continue }
+            if format.videoFieldOfView > maxFullFov {
+                maxFullFov = format.videoFieldOfView
+            }
+            if dims.width == width && dims.height == height {
+                matchingFormats.append(format)
+            }
+        }
+        return selectBestFormat(in: matchingFormats, maxFullFov: maxFullFov, fps: fps)
+    }
+
     static func discoverCapabilities(bluetoothAudio: Bool) -> DeviceCapabilities {
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera],
-            mediaType: .video,
-            position: .back
-        )
+        let devices = discoverBackCameras()
 
         var lenses: [LensCapability] = []
         var liveProfiles: [MediaProfile] = []
         var recordProfiles: [MediaProfile] = []
 
-        for device in discovery.devices {
+        for device in devices {
             let label: String
             switch device.deviceType {
             case .builtInWideAngleCamera: label = "后置广角"
@@ -170,17 +172,25 @@ extension CaptureEngine {
             var maxExpNs = Self.safeDurationNs(device.activeFormat.maxExposureDuration, fallback: 33_333_333)
             var minIso = Self.safeRoundedInt32(Double(device.activeFormat.minISO), fallback: 50, min: 10, max: 100_000)
             var maxIso = Self.safeRoundedInt32(Double(device.activeFormat.maxISO), fallback: 3200, min: 100, max: 1_000_000)
+            var maxFullFov: Float = 0
+            var formatsBySize: [SizeKey: [AVCaptureDevice.Format]] = [:]
 
             for fmt in device.formats {
                 let fmtMinExp = Self.safeDurationNs(fmt.minExposureDuration, fallback: 0)
                 let fmtMaxExp = Self.safeDurationNs(fmt.maxExposureDuration, fallback: 0)
-                if fmtMinExp > 0 { minExpNs = min(minExpNs > 0 ? minExpNs : fmtMinExp, fmtMinExp) }
+                if fmtMinExp > 0 { minExpNs = min(minExpNs, fmtMinExp) }
                 if fmtMaxExp > 0 { maxExpNs = max(maxExpNs, fmtMaxExp) }
                 if fmt.minISO.isFinite && fmt.minISO > 0 {
                     minIso = min(minIso, Self.safeRoundedInt32(Double(fmt.minISO), fallback: minIso, min: 10, max: 100_000))
                 }
                 if fmt.maxISO.isFinite && fmt.maxISO > 0 {
                     maxIso = max(maxIso, Self.safeRoundedInt32(Double(fmt.maxISO), fallback: maxIso, min: 100, max: 1_000_000))
+                }
+                if let dims = isValidDynamicFormat(fmt) {
+                    if fmt.videoFieldOfView > maxFullFov {
+                        maxFullFov = fmt.videoFieldOfView
+                    }
+                    formatsBySize[SizeKey(width: dims.width, height: dims.height), default: []].append(fmt)
                 }
             }
 
@@ -221,7 +231,6 @@ extension CaptureEngine {
             )
             lenses.append(lensCap)
 
-            let maxFullFov = maxFullSensorFieldOfView(for: device)
             var sensorW: Int32 = 0
             var sensorH: Int32 = 0
             var maxPhotoArea: Int64 = 0
@@ -231,46 +240,50 @@ extension CaptureEngine {
             var hasAnyFullFovFormat = false
             var discoveredSizes: [SizeKey: (fullFov: [AVFrameRateRange], cropped: [AVFrameRateRange])] = [:]
 
-            for fmt in device.formats {
-                guard let dims = isValidDynamicFormat(fmt) else { continue }
-                let isFullFov = isFullSensorFieldOfView(fmt, maxFullFov: maxFullFov)
-                let key = SizeKey(width: dims.width, height: dims.height)
-                if isFullFov {
-                    hasAnyFullFovFormat = true
-                    discoveredSizes[key, default: ([], [])].fullFov.append(contentsOf: fmt.videoSupportedFrameRateRanges)
+            let sortedSizes = formatsBySize.keys.sorted { lhs, rhs in
+                let areaL = Int64(lhs.width) * Int64(lhs.height)
+                let areaR = Int64(rhs.width) * Int64(rhs.height)
+                return areaL != areaR ? areaL < areaR : lhs.width < rhs.width
+            }
 
-                    let vArea = Int64(dims.width) * Int64(dims.height)
-                    if vArea > maxVideoArea {
-                        maxVideoArea = vArea
-                        fallbackVideoW = dims.width
-                        fallbackVideoH = dims.height
-                    }
-                    for photoDim in fmt.supportedMaxPhotoDimensions {
-                        let pArea = Int64(photoDim.width) * Int64(photoDim.height)
-                        if pArea > maxPhotoArea {
-                            maxPhotoArea = pArea
-                            sensorW = photoDim.width
-                            sensorH = photoDim.height
+            for sz in sortedSizes {
+                guard let bucket = formatsBySize[sz] else { continue }
+                var fullFovRanges: [AVFrameRateRange] = []
+                var croppedRanges: [AVFrameRateRange] = []
+                for fmt in bucket {
+                    if isFullSensorFieldOfView(fieldOfView: fmt.videoFieldOfView, maxFullFov: maxFullFov) {
+                        hasAnyFullFovFormat = true
+                        fullFovRanges.append(contentsOf: fmt.videoSupportedFrameRateRanges)
+
+                        let vArea = Int64(sz.width) * Int64(sz.height)
+                        if vArea > maxVideoArea {
+                            maxVideoArea = vArea
+                            fallbackVideoW = sz.width
+                            fallbackVideoH = sz.height
                         }
+                        for photoDim in fmt.supportedMaxPhotoDimensions {
+                            let pArea = Int64(photoDim.width) * Int64(photoDim.height)
+                            if pArea > maxPhotoArea {
+                                maxPhotoArea = pArea
+                                sensorW = photoDim.width
+                                sensorH = photoDim.height
+                            }
+                        }
+                    } else {
+                        croppedRanges.append(contentsOf: fmt.videoSupportedFrameRateRanges)
                     }
-                } else {
-                    discoveredSizes[key, default: ([], [])].cropped.append(contentsOf: fmt.videoSupportedFrameRateRanges)
                 }
+                discoveredSizes[sz] = (fullFovRanges, croppedRanges)
             }
             if sensorW <= 0 || sensorH <= 0 {
                 sensorW = fallbackVideoW
                 sensorH = fallbackVideoH
             }
 
-            let sortedSizes = discoveredSizes.keys.sorted { lhs, rhs in
-                let areaL = Int64(lhs.width) * Int64(lhs.height)
-                let areaR = Int64(rhs.width) * Int64(rhs.height)
-                return areaL != areaR ? areaL < areaR : lhs.width < rhs.width
-            }
-
             var lensLive: [MediaProfile] = []
             var lensRecord: [MediaProfile] = []
             for sz in sortedSizes {
+                let bucket = formatsBySize[sz] ?? []
                 let entry = discoveredSizes[sz] ?? ([], [])
                 var liveFpsSet: Set<Int32> = []
                 var recordFpsSet: Set<Int32> = []
@@ -312,10 +325,25 @@ extension CaptureEngine {
                     }
                 }
 
-                for fps in liveFpsSet.sorted() {
-                    if let (bestFormat, _) = selectBestFormat(device: device, width: sz.width, height: sz.height, fps: fps) {
-                        let fullFov = isFullSensorFieldOfView(bestFormat, maxFullFov: maxFullFov)
-                        if hasAnyFullFovFormat && !fullFov {
+                func appendProfiles(
+                    fpsSet: Set<Int32>,
+                    mode: CaptureMode,
+                    allowCroppedAbove60Fps: Bool,
+                    into target: inout [MediaProfile]
+                ) {
+                    for fps in fpsSet.sorted() {
+                        guard let (bestFormat, _) = Self.selectBestFormat(
+                            in: bucket,
+                            maxFullFov: maxFullFov,
+                            fps: fps
+                        ) else {
+                            continue
+                        }
+                        let fullFov = isFullSensorFieldOfView(
+                            fieldOfView: bestFormat.videoFieldOfView,
+                            maxFullFov: maxFullFov
+                        )
+                        if hasAnyFullFovFormat && !fullFov && (!allowCroppedAbove60Fps || fps <= 60) {
                             continue
                         }
                         let fullFrame = fullFov && isFullFrameAspect(
@@ -325,12 +353,12 @@ extension CaptureEngine {
                             sensorHeight: sensorH
                         )
                         let bps = computeDefaultBitrateBps(
-                            mode: CaptureMode.live.rawValue,
+                            mode: mode.rawValue,
                             width: sz.width,
                             height: sz.height,
                             fps: fps
                         )
-                        lensLive.append(
+                        target.append(
                             MediaProfile(
                                 profileId: "\(device.uniqueID):\(sz.width)x\(sz.height)@\(fps)",
                                 width: sz.width,
@@ -345,38 +373,8 @@ extension CaptureEngine {
                     }
                 }
 
-                for fps in recordFpsSet.sorted() {
-                    if let (bestFormat, _) = selectBestFormat(device: device, width: sz.width, height: sz.height, fps: fps) {
-                        let fullFov = isFullSensorFieldOfView(bestFormat, maxFullFov: maxFullFov)
-                        if hasAnyFullFovFormat && fps <= 60 && !fullFov {
-                            continue
-                        }
-                        let fullFrame = fullFov && isFullFrameAspect(
-                            width: sz.width,
-                            height: sz.height,
-                            sensorWidth: sensorW,
-                            sensorHeight: sensorH
-                        )
-                        let bps = computeDefaultBitrateBps(
-                            mode: CaptureMode.record.rawValue,
-                            width: sz.width,
-                            height: sz.height,
-                            fps: fps
-                        )
-                        lensRecord.append(
-                            MediaProfile(
-                                profileId: "\(device.uniqueID):\(sz.width)x\(sz.height)@\(fps)",
-                                width: sz.width,
-                                height: sz.height,
-                                framesPerSecond: fps,
-                                bitrateBps: bps,
-                                lensId: device.uniqueID,
-                                constrainedHighSpeed: false,
-                                isFullFrame: fullFrame
-                            )
-                        )
-                    }
-                }
+                appendProfiles(fpsSet: liveFpsSet, mode: .live, allowCroppedAbove60Fps: false, into: &lensLive)
+                appendProfiles(fpsSet: recordFpsSet, mode: .record, allowCroppedAbove60Fps: true, into: &lensRecord)
             }
             lensLive.sort(by: liveProfileHigherPriority)
             lensRecord.sort(by: recordProfileHigherPriority)
@@ -384,7 +382,7 @@ extension CaptureEngine {
             recordProfiles.append(contentsOf: lensRecord)
         }
 
-        let wideId = discovery.devices.first(where: { $0.deviceType == .builtInWideAngleCamera })?.uniqueID
+        let wideId = devices.first(where: { $0.deviceType == .builtInWideAngleCamera })?.uniqueID
         let lensRankInputs = lenses.map { lens in
             LensCandidateRankInput(
                 lensId: lens.lensId,

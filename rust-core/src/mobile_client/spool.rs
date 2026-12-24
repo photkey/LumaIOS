@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::clock::clock_mono_us;
+use crate::crypto::{read_exact_at, write_all_at};
 use crate::protocol::{
     EpochSpoolSummary, LTP_FRAME_HEADER_LEN, LtpFrameHeader, MIN_SPOOL_FREE_BYTES,
     MOBILE_HOT_TAIL_RING_BYTES, TrackStopReason,
@@ -185,7 +186,6 @@ impl EpochSpool {
             epoch: self.epoch,
             total_frames: self.sealed_total_frames,
             received_watermark: self.acked_contiguous,
-            complete: false,
         }
     }
 }
@@ -372,7 +372,7 @@ impl MobileEpochSpool {
         scratch.extend_from_slice(&header.encode());
         scratch.extend_from_slice(&annexb);
 
-        if let Err(io_err) = write_all_at_io(&file, file_offset, &scratch) {
+        if let Err(io_err) = write_all_at(&file, file_offset, &scratch) {
             if is_disk_full_error(&io_err) {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(sp) = guard.get_mut(&epoch)
@@ -653,7 +653,8 @@ fn execute_read_plan(plan: FrameReadPlan) -> Result<SpooledFrame, String> {
         FrameReadPlan::Disk { file, entry } => {
             let total_len = LTP_FRAME_HEADER_LEN + entry.payload_len as usize;
             let mut buf = vec![0u8; total_len];
-            read_exact_at(&file, entry.file_offset, &mut buf)?;
+            read_exact_at(&file, entry.file_offset, &mut buf)
+                .map_err(|e| format!("spool read at {}: {e}", entry.file_offset))?;
             let header = LtpFrameHeader::decode(&buf[..LTP_FRAME_HEADER_LEN])?;
             let annexb = Bytes::from(buf).slice(LTP_FRAME_HEADER_LEN..);
             Ok(SpooledFrame {
@@ -678,72 +679,6 @@ fn is_disk_full_error(err: &io::Error) -> bool {
         return true;
     }
     false
-}
-
-#[cfg(windows)]
-fn write_all_at_io(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_write(buf, offset)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                format!("short write writing spool at {offset}"),
-            ));
-        }
-        offset += n as u64;
-        buf = &buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_all_at_io(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.write_at(buf, offset)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                format!("short write writing spool at {offset}"),
-            ));
-        }
-        offset += n as u64;
-        buf = &buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), String> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file
-            .seek_read(buf, offset)
-            .map_err(|e| format!("spool seek_read at {offset}: {e}"))?;
-        if n == 0 {
-            return Err(format!("unexpected EOF reading spool at {offset}"));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), String> {
-    use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file
-            .read_at(buf, offset)
-            .map_err(|e| format!("spool read_at at {offset}: {e}"))?;
-        if n == 0 {
-            return Err(format!("unexpected EOF reading spool at {offset}"));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
 }
 
 #[cfg(test)]

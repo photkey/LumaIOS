@@ -1,6 +1,4 @@
-#if canImport(CoreTelephony)
 import CoreTelephony
-#endif
 import Darwin
 import Foundation
 import LumaCore
@@ -29,31 +27,30 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     private var cellularStandbyEnabled: Bool = false
     private var lastCellularStandbySatisfied: Bool?
     private var boundCellularIfIndex: Int64 = 0
-    #if canImport(CoreTelephony)
     private var telephonyInfo: CTTelephonyNetworkInfo?
     private var radioObserver: NSObjectProtocol?
-    #endif
     private var browser: NWBrowser?
     private var browserGeneration: UInt64 = 0
     private var browserRetryWorkItem: DispatchWorkItem?
     private var activeProbes: [NWEndpoint: NWConnection] = [:]
-    private var resolvedEndpoints: Set<NWEndpoint> = []
     private var lastPathFingerprint: PathFingerprint?
     private var lastPathSatisfied: Bool = false
     private var lastUsesWiredEthernet: Bool = false
     private var lastUsesWifi: Bool = false
     private var lastUsesCellular: Bool = false
-    private var lastDefaultLanUp: Bool = false
     private var lastDefaultInterfaces: Set<String> = []
     private var lastDefaultLanInterfaces: Set<String> = []
     private var lastDefaultGateways: Set<String> = []
     private var lastWifiLanUp: Bool = false
     private var lastWifiLanInterfaces: Set<String> = []
     private var lastReportedNetworkKind: MobileNetworkKind = .unknown
-    private var hasLanPath: Bool = false
     private var isStarted: Bool = false
     private var isConnected: Bool = false
     private var pathKind: LinkPathKind = .disconnected
+
+    private var hasLanPath: Bool {
+        lastPathFingerprint?.lanUp ?? false
+    }
 
     private var shouldBrowseLan: Bool {
         shouldBrowseLanService(
@@ -78,11 +75,9 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         cellularStandbyRetryWorkItem?.cancel()
         cellularStandbyMonitor?.cancel()
         cellularStandbyConn?.cancel()
-        #if canImport(CoreTelephony)
         if let radioObserver {
             NotificationCenter.default.removeObserver(radioObserver)
         }
-        #endif
         browserRetryWorkItem?.cancel()
         browser?.cancel()
         for (_, conn) in activeProbes {
@@ -113,27 +108,23 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.lastUsesWiredEthernet = false
             self.lastUsesWifi = false
             self.lastUsesCellular = false
-            self.lastDefaultLanUp = false
             self.lastDefaultInterfaces.removeAll()
             self.lastDefaultLanInterfaces.removeAll()
             self.lastDefaultGateways.removeAll()
             self.lastWifiLanUp = false
             self.lastWifiLanInterfaces.removeAll()
             self.lastReportedNetworkKind = .unknown
-            self.hasLanPath = false
             self.cellularStandbyEnabled = false
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
             self.wifiPathMonitor?.cancel()
             self.wifiPathMonitor = nil
             self.stopCellularStandbyMonitor()
-            #if canImport(CoreTelephony)
             if let radioObserver = self.radioObserver {
                 NotificationCenter.default.removeObserver(radioObserver)
                 self.radioObserver = nil
             }
             self.telephonyInfo = nil
-            #endif
             self.stopBonjourBrowser()
         }
     }
@@ -296,7 +287,6 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             conn.cancel()
         }
         activeProbes.removeAll()
-        resolvedEndpoints.removeAll()
     }
 
     private func scheduleBonjourRetry() {
@@ -315,7 +305,6 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     private func startRadioMonitor() {
-        #if canImport(CoreTelephony)
         let info = CTTelephonyNetworkInfo()
         self.telephonyInfo = info
         let observer = NotificationCenter.default.addObserver(
@@ -328,11 +317,9 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             }
         }
         self.radioObserver = observer
-        #endif
     }
 
     private func currentRadioAccessTechnology() -> String? {
-        #if canImport(CoreTelephony)
         guard let info = telephonyInfo,
               let dict = info.serviceCurrentRadioAccessTechnology,
               !dict.isEmpty
@@ -343,9 +330,6 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             return rat
         }
         return dict.values.first
-        #else
-        return nil
-        #endif
     }
 
     private func refreshNetworkKindFromCurrentPath(forceReport: Bool = false) {
@@ -373,7 +357,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     private func reconcileNetworkPathState() {
-        let lanUp = lastDefaultLanUp || lastWifiLanUp
+        let lanUp = lastUsesWifi || lastUsesWiredEthernet || lastWifiLanUp
         let lanInterfaces = lastDefaultLanInterfaces.union(lastWifiLanInterfaces)
         let interfaces = lastDefaultInterfaces.union(lastWifiLanInterfaces)
         let nextFp = PathFingerprint(
@@ -388,11 +372,10 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         let isInitial = (prevFp == nil)
         refreshNetworkKindFromCurrentPath(forceReport: isInitial)
         guard prevFp != nextFp else { return }
-        let lanRouteChanged = (lanUp != hasLanPath)
+        let lanRouteChanged = (lanUp != (prevFp?.lanUp ?? false))
             || (prevFp?.lanInterfaces != lanInterfaces)
             || (prevFp?.gateways != lastDefaultGateways)
         lastPathFingerprint = nextFp
-        hasLanPath = lanUp
 
         if !isInitial {
             client.notifyNetworkChange(clearLanAddrs: !lanUp || lanRouteChanged)
@@ -417,7 +400,6 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.lastUsesWiredEthernet = usesEth
             self.lastUsesWifi = usesWifi
             self.lastUsesCellular = cellularUp
-            self.lastDefaultLanUp = usesWifi || usesEth
             self.lastDefaultInterfaces = Set(path.availableInterfaces.map(\.name))
             self.lastDefaultLanInterfaces = Set(
                 path.availableInterfaces
@@ -473,12 +455,10 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             for change in changes {
                 switch change {
                 case .removed(let result):
-                    self.resolvedEndpoints.remove(result.endpoint)
                     if let existing = self.activeProbes.removeValue(forKey: result.endpoint) {
                         existing.cancel()
                     }
                 case .added(let result), .changed(old: _, new: let result, flags: _):
-                    self.resolvedEndpoints.remove(result.endpoint)
                     self.resolveEndpoint(result.endpoint)
                 case .identical:
                     break
@@ -493,9 +473,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     private func resolveEndpoint(_ endpoint: NWEndpoint) {
-        guard !resolvedEndpoints.contains(endpoint),
-              case .service(let serviceName, _, _, _) = endpoint
-        else {
+        guard case .service(let serviceName, _, _, _) = endpoint else {
             return
         }
 
@@ -515,7 +493,6 @@ final class LanDiscoveryBridge: @unchecked Sendable {
                 if let remoteEndpoint = conn.currentPath?.remoteEndpoint,
                    let socketAddr = formatLanSocketAddress(remoteEndpoint)
                 {
-                    self.resolvedEndpoints.insert(endpoint)
                     self.client.addLanAddr(hostEndpointId: serviceName, socketAddrsCsv: socketAddr)
                 }
                 conn.cancel()

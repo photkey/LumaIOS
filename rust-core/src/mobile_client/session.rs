@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -33,7 +33,7 @@ use crate::protocol::{
     HostMsg, IrohRelayMode, LIVE_MOBILE_RAM_BUDGET_BYTES, LTP_FRAME_HEADER_LEN,
     LTP_PROTOCOL_VERSION, LinkPathKind, LtpFrameHeader, LumaRoutingMode, MIN_LIVE_ABR_BITRATE_BPS,
     MODE_LIVE, MODE_RECORD, MODE_STANDBY, MobileConnState, MobileEvent, MobileEventListener,
-    MobileIdentity, MobileNetworkKind, PRIO_BACKFILL, PRIO_CONTROL, PRIO_LIVE_BASE, PRIO_LIVE_ENH,
+    MobileNetworkKind, PRIO_BACKFILL, PRIO_CONTROL, PRIO_LIVE_BASE, PRIO_LIVE_ENH,
     Rotation90, TelemetrySnapshot, ThermalState, TrackBeginParams, TrackStopReason,
     UNI_STREAM_BACKFILL, UNI_STREAM_CONTROL, UNI_STREAM_LIVE_FRAME, annexb_has_parameter_sets,
     encode_endpoint_id, extract_hevc_sps_max_sub_layers_minus1, extract_hevc_tid,
@@ -44,8 +44,9 @@ use crate::registry::acquire_device_code_udp;
 use crate::transport_iroh::{
     EndpointBindOptions, LumaLanTransport, LumaPathSelector, LumaUdpRelayTransport,
     apply_endpoint_relay_map, bind_client_endpoint_with_opts, canonical_socket_addr,
-    current_lan_network_handle, encode_lumalan0_addr, encode_lumaudp2_addr,
-    inspect_connection_path, peer_short_id, resolve_relay_map,
+    collect_conn_ip_addrs, current_lan_network_handle, encode_lumalan0_addr,
+    encode_lumaudp2_addr, inspect_connection_path, is_lan_ip_with_local_prefixes, peer_short_id,
+    resolve_relay_map, resolve_socket_addr_async,
     set_lan_network_handle as set_global_lan_network_handle,
 };
 
@@ -846,7 +847,8 @@ struct SessionShared {
     saved_record: RwLock<Option<SavedPairingRecord>>,
     pairing_io_lock: Mutex<()>,
     node: tokio::sync::Mutex<Option<PersistentNode>>,
-    endpoint_relay_map: Mutex<RelayMap>,
+    endpoint_relay_map: tokio::sync::Mutex<RelayMap>,
+    relay_policy_gen: AtomicU64,
     active_conn: Mutex<Option<ActiveConnectionHandles>>,
     reconnect_task: Mutex<Option<(u64, JoinHandle<()>)>>,
     presence_task: Mutex<Option<JoinHandle<()>>>,
@@ -857,10 +859,10 @@ struct SessionShared {
     rt_handle: tokio::runtime::Handle,
 }
 
-fn resolve_udp_relay_config(
+fn select_udp_relay_config(
     config: &ClientConfig,
     saved_opt: Option<&SavedPairingRecord>,
-) -> (Option<SocketAddr>, String) {
+) -> (Option<String>, String) {
     let (iroh_mode, rec_addr, rec_token) = match saved_opt {
         Some(rec) => (
             rec.iroh_relay_mode,
@@ -892,7 +894,9 @@ fn resolve_udp_relay_config(
         } else {
             default_udp_relay_addr()
         };
-        resolve_socket_addr(&chosen)
+        let trimmed = chosen.trim();
+        (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("disabled"))
+            .then(|| trimmed.to_string())
     };
     let token = if !rec_token.trim().is_empty() {
         rec_token.trim().to_string()
@@ -900,6 +904,27 @@ fn resolve_udp_relay_config(
         config.iroh_relay_token.trim().to_string()
     } else {
         default_relay_token()
+    };
+    (addr, token)
+}
+
+fn resolve_udp_relay_config_literal(
+    config: &ClientConfig,
+    saved_opt: Option<&SavedPairingRecord>,
+) -> (Option<SocketAddr>, String) {
+    let (addr_str, token) = select_udp_relay_config(config, saved_opt);
+    let addr = addr_str.and_then(|s| s.parse::<SocketAddr>().ok().map(canonical_socket_addr));
+    (addr, token)
+}
+
+async fn resolve_udp_relay_config_async(
+    config: &ClientConfig,
+    saved_opt: Option<&SavedPairingRecord>,
+) -> (Option<SocketAddr>, String) {
+    let (addr_str, token) = select_udp_relay_config(config, saved_opt);
+    let addr = match addr_str {
+        Some(s) => resolve_socket_addr_async(&s).await,
+        None => None,
     };
     (addr, token)
 }
@@ -932,14 +957,6 @@ impl SessionShared {
         }
     }
 
-    fn identity(&self) -> MobileIdentity {
-        MobileIdentity {
-            device_model: self.config.device_model.clone(),
-            os: self.config.os.clone(),
-            os_version: self.config.os_version.clone(),
-        }
-    }
-
     fn resolve_unpaired_relay_map(&self) -> Result<RelayMap, ClientError> {
         let raw = self.config.iroh_relay_url.trim();
         if raw.eq_ignore_ascii_case("disabled") {
@@ -966,17 +983,15 @@ impl SessionShared {
         .map_err(ClientError::InvalidConfig)
     }
 
-    fn resolve_effective_relay_map(&self) -> Result<(RelayMap, bool), ClientError> {
+    fn resolve_effective_relay_map_for(
+        &self,
+        saved_opt: Option<&SavedPairingRecord>,
+    ) -> Result<(RelayMap, bool), ClientError> {
         let is_loopback_sentinel = self
             .config
             .iroh_relay_url
             .trim()
             .eq_ignore_ascii_case("disabled");
-        let saved_opt = self
-            .saved_record
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         if let Some(rec) = saved_opt {
             let map = resolve_relay_map(
                 rec.iroh_relay_mode,
@@ -989,59 +1004,85 @@ impl SessionShared {
         Ok((self.resolve_unpaired_relay_map()?, is_loopback_sentinel))
     }
 
-    fn resolve_node_relay_mode(&self) -> Result<(RelayMode, bool), ClientError> {
-        let (map, loopback_only) = self.resolve_effective_relay_map()?;
-        *self
-            .endpoint_relay_map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = map.clone();
-        Ok((RelayMode::Custom(map), loopback_only))
-    }
-
-    fn sync_local_transport_policy(&self, saved_opt: Option<&SavedPairingRecord>) {
+    async fn sync_local_transport_policy_if_current(
+        &self,
+        saved_opt: Option<&SavedPairingRecord>,
+        expected_gen: u64,
+    ) -> bool {
         let routing = saved_opt
             .map(|r| r.routing_mode)
             .unwrap_or(LumaRoutingMode::Auto);
+        let (udp_addr, udp_token) = resolve_udp_relay_config_async(&self.config, saved_opt).await;
+        if self.relay_policy_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
         self.path_selector.set_routing_mode(routing);
-        let (udp_addr, udp_token) = resolve_udp_relay_config(&self.config, saved_opt);
         self.udp_relay_transport
             .set_relay_config(udp_addr, udp_token);
+        true
     }
 
     async fn sync_endpoint_relay_policy(&self) {
-        let target_map = match self.resolve_effective_relay_map() {
+        let policy_gen = self.relay_policy_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let saved_opt = self
+            .saved_record
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let target_map = match self.resolve_effective_relay_map_for(saved_opt.as_ref()) {
             Ok((m, _)) => m,
             Err(err) => {
                 warn!("failed resolving mobile endpoint relay map: {err}");
                 return;
             }
         };
-        let saved_opt = self
-            .saved_record
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        self.sync_local_transport_policy(saved_opt.as_ref());
+        if !self
+            .sync_local_transport_policy_if_current(saved_opt.as_ref(), policy_gen)
+            .await
+        {
+            return;
+        }
 
         let ep_opt = {
             let guard = self.node.lock().await;
             guard.as_ref().map(|n| n.endpoint.clone())
         };
+        if self.relay_policy_gen.load(Ordering::Acquire) != policy_gen {
+            return;
+        }
         if let Some(ep) = ep_opt {
-            let prev_map = self
-                .endpoint_relay_map
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            apply_endpoint_relay_map(&ep, &prev_map, &target_map).await;
-            *self
-                .endpoint_relay_map
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = target_map;
+            let mut map_guard = self.endpoint_relay_map.lock().await;
+            if self.relay_policy_gen.load(Ordering::Acquire) != policy_gen {
+                return;
+            }
+            apply_endpoint_relay_map(&ep, &map_guard, &target_map).await;
+            *map_guard = target_map;
         }
     }
 
     async fn ensure_persistent_endpoint(self: &Arc<Self>) -> Result<Endpoint, ClientError> {
+        {
+            let guard = self.node.lock().await;
+            if self.manual_disconnect.load(Ordering::Acquire) {
+                return Err(ClientError::InvalidState("client disconnected".into()));
+            }
+            if let Some(ref existing) = *guard {
+                return Ok(existing.endpoint.clone());
+            }
+        }
+
+        // Resolve async UDP relay DNS outside `self.node` so concurrent disconnect /
+        // network_change / policy updates are never blocked on DNS resolution.
+        let policy_gen = self.relay_policy_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let saved_opt = self
+            .saved_record
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _ = self.resolve_effective_relay_map_for(saved_opt.as_ref())?;
+        self.sync_local_transport_policy_if_current(saved_opt.as_ref(), policy_gen)
+            .await;
+
         let mut guard = self.node.lock().await;
         if self.manual_disconnect.load(Ordering::Acquire) {
             return Err(ClientError::InvalidState("client disconnected".into()));
@@ -1049,13 +1090,14 @@ impl SessionShared {
         if let Some(ref existing) = *guard {
             return Ok(existing.endpoint.clone());
         }
-        let (relay_mode, loopback_only) = self.resolve_node_relay_mode()?;
-        let saved_opt = self
+        let latest_saved = self
             .saved_record
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        self.sync_local_transport_policy(saved_opt.as_ref());
+        let (init_map, loopback_only) =
+            self.resolve_effective_relay_map_for(latest_saved.as_ref())?;
+        let relay_mode = RelayMode::Custom(init_map.clone());
 
         let mut custom_transports: Vec<Arc<dyn CustomTransport>> = Vec::new();
         if !self.clear_ip_transports {
@@ -1096,6 +1138,7 @@ impl SessionShared {
             )
             .spawn();
 
+        *self.endpoint_relay_map.lock().await = init_map;
         info!(
             device_code = %self.current_device_code(),
             endpoint_id = %endpoint.id(),
@@ -1192,7 +1235,7 @@ impl SessionShared {
             for &sa in base_addrs {
                 if !fresh_ips.contains(&sa.ip()) {
                     merged.addrs.insert(TransportAddr::Ip(sa));
-                    if use_lumalan0 && is_private_lan_ip(sa.ip()) {
+                    if use_lumalan0 && is_lan_ip_with_local_prefixes(sa.ip(), &[]) {
                         merged
                             .addrs
                             .insert(TransportAddr::Custom(encode_lumalan0_addr(sa, 0)));
@@ -1201,7 +1244,7 @@ impl SessionShared {
             }
             for sa in fresh_addrs {
                 merged.addrs.insert(TransportAddr::Ip(sa));
-                if use_lumalan0 && is_private_lan_ip(sa.ip()) {
+                if use_lumalan0 && is_lan_ip_with_local_prefixes(sa.ip(), &[]) {
                     merged
                         .addrs
                         .insert(TransportAddr::Custom(encode_lumalan0_addr(sa, 0)));
@@ -1578,143 +1621,30 @@ impl SessionShared {
     }
 }
 
-pub struct MobileSessionRunner {
+#[cfg_attr(feature = "mobile", derive(uniffi::Object))]
+pub struct LumaMobileClient {
     shared: Arc<SessionShared>,
     rt: Option<tokio::runtime::Runtime>,
 }
 
-impl MobileSessionRunner {
+#[cfg_attr(feature = "mobile", uniffi::export)]
+impl LumaMobileClient {
+    #[cfg_attr(feature = "mobile", uniffi::constructor)]
     pub fn new(
         config: ClientConfig,
         listener: Box<dyn MobileEventListener>,
-    ) -> Result<Self, ClientError> {
+    ) -> Result<Arc<Self>, ClientError> {
         Self::new_with_opts(config, listener, Vec::new(), false)
     }
 
-    pub fn new_with_opts(
-        config: ClientConfig,
-        listener: Box<dyn MobileEventListener>,
-        extra_custom_transports: Vec<Arc<dyn CustomTransport>>,
-        clear_ip_transports: bool,
-    ) -> Result<Self, ClientError> {
-        let secret_key = if !config.device_seed.trim().is_empty() {
-            derive_secret_key_from_seed(&config.device_seed)
-        } else {
-            load_or_create_secret_key(Path::new(&config.secret_path)).map_err(ClientError::Io)?
-        };
-        let saved_record = load_pairing(&config.paired_host_path);
-        let my_ep_id = encode_endpoint_id(&secret_key.public());
-        let initial_device_code = load_cached_device_code(&config.secret_path, &my_ep_id)
-            .or_else(|| {
-                saved_record
-                    .as_ref()
-                    .and_then(|r| normalize_device_code(&r.device_code).ok())
-            })
-            .unwrap_or_default();
-        let spool_dir = resolve_spool_dir(&config);
-        let spool = Arc::new(MobileEpochSpool::new(spool_dir, config.ram_budget_bytes));
-        spool.cleanup_orphan_files();
-
-        let clock = Arc::new(MasterClock::new());
-        let listener = Arc::new(listener);
-        let ingest = Arc::new(MediaIngest::new(
-            Arc::clone(&clock),
-            Arc::clone(&spool),
-            Arc::clone(&listener),
-        ));
-        let loopback_only = config
-            .iroh_relay_url
-            .trim()
-            .eq_ignore_ascii_case("disabled");
-        let lan_transport = Arc::new(LumaLanTransport::new(loopback_only));
-        let (init_udp_addr, init_udp_token) =
-            resolve_udp_relay_config(&config, saved_record.as_ref());
-        let udp_relay_transport = Arc::new(LumaUdpRelayTransport::new(
-            secret_key.clone(),
-            init_udp_addr,
-            init_udp_token,
-            loopback_only,
-        ));
-        let init_routing = saved_record
-            .as_ref()
-            .map(|r| r.routing_mode)
-            .unwrap_or(LumaRoutingMode::Auto);
-        let path_selector = Arc::new(LumaPathSelector::new(init_routing));
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(3)
-            .enable_all()
-            .build()
-            .map_err(|e| ClientError::Io(format!("create tokio runtime: {e}")))?;
-        let rt_handle = rt.handle().clone();
-
-        let shared = Arc::new(SessionShared {
-            config,
-            secret_key,
-            device_code: RwLock::new(initial_device_code),
-            device_code_confirmed: AtomicBool::new(false),
-            listener,
-            spool,
-            clock,
-            ingest,
-            lan_transport,
-            udp_relay_transport,
-            path_selector,
-            extra_custom_transports,
-            clear_ip_transports,
-            health: Mutex::new(HealthState::default()),
-            lan_addrs: Mutex::new(HashMap::new()),
-            lan_notify: Arc::new(Notify::new()),
-            connected_notify: Notify::new(),
-            watermark_notify: Arc::new(Notify::new()),
-            last_capabilities: Mutex::new(None),
-            pending_bind: Mutex::new(None),
-            srtt_us: AtomicU64::new(0),
-            path_kind: AtomicU8::new(LinkPathKind::Disconnected.to_u8()),
-            network_kind: AtomicU8::new(MobileNetworkKind::Unknown.to_u8()),
-            connected: AtomicBool::new(false),
-            manual_disconnect: AtomicBool::new(false),
-            reconnect_seq: AtomicU64::new(0),
-            short_session_backoff_ms: AtomicU64::new(0),
-            ping_seq: AtomicU64::new(1),
-            next_session_gen: AtomicU64::new(1),
-            active_session_gen: AtomicU64::new(0),
-            saved_record: RwLock::new(saved_record),
-            pairing_io_lock: Mutex::new(()),
-            node: tokio::sync::Mutex::new(None),
-            endpoint_relay_map: Mutex::new(RelayMap::empty()),
-            active_conn: Mutex::new(None),
-            reconnect_task: Mutex::new(None),
-            presence_task: Mutex::new(None),
-            acquire_task: Mutex::new(None),
-            mbb_requested: AtomicBool::new(false),
-            prefer_udp_relay_once: AtomicBool::new(false),
-            last_cellular_failover_mono_us: AtomicU64::new(0),
-            rt_handle,
-        });
-
-        Ok(Self {
-            shared,
-            rt: Some(rt),
-        })
-    }
-
-    fn rt(&self) -> &tokio::runtime::Handle {
-        &self.shared.rt_handle
-    }
-
+    /// Returns this mobile's 12-digit numeric device code (empty until acquired or loaded from cache).
     pub fn device_code(&self) -> String {
         self.shared.current_device_code()
     }
 
+    /// Returns the 12-digit device code formatted as `"1234 5678 9012"` (empty when not yet acquired).
     pub fn device_code_formatted(&self) -> String {
         format_device_code(self.shared.current_device_code())
-    }
-
-    pub fn seed_device_code_for_test(&self, code: &str) {
-        if let Ok(norm) = normalize_device_code(code) {
-            self.shared.set_device_code_and_emit(norm, true);
-        }
     }
 
     pub fn is_paired(&self) -> bool {
@@ -1723,21 +1653,6 @@ impl MobileSessionRunner {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
-    }
-
-    pub fn endpoint_addr(&self) -> Option<EndpointAddr> {
-        self.rt()
-            .block_on(async { self.shared.node.lock().await.as_ref().map(|n| n.endpoint.addr()) })
-    }
-
-    pub fn set_free_space_override_for_test(&self, free_bytes: Option<u64>) {
-        self.shared.spool.set_free_space_override(free_bytes);
-    }
-
-    pub fn trigger_mbb_redial_for_test(&self) {
-        self.shared.mbb_requested.store(true, Ordering::Release);
-        spawn_reconnect_supervisor(Arc::clone(&self.shared));
-        self.shared.lan_notify.notify_waiters();
     }
 
     pub fn start(&self, capabilities: DeviceCapabilities) -> Result<(), ClientError> {
@@ -1779,26 +1694,6 @@ impl MobileSessionRunner {
         Ok(())
     }
 
-    pub fn connect_saved_host(&self) -> Result<(), ClientError> {
-        let saved = self
-            .shared
-            .saved_record
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or(ClientError::NotPaired)?;
-        self.shared.manual_disconnect.store(false, Ordering::Release);
-        spawn_device_code_acquire_supervisor(Arc::clone(&self.shared));
-        if !self.shared.connected.load(Ordering::Acquire) {
-            let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
-            self.shared
-                .emit_connection_changed(MobileConnState::Connecting, &bound_host_id);
-        }
-        spawn_reconnect_supervisor(Arc::clone(&self.shared));
-        self.shared.lan_notify.notify_waiters();
-        Ok(())
-    }
-
     pub fn respond_bind_request(&self, request_id: u64, accept: bool) -> Result<(), ClientError> {
         let tx = {
             let mut guard = self
@@ -1823,24 +1718,32 @@ impl MobileSessionRunner {
             .map_err(|_| ClientError::InvalidState("bind waiter closed".to_string()))
     }
 
+    pub fn connect_saved_host(&self) -> Result<(), ClientError> {
+        let saved = self
+            .shared
+            .saved_record
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(ClientError::NotPaired)?;
+        self.shared.manual_disconnect.store(false, Ordering::Release);
+        spawn_device_code_acquire_supervisor(Arc::clone(&self.shared));
+        if !self.shared.connected.load(Ordering::Acquire) {
+            let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
+            self.shared
+                .emit_connection_changed(MobileConnState::Connecting, &bound_host_id);
+        }
+        spawn_reconnect_supervisor(Arc::clone(&self.shared));
+        self.shared.lan_notify.notify_waiters();
+        Ok(())
+    }
+
     pub fn begin_track(&self, params: TrackBeginParams) -> Result<(), ClientError> {
         self.shared.ingest.begin_track(params)
     }
 
     pub fn update_track_color_spec(&self, color_spec: ColorSpec) {
         self.shared.ingest.update_track_color_spec(color_spec);
-    }
-
-    pub fn push_annexb_frame(
-        &self,
-        nal_data: &[u8],
-        csd_annexb: &[u8],
-        capture_mono_us: i64,
-        is_keyframe: bool,
-    ) -> Result<(), ClientError> {
-        self.shared
-            .ingest
-            .push_annexb(nal_data, csd_annexb, capture_mono_us, is_keyframe)
     }
 
     pub fn push_hvcc_frame(
@@ -1900,12 +1803,16 @@ impl MobileSessionRunner {
             .send_ctrl(ClientMsg::Telemetry(snapshot));
     }
 
+    /// Sets the Android `Network.networkHandle` (`TRANSPORT_WIFI` / `TRANSPORT_ETHERNET`) used
+    /// exclusively by `LUMALAN0` sockets via `android_setsocknetwork`.
     pub fn set_lan_network_handle(&self, handle: i64) {
         set_global_lan_network_handle(handle);
         self.shared.lan_transport.notify_network_change();
         self.shared.lan_notify.notify_waiters();
     }
 
+    /// Binds (or unbinds when `target <= 0`) the `LUMAUDP2` UDP relay socket onto the cellular
+    /// hot-standby interface (Android `Network.networkHandle` / iOS `if_nametoindex`).
     pub fn set_cellular_backup_interface(&self, target: i64) {
         if self
             .shared
@@ -1916,6 +1823,8 @@ impl MobileSessionRunner {
         }
     }
 
+    /// Returns the currently effective `LUMAUDP2` UDP relay socket address (`host:port`),
+    /// or empty string when UDP relay is disabled or unconfigured.
     pub fn effective_udp_relay_addr(&self) -> String {
         self.shared
             .udp_relay_transport
@@ -2036,7 +1945,161 @@ impl MobileSessionRunner {
     }
 }
 
-impl Drop for MobileSessionRunner {
+impl LumaMobileClient {
+    fn rt(&self) -> &tokio::runtime::Handle {
+        &self.shared.rt_handle
+    }
+
+    /// Rust-only helper injecting custom transports (e.g. `SimImpairedTransport`).
+    pub fn new_with_opts(
+        config: ClientConfig,
+        listener: Box<dyn MobileEventListener>,
+        extra_custom_transports: Vec<Arc<dyn CustomTransport>>,
+        clear_ip_transports: bool,
+    ) -> Result<Arc<Self>, ClientError> {
+        let secret_key = if !config.device_seed.trim().is_empty() {
+            derive_secret_key_from_seed(&config.device_seed)
+        } else {
+            load_or_create_secret_key(Path::new(&config.secret_path)).map_err(ClientError::Io)?
+        };
+        let saved_record = load_pairing(&config.paired_host_path);
+        let my_ep_id = encode_endpoint_id(&secret_key.public());
+        let initial_device_code = load_cached_device_code(&config.secret_path, &my_ep_id)
+            .or_else(|| {
+                saved_record
+                    .as_ref()
+                    .and_then(|r| normalize_device_code(&r.device_code).ok())
+            })
+            .unwrap_or_default();
+        let spool_dir = resolve_spool_dir(&config);
+        let spool = Arc::new(MobileEpochSpool::new(spool_dir, config.ram_budget_bytes));
+        spool.cleanup_orphan_files();
+
+        let clock = Arc::new(MasterClock::new());
+        let listener = Arc::new(listener);
+        let ingest = Arc::new(MediaIngest::new(
+            Arc::clone(&clock),
+            Arc::clone(&spool),
+            Arc::clone(&listener),
+        ));
+        let loopback_only = config
+            .iroh_relay_url
+            .trim()
+            .eq_ignore_ascii_case("disabled");
+        let lan_transport = Arc::new(LumaLanTransport::new(loopback_only));
+        let (init_udp_addr, init_udp_token) =
+            resolve_udp_relay_config_literal(&config, saved_record.as_ref());
+        let udp_relay_transport = Arc::new(LumaUdpRelayTransport::new(
+            secret_key.clone(),
+            init_udp_addr,
+            init_udp_token,
+            loopback_only,
+        ));
+        let init_routing = saved_record
+            .as_ref()
+            .map(|r| r.routing_mode)
+            .unwrap_or(LumaRoutingMode::Auto);
+        let path_selector = Arc::new(LumaPathSelector::new(init_routing));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .map_err(|e| ClientError::Io(format!("create tokio runtime: {e}")))?;
+        let rt_handle = rt.handle().clone();
+
+        let shared = Arc::new(SessionShared {
+            config,
+            secret_key,
+            device_code: RwLock::new(initial_device_code),
+            device_code_confirmed: AtomicBool::new(false),
+            listener,
+            spool,
+            clock,
+            ingest,
+            lan_transport,
+            udp_relay_transport,
+            path_selector,
+            extra_custom_transports,
+            clear_ip_transports,
+            health: Mutex::new(HealthState::default()),
+            lan_addrs: Mutex::new(HashMap::new()),
+            lan_notify: Arc::new(Notify::new()),
+            connected_notify: Notify::new(),
+            watermark_notify: Arc::new(Notify::new()),
+            last_capabilities: Mutex::new(None),
+            pending_bind: Mutex::new(None),
+            srtt_us: AtomicU64::new(0),
+            path_kind: AtomicU8::new(LinkPathKind::Disconnected.to_u8()),
+            network_kind: AtomicU8::new(MobileNetworkKind::Unknown.to_u8()),
+            connected: AtomicBool::new(false),
+            manual_disconnect: AtomicBool::new(false),
+            reconnect_seq: AtomicU64::new(0),
+            short_session_backoff_ms: AtomicU64::new(0),
+            ping_seq: AtomicU64::new(1),
+            next_session_gen: AtomicU64::new(1),
+            active_session_gen: AtomicU64::new(0),
+            saved_record: RwLock::new(saved_record),
+            pairing_io_lock: Mutex::new(()),
+            node: tokio::sync::Mutex::new(None),
+            endpoint_relay_map: tokio::sync::Mutex::new(RelayMap::empty()),
+            relay_policy_gen: AtomicU64::new(0),
+            active_conn: Mutex::new(None),
+            reconnect_task: Mutex::new(None),
+            presence_task: Mutex::new(None),
+            acquire_task: Mutex::new(None),
+            mbb_requested: AtomicBool::new(false),
+            prefer_udp_relay_once: AtomicBool::new(false),
+            last_cellular_failover_mono_us: AtomicU64::new(0),
+            rt_handle,
+        });
+
+        Ok(Arc::new(Self {
+            shared,
+            rt: Some(rt),
+        }))
+    }
+
+    /// Rust-only Annex-B frame push (Android uses direct JNI `nativePushAnnexbFrame`, iOS uses `push_hvcc_frame`).
+    pub fn push_annexb_frame(
+        &self,
+        nal_data: &[u8],
+        csd_annexb: &[u8],
+        capture_mono_us: i64,
+        is_keyframe: bool,
+    ) -> Result<(), ClientError> {
+        self.shared
+            .ingest
+            .push_annexb(nal_data, csd_annexb, capture_mono_us, is_keyframe)
+    }
+
+    /// Rust-only helper returning the live `EndpointAddr` of the persistent mobile node.
+    pub fn endpoint_addr(&self) -> Option<EndpointAddr> {
+        self.rt()
+            .block_on(async { self.shared.node.lock().await.as_ref().map(|n| n.endpoint.addr()) })
+    }
+
+    /// Rust-only test helper overriding available disk space reported to `MobileEpochSpool`.
+    pub fn set_free_space_override_for_test(&self, free_bytes: Option<u64>) {
+        self.shared.spool.set_free_space_override(free_bytes);
+    }
+
+    /// Rust-only test helper to trigger an overlapping Make-Before-Break redial immediately.
+    pub fn trigger_mbb_redial_for_test(&self) {
+        self.shared.mbb_requested.store(true, Ordering::Release);
+        spawn_reconnect_supervisor(Arc::clone(&self.shared));
+        self.shared.lan_notify.notify_waiters();
+    }
+
+    /// Rust-only test helper seeding a 12-digit numeric device code for offline simulation tests.
+    pub fn seed_device_code_for_test(&self, code: &str) {
+        if let Ok(norm) = normalize_device_code(code) {
+            self.shared.set_device_code_and_emit(norm, true);
+        }
+    }
+}
+
+impl Drop for LumaMobileClient {
     fn drop(&mut self) {
         if let Some(rt) = self.rt.take() {
             if !self.shared.manual_disconnect.load(Ordering::Acquire) {
@@ -2143,9 +2206,7 @@ async fn handle_incoming_ltp_v2(
                     &ClientMsg::BindResponse {
                         request_id,
                         accepted: false,
-                        reason: "该手机已绑定其他电脑，请先在原电脑或手机端点击「解除配对」"
-                            .to_string(),
-                        identity: shared.identity(),
+                        reason: "该手机已绑定其他电脑，请先在原电脑点击「解绑」".to_string(),
                     },
                 )
                 .await;
@@ -2178,7 +2239,6 @@ async fn handle_incoming_ltp_v2(
                         request_id,
                         accepted: false,
                         reason: "手机正在处理另一个绑定确认".to_string(),
-                        identity: shared.identity(),
                     },
                 )
                 .await;
@@ -2217,7 +2277,6 @@ async fn handle_incoming_ltp_v2(
                             request_id,
                             accepted: false,
                             reason: "用户在手机端拒绝了绑定请求".to_string(),
-                            identity: shared.identity(),
                         },
                     )
                     .await;
@@ -2262,7 +2321,6 @@ async fn handle_incoming_ltp_v2(
                         request_id,
                         accepted: false,
                         reason: "绑定被并发取消或已配对其他主机".to_string(),
-                        identity: shared.identity(),
                     },
                 )
                 .await;
@@ -2284,7 +2342,6 @@ async fn handle_incoming_ltp_v2(
                     request_id,
                     accepted,
                     reason: String::new(),
-                    identity: shared.identity(),
                 },
             )
             .await
@@ -2355,15 +2412,7 @@ async fn resolve_registry_udp_target_async(
         })
         .unwrap_or_else(default_relay_token);
 
-    let sa = if let Ok(parsed) = chosen.parse::<SocketAddr>() {
-        Some(canonical_socket_addr(parsed))
-    } else {
-        tokio::net::lookup_host(&chosen)
-            .await
-            .ok()
-            .and_then(|mut it| it.next())
-            .map(canonical_socket_addr)
-    };
+    let sa = resolve_socket_addr_async(&chosen).await;
     Some((sa, token))
 }
 
@@ -2664,7 +2713,6 @@ async fn perform_hello_and_activate(
         .await
         .map_err(|e| format!("write ctrl prelude: {e}"))?;
 
-    let active_epoch = shared.ingest.epoch_atomic.load(Ordering::Acquire);
     let spooled_epochs = shared.spool.summaries();
     let device_code = {
         let cur = shared.current_device_code();
@@ -2677,8 +2725,6 @@ async fn perform_hello_and_activate(
     let hello = ClientMsg::Hello {
         protocol_version: LTP_PROTOCOL_VERSION,
         device_code,
-        identity: shared.identity(),
-        active_epoch,
         spooled_epochs,
     };
     write_ctrl_msg(&mut ctrl_send, &hello).await?;
@@ -3721,14 +3767,14 @@ async fn run_backfill_sender_loop(
         let mut ack_advanced = false;
         for summary in &summaries {
             let prev = last_acked_snapshot.get(&summary.epoch).copied().unwrap_or(0);
-            if summary.received_watermark > prev || summary.complete {
+            if summary.received_watermark > prev {
                 last_acked_snapshot.insert(summary.epoch, summary.received_watermark);
                 ack_advanced = true;
             }
         }
         while let Some(&(ep, fid, sz)) = sent_in_flight.front() {
             let acked = last_acked_snapshot.get(&ep).copied().unwrap_or(0);
-            let still_exists = summaries.iter().any(|s| s.epoch == ep && !s.complete);
+            let still_exists = summaries.iter().any(|s| s.epoch == ep);
             if !still_exists || fid < acked {
                 sent_in_flight.pop_front();
                 in_flight_bytes = in_flight_bytes.saturating_sub(sz);
@@ -3915,7 +3961,8 @@ fn apply_remote_unpair(shared: &Arc<SessionShared>, reason: String, emit_unpaire
     shared.teardown_session_only_sync(b"unpaired");
     shared.ingest.reset_to_standby();
     shared.spool.abandon_all();
-    shared.sync_local_transport_policy(None);
+    shared.relay_policy_gen.fetch_add(1, Ordering::AcqRel);
+    shared.path_selector.set_routing_mode(LumaRoutingMode::Auto);
     {
         let s = Arc::clone(shared);
         shared.rt_handle.spawn(async move {
@@ -3969,46 +4016,6 @@ fn resolve_spool_dir(config: &ClientConfig) -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join("spool")
-}
-
-fn resolve_socket_addr(raw: &str) -> Option<SocketAddr> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("disabled") {
-        return None;
-    }
-    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        return Some(canonical_socket_addr(sa));
-    }
-    trimmed
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-        .map(canonical_socket_addr)
-}
-
-fn collect_conn_ip_addrs(conn: &Connection) -> Vec<SocketAddr> {
-    let mut addrs = Vec::new();
-    for p in conn.paths().iter() {
-        if let TransportAddr::Ip(sa) = p.remote_addr() {
-            let c = canonical_socket_addr(*sa);
-            if !addrs.contains(&c) {
-                addrs.push(c);
-            }
-        }
-    }
-    addrs
-}
-
-#[inline]
-fn is_private_lan_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
-    }
 }
 
 fn lan_key_matches_host(key: &str, host_hex: &str, host_code: &str) -> bool {
@@ -4110,9 +4117,6 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = ClientConfig {
-            device_model: "TestPhone".to_string(),
-            os: "TestOS".to_string(),
-            os_version: "1.0".to_string(),
             device_seed: String::new(),
             secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
             paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
@@ -4122,7 +4126,7 @@ mod tests {
             iroh_relay_token: String::new(),
             udp_relay_addr: "disabled".to_string(),
         };
-        let client = MobileSessionRunner::new(cfg, Box::new(NoopListener)).expect("mobile client");
+        let client = LumaMobileClient::new(cfg, Box::new(NoopListener)).expect("mobile client");
         let host_sk = SecretKey::from_bytes(&[0x55; 32]);
         *client
             .shared
@@ -4222,9 +4226,6 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = ClientConfig {
-            device_model: "TestPhone".to_string(),
-            os: "iOS".to_string(),
-            os_version: "18.0".to_string(),
             device_seed: String::new(),
             secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
             paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
@@ -4234,7 +4235,7 @@ mod tests {
             iroh_relay_token: "test-tok".to_string(),
             udp_relay_addr: "127.0.0.1:39411".to_string(),
         };
-        let client = MobileSessionRunner::new(cfg, Box::new(NoopListener)).expect("mobile client");
+        let client = LumaMobileClient::new(cfg, Box::new(NoopListener)).expect("mobile client");
         assert_eq!(client.effective_udp_relay_addr(), "");
 
         // Explicitly configure a live UDP relay address and verify effective_udp_relay_addr + failover dial.
@@ -4282,9 +4283,6 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = ClientConfig {
-            device_model: "ClockLockPhone".to_string(),
-            os: "Android".to_string(),
-            os_version: "16".to_string(),
             device_seed: String::new(),
             secret_path: dir.path().join("iroh_secret").to_string_lossy().into_owned(),
             paired_host_path: dir.path().join("paired.json").to_string_lossy().into_owned(),
@@ -4294,7 +4292,7 @@ mod tests {
             iroh_relay_token: String::new(),
             udp_relay_addr: "disabled".to_string(),
         };
-        let client = MobileSessionRunner::new(cfg, Box::new(NoopListener)).expect("mobile client");
+        let client = LumaMobileClient::new(cfg, Box::new(NoopListener)).expect("mobile client");
 
         // Uncalibrated HelloAck seed before first ClockPong must NOT lock record_offset_us.
         let uncal_off = 99_000_000i64;
