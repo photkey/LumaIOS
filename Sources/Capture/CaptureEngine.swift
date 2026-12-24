@@ -46,6 +46,10 @@ final class CaptureEngine: NSObject,
     private var lockedExposureTargetOffset: Float = 0
     private var rebalanceGeneration: UInt64 = 0
     private var focusGeneration: UInt64 = 0
+    private var activePointFocusTarget: CGPoint?
+    private var pointFocusKvoToken: NSKeyValueObservation?
+    private var pointFocusSawAdjusting: Bool = false
+    private var pointFocusAdjustingEndedAt: TimeInterval?
     private var lastSubjectAreaRebalanceAt: TimeInterval = 0
     private var lastEncoderRecoveryAt: TimeInterval = 0
 
@@ -80,6 +84,8 @@ final class CaptureEngine: NSObject,
     }
 
     deinit {
+        pointFocusKvoToken?.invalidate()
+        pointFocusKvoToken = nil
         for token in notificationTokens {
             NotificationCenter.default.removeObserver(token)
         }
@@ -170,7 +176,7 @@ final class CaptureEngine: NSObject,
                 || selection.focusDistanceMillidiopters != previousSelection.focusDistanceMillidiopters
                 || selection.lensId != previousSelection.lensId
             {
-                self.focusGeneration &+= 1
+                self.cancelActivePointFocusLocked()
             }
             if selection.exposureMode != .antiBlurAutoIso
                 || previousSelection.exposureMode != .antiBlurAutoIso
@@ -269,6 +275,15 @@ final class CaptureEngine: NSObject,
         }
     }
 
+    private func cancelActivePointFocusLocked() {
+        focusGeneration &+= 1
+        activePointFocusTarget = nil
+        pointFocusSawAdjusting = false
+        pointFocusAdjustingEndedAt = nil
+        pointFocusKvoToken?.invalidate()
+        pointFocusKvoToken = nil
+    }
+
     func triggerPointFocus(normXX10000: UInt16, normYX10000: UInt16) {
         configQueue.async { [weak self] in
             guard let self else { return }
@@ -289,6 +304,26 @@ final class CaptureEngine: NSObject,
                 rotationAdjustmentDegrees: selection.rotationAdjustmentDegrees,
                 mirrorHorizontal: selection.mirrorHorizontal
             )
+
+            self.cancelActivePointFocusLocked()
+            let gen = self.focusGeneration
+            self.activePointFocusTarget = rawPt
+            let initialLensPos = max(0.0, min(1.0, device.lensPosition))
+            // Observe isAdjustingFocus via KVO so fast LiDAR/PDAF pulses shorter than the 45ms poll are never missed.
+            self.pointFocusKvoToken = device.observe(\.isAdjustingFocus, options: [.new]) { [weak self] observedDevice, change in
+                guard let self else { return }
+                let adjusting = change.newValue ?? observedDevice.isAdjustingFocus
+                let changedAt = ProcessInfo.processInfo.systemUptime
+                self.configQueue.async { [weak self] in
+                    guard let self, self.focusGeneration == gen else { return }
+                    if adjusting {
+                        self.pointFocusSawAdjusting = true
+                        self.pointFocusAdjustingEndedAt = nil
+                    } else if self.pointFocusSawAdjusting {
+                        self.pointFocusAdjustingEndedAt = changedAt
+                    }
+                }
+            }
 
             do {
                 try device.lockForConfiguration()
@@ -313,6 +348,7 @@ final class CaptureEngine: NSObject,
                 }
                 device.unlockForConfiguration()
             } catch {
+                self.cancelActivePointFocusLocked()
                 return
             }
 
@@ -332,14 +368,14 @@ final class CaptureEngine: NSObject,
                 )
             }
 
-            self.focusGeneration &+= 1
-            let gen = self.focusGeneration
             let startedAt = ProcessInfo.processInfo.systemUptime
+            let minStartupSettleSec = pointFocusStartupGraceSeconds(nominalFps: self.currentFps)
             self.pollPointFocusConvergenceLocked(
                 deviceUniqueId: device.uniqueID,
                 generation: gen,
                 startedAt: startedAt,
-                sawAdjusting: false
+                minStartupSettleSec: minStartupSettleSec,
+                lastLensPosition: initialLensPos
             )
         }
     }
@@ -406,6 +442,7 @@ final class CaptureEngine: NSObject,
     func shutdown() {
         configQueue.sync {
             desiredMode = .standby
+            cancelActivePointFocusLocked()
             teardownEncoderAndTrackLocked()
             if session.isRunning {
                 session.stopRunning()
@@ -455,6 +492,7 @@ final class CaptureEngine: NSObject,
 
         if mode == .standby {
             rebalanceGeneration &+= 1
+            cancelActivePointFocusLocked()
             lockedAntiBlurShutterNs = 0
             lockedAntiBlurIso = 0
             lockedExposureTargetOffset = 0
@@ -764,6 +802,9 @@ final class CaptureEngine: NSObject,
         // or swaps input cleanly when initializing / changing physical lens (Level 2).
         session.beginConfiguration()
         if currentInput == nil || currentLensId != targetDevice.uniqueID {
+            if !currentLensId.isEmpty && currentLensId != targetDevice.uniqueID {
+                cancelActivePointFocusLocked()
+            }
             if let existingInput = currentInput {
                 session.removeInput(existingInput)
                 currentInput = nil
@@ -1062,7 +1103,19 @@ final class CaptureEngine: NSObject,
             }
         }
 
-        if selection.focusMode == .manual && device.isLockingFocusWithCustomLensPositionSupported {
+        if let activePt = activePointFocusTarget,
+           device.isFocusPointOfInterestSupported,
+           device.isFocusModeSupported(.autoFocus)
+        {
+            // Keep an in-flight point-focus scan intact across concurrent zoom/exposure/format updates.
+            if device.focusMode != .autoFocus && device.focusMode != .locked {
+                if device.isSmoothAutoFocusSupported {
+                    device.isSmoothAutoFocusEnabled = false
+                }
+                device.focusPointOfInterest = activePt
+                device.focusMode = .autoFocus
+            }
+        } else if selection.focusMode == .manual && device.isLockingFocusWithCustomLensPositionSupported {
             let normalizedMacro = max(0.0, min(1.0, Float(selection.focusDistanceMillidiopters) / 10_000.0))
             let lensPos = 1.0 - normalizedMacro
             device.setFocusModeLocked(lensPosition: lensPos, completionHandler: nil)
@@ -1227,33 +1280,57 @@ final class CaptureEngine: NSObject,
         deviceUniqueId: String,
         generation: UInt64,
         startedAt: TimeInterval,
-        sawAdjusting: Bool
+        minStartupSettleSec: Double,
+        lastLensPosition: Float
     ) {
         configQueue.asyncAfter(deadline: .now() + .milliseconds(45)) { [weak self] in
-            guard let self,
-                  generation == self.focusGeneration,
-                  self.desiredMode != .standby,
+            guard let self, generation == self.focusGeneration else {
+                return
+            }
+            guard self.desiredMode != .standby,
                   self.session.isRunning,
                   let device = self.readRuntimeMeta().0,
                   device.uniqueID == deviceUniqueId
             else {
+                self.cancelActivePointFocusLocked()
                 return
             }
 
+            let now = ProcessInfo.processInfo.systemUptime
             let adjustingNow = device.isAdjustingFocus
-            let sawScan = sawAdjusting || adjustingNow
-            let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
-            if (adjustingNow || (!sawScan && elapsed < 0.16)) && elapsed < 0.95 {
+            if adjustingNow {
+                self.pointFocusSawAdjusting = true
+                self.pointFocusAdjustingEndedAt = nil
+            } else if self.pointFocusSawAdjusting && self.pointFocusAdjustingEndedAt == nil {
+                self.pointFocusAdjustingEndedAt = now
+            }
+
+            let lensPos = max(0.0, min(1.0, device.lensPosition))
+            let lensDelta = abs(lensPos - lastLensPosition)
+            let elapsed = now - startedAt
+            let sinceEnded = self.pointFocusAdjustingEndedAt.map { max(0.0, now - $0) }
+            let decision = evaluatePointFocusConvergence(
+                isAdjustingNow: adjustingNow,
+                sawAdjusting: self.pointFocusSawAdjusting,
+                elapsedSec: elapsed,
+                sinceAdjustingEndedSec: sinceEnded,
+                lensPositionDelta: lensDelta,
+                minStartupSettleSec: minStartupSettleSec
+            )
+
+            switch decision {
+            case .keepWaiting:
                 self.pollPointFocusConvergenceLocked(
                     deviceUniqueId: deviceUniqueId,
                     generation: generation,
                     startedAt: startedAt,
-                    sawAdjusting: sawScan
+                    minStartupSettleSec: minStartupSettleSec,
+                    lastLensPosition: lensPos
                 )
                 return
-            }
 
-            if adjustingNow || !sawScan {
+            case .fallbackContinuousAutoFocus:
+                self.cancelActivePointFocusLocked()
                 do {
                     try device.lockForConfiguration()
                     if device.isFocusModeSupported(.continuousAutoFocus) {
@@ -1278,26 +1355,27 @@ final class CaptureEngine: NSObject,
                 self.client.updateCapabilities(caps: updatedCaps)
                 self.onCapabilitiesRefreshed(updatedCaps)
                 return
-            }
 
-            let lensPos = max(0.0, min(1.0, device.lensPosition))
-            do {
-                try device.lockForConfiguration()
-                device.setFocusModeLocked(lensPosition: lensPos, completionHandler: nil)
-                device.unlockForConfiguration()
-            } catch {
-                return
-            }
+            case .lockCurrentLensPosition:
+                self.cancelActivePointFocusLocked()
+                do {
+                    try device.lockForConfiguration()
+                    device.setFocusModeLocked(lensPosition: lensPos, completionHandler: nil)
+                    device.unlockForConfiguration()
+                } catch {
+                    return
+                }
 
-            let lockedMd = Int32(((1.0 - lensPos) * 10_000.0).rounded())
-            self.capabilitiesLock.lock()
-            self.currentSelection.focusMode = .manual
-            self.currentSelection.focusDistanceMillidiopters = max(0, min(10_000, lockedMd))
-            self.cachedCapabilities.currentSelection = self.currentSelection
-            let updatedCaps = self.cachedCapabilities
-            self.capabilitiesLock.unlock()
-            self.client.updateCapabilities(caps: updatedCaps)
-            self.onCapabilitiesRefreshed(updatedCaps)
+                let lockedMd = Int32(((1.0 - lensPos) * 10_000.0).rounded())
+                self.capabilitiesLock.lock()
+                self.currentSelection.focusMode = .manual
+                self.currentSelection.focusDistanceMillidiopters = max(0, min(10_000, lockedMd))
+                self.cachedCapabilities.currentSelection = self.currentSelection
+                let updatedCaps = self.cachedCapabilities
+                self.capabilitiesLock.unlock()
+                self.client.updateCapabilities(caps: updatedCaps)
+                self.onCapabilitiesRefreshed(updatedCaps)
+            }
         }
     }
 

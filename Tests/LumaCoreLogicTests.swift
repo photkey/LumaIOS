@@ -867,4 +867,125 @@ final class LumaCoreLogicTests: XCTestCase {
             "2 帧 · 2 / 16 MB"
         )
     }
+
+    func testPointFocusConvergenceStateMachineCoversStartupScanAlreadyFocusedAndTimeout() {
+        // Startup grace window stays >= 360ms at 60/120/240fps and relaxes up to ~533ms at 15fps.
+        let grace60 = pointFocusStartupGraceSeconds(nominalFps: 60)
+        XCTAssertEqual(grace60, 0.36, accuracy: 1e-6)
+        XCTAssertEqual(pointFocusStartupGraceSeconds(nominalFps: 240), 0.36, accuracy: 1e-6)
+        XCTAssertEqual(pointFocusStartupGraceSeconds(nominalFps: 15), 8.0 / 15.0, accuracy: 1e-6)
+        XCTAssertEqual(pointFocusStartupGraceSeconds(nominalFps: 0), 8.0 / 15.0, accuracy: 1e-6)
+
+        // 1. Regression for 160ms premature abort: ISP startup latency (180..300ms) must keep waiting.
+        for elapsed in [0.045, 0.180, 0.225, 0.315] {
+            XCTAssertEqual(
+                evaluatePointFocusConvergence(
+                    isAdjustingNow: false,
+                    sawAdjusting: false,
+                    elapsedSec: elapsed,
+                    sinceAdjustingEndedSec: nil,
+                    lensPositionDelta: 0.0,
+                    minStartupSettleSec: grace60
+                ),
+                .keepWaiting
+            )
+        }
+
+        // 2. Normal scan observed: while adjusting, wait until timeout; after scan ends, wait for
+        //    post-scan settle (>= 40ms) and stable lensPosition (delta <= 0.004) before locking.
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: true,
+                sawAdjusting: true,
+                elapsedSec: 0.25,
+                sinceAdjustingEndedSec: nil,
+                lensPositionDelta: 0.05,
+                minStartupSettleSec: grace60
+            ),
+            .keepWaiting
+        )
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: false,
+                sawAdjusting: true,
+                elapsedSec: 0.30,
+                sinceAdjustingEndedSec: 0.015,
+                lensPositionDelta: 0.001,
+                minStartupSettleSec: grace60
+            ),
+            .keepWaiting
+        )
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: false,
+                sawAdjusting: true,
+                elapsedSec: 0.32,
+                sinceAdjustingEndedSec: 0.045,
+                lensPositionDelta: 0.02,
+                minStartupSettleSec: grace60
+            ),
+            .keepWaiting
+        )
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: false,
+                sawAdjusting: true,
+                elapsedSec: 0.365,
+                sinceAdjustingEndedSec: 0.090,
+                lensPositionDelta: 0.002,
+                minStartupSettleSec: grace60
+            ),
+            .lockCurrentLensPosition
+        )
+
+        // 3. Fast KVO-captured pulse (< 45ms between polls) locks as soon as settled and lens stable.
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: false,
+                sawAdjusting: true,
+                elapsedSec: 0.270,
+                sinceAdjustingEndedSec: 0.045,
+                lensPositionDelta: 0.001,
+                minStartupSettleSec: grace60
+            ),
+            .lockCurrentLensPosition
+        )
+
+        // 4. Target already in focus (no motor movement): waits through startup grace, then locks in place.
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: false,
+                sawAdjusting: false,
+                elapsedSec: 0.36,
+                sinceAdjustingEndedSec: nil,
+                lensPositionDelta: 0.006,
+                minStartupSettleSec: grace60
+            ),
+            .keepWaiting
+        )
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: false,
+                sawAdjusting: false,
+                elapsedSec: 0.405,
+                sinceAdjustingEndedSec: nil,
+                lensPositionDelta: 0.001,
+                minStartupSettleSec: grace60
+            ),
+            .lockCurrentLensPosition
+        )
+
+        // 5. Hunting past 1.50s timeout falls back to continuous autofocus.
+        XCTAssertEqual(
+            evaluatePointFocusConvergence(
+                isAdjustingNow: true,
+                sawAdjusting: true,
+                elapsedSec: 1.50,
+                sinceAdjustingEndedSec: nil,
+                lensPositionDelta: 0.01,
+                minStartupSettleSec: grace60
+            ),
+            .fallbackContinuousAutoFocus
+        )
+    }
 }

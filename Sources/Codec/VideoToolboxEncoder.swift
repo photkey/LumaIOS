@@ -73,7 +73,6 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         let gopFrames = computeGopFrames(mode: mode.rawValue, nominalFps: UInt16(clamping: fps))
         VTSessionSetProperty(createdSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(createdSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(createdSession, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(
             createdSession,
             key: kVTCompressionPropertyKey_ProfileLevel,

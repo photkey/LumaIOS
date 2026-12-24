@@ -29,6 +29,48 @@ func mapNormalizedTapToSensorPoint(
     }
 }
 
+enum PointFocusPollDecision: Equatable, Sendable {
+    case keepWaiting
+    case lockCurrentLensPosition
+    case fallbackContinuousAutoFocus
+}
+
+func pointFocusStartupGraceSeconds(nominalFps: Int32) -> Double {
+    let clampedFps = Double(max(15, nominalFps))
+    return max(0.36, min(0.60, 8.0 / clampedFps))
+}
+
+func evaluatePointFocusConvergence(
+    isAdjustingNow: Bool,
+    sawAdjusting: Bool,
+    elapsedSec: Double,
+    sinceAdjustingEndedSec: Double?,
+    lensPositionDelta: Float,
+    minStartupSettleSec: Double,
+    postScanSettleSec: Double = 0.040,
+    maxTimeoutSec: Double = 1.50
+) -> PointFocusPollDecision {
+    let timedOut = elapsedSec >= maxTimeoutSec
+    if isAdjustingNow {
+        return timedOut ? .fallbackContinuousAutoFocus : .keepWaiting
+    }
+    let lensStable = lensPositionDelta.isFinite && lensPositionDelta <= 0.004
+    if sawAdjusting {
+        let settled = (sinceAdjustingEndedSec ?? 0.0) >= postScanSettleSec
+        if (settled && lensStable) || timedOut {
+            return .lockCurrentLensPosition
+        }
+        return .keepWaiting
+    }
+    if elapsedSec < minStartupSettleSec {
+        return .keepWaiting
+    }
+    if lensStable || timedOut {
+        return .lockCurrentLensPosition
+    }
+    return .keepWaiting
+}
+
 func isFullSensorFieldOfView(fieldOfView: Float, maxFullFov: Float) -> Bool {
     maxFullFov <= 0 || fieldOfView >= max(maxFullFov - 3.0, maxFullFov * 0.95)
 }
