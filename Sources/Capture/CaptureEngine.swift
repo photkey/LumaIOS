@@ -22,7 +22,9 @@ final class CaptureEngine: NSObject,
     private static let defaultAntiBlurShutterNs: Int64 = 3_333_333
 
     private let client: LumaMobileClient
+    private let localLensStateURL: URL
     private let onCapabilitiesRefreshed: @Sendable (DeviceCapabilities) -> Void
+    private let onPipelineReconfigured: @Sendable (UInt64) -> Void
     private let configQueue = DispatchQueue(label: "com.luma.capture.config", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "com.luma.capture.video", qos: .userInteractive)
 
@@ -47,6 +49,7 @@ final class CaptureEngine: NSObject,
     private var lockedExposureTargetOffset: Float = 0
     private var rebalanceGeneration: UInt64 = 0
     private var focusGeneration: UInt64 = 0
+    private var pipelineRevision: UInt64 = 0
     private var activePointFocusTarget: CGPoint?
     private var lockedPointFocusPoi: CGPoint?
     private var pendingPointFocusRebalanceNs: Int64 = 0
@@ -60,6 +63,7 @@ final class CaptureEngine: NSObject,
     private let encoderLock = NSLock()
     private let capabilitiesLock = NSLock()
     private let runtimeMetaLock = NSLock()
+    private var lensBasePortraitRotations90: [String: Int] = [:]
     private var fallbackExposureDurationSec: Double = 1.0 / 120.0
 
     private let healthLock = NSLock()
@@ -72,16 +76,24 @@ final class CaptureEngine: NSObject,
 
     init(
         client: LumaMobileClient,
+        localLensStateURL: URL,
         bluetoothAudio: Bool,
         onCapabilitiesRefreshed: @escaping @Sendable (DeviceCapabilities) -> Void,
+        onPipelineReconfigured: @escaping @Sendable (UInt64) -> Void = { _ in },
         onHealthChanged: @escaping @Sendable (CameraHealth) -> Void = { _ in }
     ) {
         self.client = client
+        self.localLensStateURL = localLensStateURL
         self.onCapabilitiesRefreshed = onCapabilitiesRefreshed
+        self.onPipelineReconfigured = onPipelineReconfigured
         self.onHealthChanged = onHealthChanged
-        let initialCaps = Self.discoverCapabilities(bluetoothAudio: bluetoothAudio)
-        self.cachedCapabilities = initialCaps
-        self.primaryLensId = initialCaps.currentSelection.lensId
+        let persisted = Self.loadLocalLensState(from: localLensStateURL)
+        let discovery = Self.discoverCapabilities(
+            bluetoothAudio: bluetoothAudio,
+            persistedLocalLens: persisted
+        )
+        self.cachedCapabilities = discovery.capabilities
+        self.primaryLensId = discovery.defaultPrimaryLensId
         super.init()
         setupSessionNotifications()
     }
@@ -134,6 +146,81 @@ final class CaptureEngine: NSObject,
         defer { capabilitiesLock.unlock() }
         cachedCapabilities.bluetoothAudio = bluetoothAudio
         return cachedCapabilities
+    }
+
+    func basePortraitRotation90(forLensId lensId: String) -> Int {
+        runtimeMetaLock.lock()
+        defer { runtimeMetaLock.unlock() }
+        return lensBasePortraitRotations90[lensId] ?? 1
+    }
+
+    private func recordBasePortraitRotation90(_ rot90: Int, forLensId lensId: String) {
+        runtimeMetaLock.lock()
+        lensBasePortraitRotations90[lensId] = rot90
+        runtimeMetaLock.unlock()
+    }
+
+    private static func loadLocalLensState(from url: URL) -> LocalLensPersistenceState? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(LocalLensPersistenceState.self, from: data)
+    }
+
+    private func saveLocalLensState(_ state: LocalLensPersistenceState?) {
+        if let state {
+            if let data = try? JSONEncoder().encode(state) {
+                try? data.write(to: localLensStateURL, options: .atomic)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: localLensStateURL)
+        }
+    }
+
+    func selectLocalLens(lensId: String) {
+        configQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.desiredMode != .record else { return }
+
+            let capsSnapshot = self.readCapabilitiesSnapshot()
+            guard capsSnapshot.currentSelection.lensId != lensId,
+                  let nextSelection = Self.makeDefaultSelection(
+                      forLensId: lensId,
+                      preserving: capsSnapshot.currentSelection,
+                      in: capsSnapshot
+                  )
+            else {
+                return
+            }
+
+            self.cancelActivePointFocusLocked()
+            self.lockedPointFocusPoi = nil
+            self.resetAntiBlurLockLocked()
+
+            self.capabilitiesLock.lock()
+            self.cachedCapabilities.currentSelection = nextSelection
+            self.cachedCapabilities.localSelectionOverride = true
+            let updatedCaps = self.cachedCapabilities
+            self.capabilitiesLock.unlock()
+
+            self.saveLocalLensState(
+                LocalLensPersistenceState(lensId: lensId, pendingOverride: true)
+            )
+            self.client.updateCapabilities(caps: updatedCaps)
+            self.onCapabilitiesRefreshed(updatedCaps)
+
+            if self.desiredMode != .standby {
+                self.applyCapturePipelineLocked()
+            }
+        }
+    }
+
+    func clearLocalSelectionOverride() {
+        configQueue.async { [weak self] in
+            guard let self else { return }
+            self.capabilitiesLock.lock()
+            self.cachedCapabilities.localSelectionOverride = false
+            self.capabilitiesLock.unlock()
+            self.saveLocalLensState(nil)
+        }
     }
 
     func requestAccessIfNeeded() {
@@ -220,7 +307,11 @@ final class CaptureEngine: NSObject,
             }
             self.capabilitiesLock.lock()
             self.cachedCapabilities.currentSelection = selection
+            self.cachedCapabilities.localSelectionOverride = false
             self.capabilitiesLock.unlock()
+            self.saveLocalLensState(
+                LocalLensPersistenceState(lensId: selection.lensId, pendingOverride: false)
+            )
             if self.desiredMode != .standby {
                 self.applyCapturePipelineLocked()
             }
@@ -332,9 +423,11 @@ final class CaptureEngine: NSObject,
             }
 
             let selection = self.readSelectionSnapshot()
+            let baseRot90 = self.basePortraitRotation90(forLensId: device.uniqueID)
             let rawPt = mapNormalizedTapToSensorPoint(
                 normXX10000: normXX10000,
                 normYX10000: normYX10000,
+                basePortraitRotation90: baseRot90,
                 rotationAdjustmentDegrees: selection.rotationAdjustmentDegrees,
                 mirrorHorizontal: selection.mirrorHorizontal
             )
@@ -495,15 +588,26 @@ final class CaptureEngine: NSObject,
     private func refreshDiscoveredCapabilitiesLocked() {
         capabilitiesLock.lock()
         let initialBluetoothAudio = cachedCapabilities.bluetoothAudio
+        let hadExistingLens = !cachedCapabilities.currentSelection.lensId.isEmpty
+        let existingSelection = cachedCapabilities.currentSelection
+        let existingOverride = cachedCapabilities.localSelectionOverride
         capabilitiesLock.unlock()
 
-        var refreshed = Self.discoverCapabilities(bluetoothAudio: initialBluetoothAudio)
-        let discoveredPrimaryLensId = refreshed.currentSelection.lensId
+        let persisted = Self.loadLocalLensState(from: localLensStateURL)
+        let discovery = Self.discoverCapabilities(
+            bluetoothAudio: initialBluetoothAudio,
+            persistedLocalLens: persisted
+        )
+        var refreshed = discovery.capabilities
+        let discoveredPrimaryLensId = discovery.defaultPrimaryLensId
 
         capabilitiesLock.lock()
         refreshed.bluetoothAudio = cachedCapabilities.bluetoothAudio
-        if !cachedCapabilities.currentSelection.lensId.isEmpty {
-            refreshed.currentSelection = cachedCapabilities.currentSelection
+        if hadExistingLens,
+           refreshed.lenses.contains(where: { $0.lensId == existingSelection.lensId })
+        {
+            refreshed.currentSelection = existingSelection
+            refreshed.localSelectionOverride = existingOverride
         }
         cachedCapabilities = refreshed
         capabilitiesLock.unlock()
@@ -561,14 +665,14 @@ final class CaptureEngine: NSObject,
             return
         }
 
-        let devices = Self.discoverBackCameras()
+        let devices = Self.discoverPhysicalCameras().map(\.device)
 
         var lastFailureCode = "hs_config_failed"
         for candidate in candidates {
             guard let targetDevice = devices.first(where: { $0.uniqueID == candidate.lensId })
                 ?? devices.first
             else {
-                lastFailureCode = "no_back_camera"
+                lastFailureCode = "no_camera_device"
                 continue
             }
 
@@ -686,31 +790,35 @@ final class CaptureEngine: NSObject,
             return false
         }
 
-        guard let rot90 = UInt8(exactly: normalizedRotation90(adjustmentDegrees: selection.rotationAdjustmentDegrees))
-            .flatMap(Rotation90.init(rawValue:))
-        else {
-            failureCodeOut = "invalid_rotation"
-            return false
+        func buildTrackDescriptor(baseRot90: Int) -> (TrackBeginParams, ActiveTrackKey)? {
+            let resolved = resolvedRotation90(
+                basePortraitRotation90: baseRot90,
+                adjustmentDegrees: selection.rotationAdjustmentDegrees
+            )
+            guard let rot90 = UInt8(exactly: resolved).flatMap(Rotation90.init(rawValue:)) else {
+                return nil
+            }
+            let params = TrackBeginParams(
+                mode: mode.rawValue,
+                epoch: epoch,
+                width: UInt16(clamping: width),
+                height: UInt16(clamping: height),
+                nominalFps: UInt16(clamping: fps),
+                bitrateBps: UInt32(clamping: bitrateBps),
+                rotation90: rot90.rawValue,
+                mirrorH: selection.mirrorHorizontal
+            )
+            let key = ActiveTrackKey(
+                mode: params.mode,
+                epoch: params.epoch,
+                width: params.width,
+                height: params.height,
+                nominalFps: params.nominalFps,
+                rotation90: rot90,
+                mirrorH: params.mirrorH
+            )
+            return (params, key)
         }
-        let trackParams = TrackBeginParams(
-            mode: mode.rawValue,
-            epoch: epoch,
-            width: UInt16(clamping: width),
-            height: UInt16(clamping: height),
-            nominalFps: UInt16(clamping: fps),
-            bitrateBps: UInt32(clamping: bitrateBps),
-            rotation90: rot90.rawValue,
-            mirrorH: selection.mirrorHorizontal
-        )
-        let desiredTrackKey = ActiveTrackKey(
-            mode: trackParams.mode,
-            epoch: trackParams.epoch,
-            width: trackParams.width,
-            height: trackParams.height,
-            nominalFps: trackParams.nominalFps,
-            rotation90: rot90,
-            mirrorH: trackParams.mirrorH
-        )
 
         // Level 0: Same lens, resolution, and fps -> 0ms in-place update
         if session.isRunning,
@@ -720,6 +828,12 @@ final class CaptureEngine: NSObject,
            currentHeight == height,
            currentFps == fps
         {
+            guard let (trackParams, desiredTrackKey) = buildTrackDescriptor(
+                baseRot90: basePortraitRotation90(forLensId: targetDevice.uniqueID)
+            ) else {
+                failureCodeOut = "invalid_rotation"
+                return false
+            }
             do {
                 try targetDevice.lockForConfiguration()
                 applyDeviceControlsLocked(device: targetDevice, selection: selection, frameDuration: frameDuration)
@@ -831,8 +945,10 @@ final class CaptureEngine: NSObject,
         // Unified Level 1 / Level 2 AVCaptureSession configuration:
         // Keeps existing AVCaptureDeviceInput when staying on the same physical lens (Level 1),
         // or swaps input cleanly when initializing / changing physical lens (Level 2).
+        let swappedInput = (currentInput == nil || currentLensId != targetDevice.uniqueID)
+        let addedVideoOutput = !session.outputs.contains(videoOutput)
         session.beginConfiguration()
-        if currentInput == nil || currentLensId != targetDevice.uniqueID {
+        if swappedInput {
             if !currentLensId.isEmpty && currentLensId != targetDevice.uniqueID {
                 cancelActivePointFocusLocked()
                 lockedPointFocusPoi = nil
@@ -865,7 +981,7 @@ final class CaptureEngine: NSObject,
             }
         }
 
-        if !session.outputs.contains(videoOutput) {
+        if addedVideoOutput {
             videoOutput.alwaysDiscardsLateVideoFrames = true
             videoOutput.videoSettings = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -878,6 +994,18 @@ final class CaptureEngine: NSObject,
                 return false
             }
             session.addOutput(videoOutput)
+        }
+
+        // Capture AVFoundation's virgin connection rotation angle BEFORE forcing 0° pass-through
+        // so both legacy (0° -> 90° portrait) and rotated-sensor (e.g. iPhone 17 front 270° -> 0°)
+        // cameras derive exact upright orientation without relying on gravity accelerometers.
+        if (swappedInput || addedVideoOutput),
+           let freshConn = videoOutput.connection(with: .video)
+        {
+            let derivedBase = computeBasePortraitRotation90(
+                initialConnectionAngleDegrees: Double(freshConn.videoRotationAngle)
+            )
+            recordBasePortraitRotation90(derivedBase, forLensId: targetDevice.uniqueID)
         }
 
         currentWidth = 0
@@ -919,9 +1047,22 @@ final class CaptureEngine: NSObject,
         configureVideoConnectionZeroRotationLocked()
         session.commitConfiguration()
 
+        pipelineRevision &+= 1
+        onPipelineReconfigured(pipelineRevision)
+
         setRuntimeMeta(device: targetDevice, fallbackExposureSec: 1.0 / Double(max(1, fps)))
 
         if emitTrack, let newEncoder {
+            guard let (trackParams, desiredTrackKey) = buildTrackDescriptor(
+                baseRot90: basePortraitRotation90(forLensId: targetDevice.uniqueID)
+            ) else {
+                newEncoder.stop()
+                activeTrackKey = nil
+                updateRecordingPipelineActiveLocked()
+                setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
+                failureCodeOut = "invalid_rotation"
+                return false
+            }
             do {
                 try client.beginTrack(params: trackParams)
                 activeTrackKey = desiredTrackKey

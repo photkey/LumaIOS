@@ -395,7 +395,8 @@ struct LumaDashboardView: View {
                         CameraPreviewRepresentable(
                             session: session,
                             rotation90: controller.activeRotation90,
-                            mirrorH: controller.activeMirrorH
+                            mirrorH: controller.activeMirrorH,
+                            pipelineRevision: controller.previewPipelineRevision
                         )
                     } else {
                         Color.black
@@ -445,6 +446,18 @@ struct LumaDashboardView: View {
                     .padding(.bottom, 12)
                 }
                 .allowsHitTesting(false)
+
+                if !controller.availableLenses.isEmpty {
+                    VStack {
+                        HStack {
+                            previewLensPill
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 12)
+                        Spacer()
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -456,6 +469,71 @@ struct LumaDashboardView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             controller.resetAlignmentTimer()
+        }
+    }
+
+    @ViewBuilder
+    private var previewLensPill: some View {
+        let currentLabel = controller.activeLensLabel.isEmpty
+            ? (controller.availableLenses.first?.label ?? "镜头")
+            : controller.activeLensLabel
+
+        if controller.availableLenses.count > 1 {
+            Menu {
+                ForEach(controller.availableLenses, id: \.lensId) { lens in
+                    Button {
+                        controller.selectLocalLens(lensId: lens.lensId)
+                    } label: {
+                        if lens.lensId == controller.activeLensId {
+                            Label(lens.label, systemImage: "checkmark")
+                        } else {
+                            Text(lens.label)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "camera.rotate")
+                        .font(.system(size: 12, weight: .medium))
+                    Text(currentLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.65))
+                }
+                .foregroundStyle(Color.white.opacity(0.92))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.56))
+                .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
+                .overlay(
+                    RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                )
+            }
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    controller.resetAlignmentTimer()
+                }
+            )
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "camera")
+                    .font(.system(size: 12, weight: .medium))
+                Text(currentLabel)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.white.opacity(0.84))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.48))
+            .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
+            .overlay(
+                RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
+                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
+            )
         }
     }
 
@@ -722,18 +800,19 @@ struct CameraPreviewRepresentable: UIViewRepresentable {
     let session: AVCaptureSession
     let rotation90: Int
     let mirrorH: Bool
+    let pipelineRevision: UInt64
 
     func makeUIView(context: Context) -> PreviewLayerHostView {
         let view = PreviewLayerHostView()
         view.setSession(session)
         view.previewLayer.videoGravity = .resizeAspect
-        view.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
+        view.applyOrientation(rotation90: rotation90, mirrorH: mirrorH, pipelineRevision: pipelineRevision)
         return view
     }
 
     func updateUIView(_ uiView: PreviewLayerHostView, context: Context) {
         uiView.setSession(session)
-        uiView.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
+        uiView.applyOrientation(rotation90: rotation90, mirrorH: mirrorH, pipelineRevision: pipelineRevision)
     }
 
     static func dismantleUIView(_ uiView: PreviewLayerHostView, coordinator: ()) {
@@ -744,6 +823,7 @@ struct CameraPreviewRepresentable: UIViewRepresentable {
 final class PreviewLayerHostView: UIView {
     private var desiredRotation90: Int = 1
     private var desiredMirrorH: Bool = false
+    private var lastPipelineRevision: UInt64 = 0
     private nonisolated(unsafe) var startRunningToken: NSObjectProtocol?
     private var connectionObservation: NSKeyValueObservation?
 
@@ -801,9 +881,10 @@ final class PreviewLayerHostView: UIView {
         }
     }
 
-    func applyOrientation(rotation90: Int, mirrorH: Bool) {
+    func applyOrientation(rotation90: Int, mirrorH: Bool, pipelineRevision: UInt64) {
         desiredRotation90 = ((rotation90 % 4) + 4) % 4
         desiredMirrorH = mirrorH
+        lastPipelineRevision = pipelineRevision
         syncConnectionOrientation()
     }
 

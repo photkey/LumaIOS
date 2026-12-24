@@ -43,6 +43,10 @@ final class LumaController {
     var activeDisplayHeight: Int32 = 0
     var activeRotation90: Int = 1
     var activeMirrorH: Bool = false
+    var availableLenses: [LensCapability] = []
+    var activeLensId: String = ""
+    var activeLensLabel: String = ""
+    var previewPipelineRevision: UInt64 = 0
     var unackedFrames: UInt32 = 0
     var ramBufferBytes: UInt64 = 0
     @ObservationIgnored private var postStopDraining: Bool = false
@@ -118,14 +122,28 @@ final class LumaController {
             let mobileClient = try LumaMobileClient(config: config, listener: bridge)
             self.client = mobileClient
 
+            let localLensStateURL = URL(fileURLWithPath: config.storageDir, isDirectory: true)
+                .appendingPathComponent("local_lens_state.json")
             let engine = CaptureEngine(
                 client: mobileClient,
+                localLensStateURL: localLensStateURL,
                 bluetoothAudio: bluetoothAudio,
                 onCapabilitiesRefreshed: { [weak self] refreshedCaps in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.currentCapabilities = refreshedCaps
                         self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: refreshedCaps)
+                    }
+                },
+                onPipelineReconfigured: { [weak self] nextRev in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.previewPipelineRevision = nextRev
+                            if let caps = self.currentCapabilities {
+                                self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: caps)
+                            }
+                        }
                     }
                 },
                 onHealthChanged: { [weak self] nextHealth in
@@ -307,6 +325,12 @@ final class LumaController {
             guard !Task.isCancelled else { return }
             self?.closeAlignmentPreview()
         }
+    }
+
+    func selectLocalLens(lensId: String) {
+        guard activeCaptureMode != .record else { return }
+        resetAlignmentTimer()
+        captureEngine?.selectLocalLens(lensId: lensId)
     }
 
     func enterBlackout() {
@@ -529,6 +553,7 @@ final class LumaController {
             clearBindCountdown(requestId: requestId)
 
         case .unpaired:
+            captureEngine?.clearLocalSelectionOverride()
             if connState != .unpaired {
                 resetToUnpairedState()
             }
@@ -569,7 +594,21 @@ final class LumaController {
 
     private func updateResolutionSummary(mode: CaptureMode, caps: DeviceCapabilities) {
         let sel = caps.currentSelection
-        let rot90 = normalizedRotation90(adjustmentDegrees: sel.rotationAdjustmentDegrees)
+        let usableLenses = caps.lenses.filter { lens in
+            caps.liveProfiles.contains { $0.lensId == lens.lensId }
+                && caps.recordProfiles.contains { $0.lensId == lens.lensId }
+        }
+        availableLenses = usableLenses
+        activeLensId = sel.lensId
+        activeLensLabel = caps.lenses.first { $0.lensId == sel.lensId }?.label
+            ?? usableLenses.first?.label
+            ?? ""
+
+        let baseRot90 = captureEngine?.basePortraitRotation90(forLensId: sel.lensId) ?? 1
+        let rot90 = resolvedRotation90(
+            basePortraitRotation90: baseRot90,
+            adjustmentDegrees: sel.rotationAdjustmentDegrees
+        )
         activeRotation90 = rot90
         activeMirrorH = sel.mirrorHorizontal
 

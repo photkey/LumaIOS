@@ -304,14 +304,30 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(alignPreview.activeCaptureMode, .standby)
     }
 
-    func testNormalizedRotation90() {
-        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 0), 1)
-        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 90), 2)
-        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 180), 3)
-        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 270), 0)
-        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: -90), 0)
-        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: -180), 3)
-        XCTAssertEqual(normalizedRotation90(adjustmentDegrees: 360), 1)
+    func testBasePortraitAndResolvedRotation90() {
+        // Legacy back & front cameras report 0° initial video connection angle -> portrait rot90 = 1 (90°).
+        XCTAssertEqual(computeBasePortraitRotation90(initialConnectionAngleDegrees: 0), 1)
+        // iPhone 17 square Center Stage front camera reports 270° initial angle -> portrait rot90 = 0 (0°).
+        XCTAssertEqual(computeBasePortraitRotation90(initialConnectionAngleDegrees: 270), 0)
+        XCTAssertEqual(computeBasePortraitRotation90(initialConnectionAngleDegrees: 90), 2)
+        XCTAssertEqual(computeBasePortraitRotation90(initialConnectionAngleDegrees: 180), 3)
+        XCTAssertEqual(computeBasePortraitRotation90(initialConnectionAngleDegrees: .nan), 1)
+
+        // Legacy sensor (base = 1) with manual desktop adjustments
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 1, adjustmentDegrees: 0), 1)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 1, adjustmentDegrees: 90), 2)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 1, adjustmentDegrees: 180), 3)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 1, adjustmentDegrees: 270), 0)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 1, adjustmentDegrees: -90), 0)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 1, adjustmentDegrees: -180), 3)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 1, adjustmentDegrees: 360), 1)
+
+        // Rotated front sensor (base = 0) with manual desktop adjustments
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 0, adjustmentDegrees: 0), 0)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 0, adjustmentDegrees: 90), 1)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 0, adjustmentDegrees: 180), 2)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 0, adjustmentDegrees: 270), 3)
+        XCTAssertEqual(resolvedRotation90(basePortraitRotation90: 0, adjustmentDegrees: -90), 3)
     }
 
     func testFormatLanSocketAddressFiltersNonRoutableEndpoints() throws {
@@ -383,21 +399,24 @@ final class LumaCoreLogicTests: XCTestCase {
     }
 
     func testMapNormalizedTapToSensorPoint() {
-        // Center stays (0.5, 0.5) across all 4 rotations and both mirror settings.
-        for deg: Int32 in [0, 90, 180, 270] {
-            for mirror in [false, true] {
-                let pt = mapNormalizedTapToSensorPoint(
-                    normXX10000: 5000,
-                    normYX10000: 5000,
-                    rotationAdjustmentDegrees: deg,
-                    mirrorHorizontal: mirror
-                )
-                XCTAssertEqual(pt.x, 0.5, accuracy: 1e-6)
-                XCTAssertEqual(pt.y, 0.5, accuracy: 1e-6)
+        // Center stays (0.5, 0.5) across both base orientations, all 4 rotations, and both mirror settings.
+        for baseRot in [0, 1] {
+            for deg: Int32 in [0, 90, 180, 270] {
+                for mirror in [false, true] {
+                    let pt = mapNormalizedTapToSensorPoint(
+                        normXX10000: 5000,
+                        normYX10000: 5000,
+                        basePortraitRotation90: baseRot,
+                        rotationAdjustmentDegrees: deg,
+                        mirrorHorizontal: mirror
+                    )
+                    XCTAssertEqual(pt.x, 0.5, accuracy: 1e-6)
+                    XCTAssertEqual(pt.y, 0.5, accuracy: 1e-6)
+                }
             }
         }
 
-        // Asymmetric tap (u = 0.2, v = 0.3) without horizontal mirror across all 4 rotations.
+        // Legacy sensor (baseRot = 1): asymmetric tap (u = 0.2, v = 0.3) without horizontal mirror.
         let unmirroredCases: [(Int32, CGFloat, CGFloat)] = [
             (270, 0.2, 0.3), // rot90 = 0: (um, v)
             (0, 0.3, 0.8),   // rot90 = 1: (v, 1 - um)
@@ -408,12 +427,34 @@ final class LumaCoreLogicTests: XCTestCase {
             let pt = mapNormalizedTapToSensorPoint(
                 normXX10000: 2000,
                 normYX10000: 3000,
+                basePortraitRotation90: 1,
                 rotationAdjustmentDegrees: deg,
                 mirrorHorizontal: false
             )
             XCTAssertEqual(pt.x, expectedX, accuracy: 1e-6)
             XCTAssertEqual(pt.y, expectedY, accuracy: 1e-6)
         }
+
+        // Rotated front sensor (baseRot = 0) at 0° adjustment maps directly to (um, v).
+        let frontRotatedUnmirrored = mapNormalizedTapToSensorPoint(
+            normXX10000: 2000,
+            normYX10000: 3000,
+            basePortraitRotation90: 0,
+            rotationAdjustmentDegrees: 0,
+            mirrorHorizontal: false
+        )
+        XCTAssertEqual(frontRotatedUnmirrored.x, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(frontRotatedUnmirrored.y, 0.3, accuracy: 1e-6)
+
+        let frontRotatedMirrored = mapNormalizedTapToSensorPoint(
+            normXX10000: 2000,
+            normYX10000: 3000,
+            basePortraitRotation90: 0,
+            rotationAdjustmentDegrees: 0,
+            mirrorHorizontal: true
+        )
+        XCTAssertEqual(frontRotatedMirrored.x, 0.8, accuracy: 1e-6)
+        XCTAssertEqual(frontRotatedMirrored.y, 0.3, accuracy: 1e-6)
 
         // Asymmetric tap (u = 0.2, v = 0.3) with horizontal mirror (um = 0.8) across all 4 rotations.
         let mirroredCases: [(Int32, CGFloat, CGFloat)] = [
@@ -426,6 +467,7 @@ final class LumaCoreLogicTests: XCTestCase {
             let pt = mapNormalizedTapToSensorPoint(
                 normXX10000: 2000,
                 normYX10000: 3000,
+                basePortraitRotation90: 1,
                 rotationAdjustmentDegrees: deg,
                 mirrorHorizontal: true
             )
@@ -437,6 +479,7 @@ final class LumaCoreLogicTests: XCTestCase {
         let clampedNoMirror = mapNormalizedTapToSensorPoint(
             normXX10000: 15_000,
             normYX10000: 0,
+            basePortraitRotation90: 1,
             rotationAdjustmentDegrees: 270,
             mirrorHorizontal: false
         )
@@ -446,6 +489,7 @@ final class LumaCoreLogicTests: XCTestCase {
         let clampedMirrored = mapNormalizedTapToSensorPoint(
             normXX10000: 15_000,
             normYX10000: 12_000,
+            basePortraitRotation90: 1,
             rotationAdjustmentDegrees: 270,
             mirrorHorizontal: true
         )
@@ -528,6 +572,111 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(target120A, target120B, accuracy: 1e-6)
     }
 
+    func testSortAndDisambiguatePhysicalCamerasAndLocalLensSwitchPlan() {
+        let labeled = sortAndDisambiguatePhysicalCameras([
+            PhysicalCameraDescriptor(
+                uniqueId: "front-wide", position: .front, lensKind: .wide,
+                minimumFocusDistanceMm: 0, localizedName: "Front Camera"
+            ),
+            PhysicalCameraDescriptor(
+                uniqueId: "back-tele-b", position: .back, lensKind: .telephoto,
+                minimumFocusDistanceMm: 400, localizedName: "Back Telephoto 5x"
+            ),
+            PhysicalCameraDescriptor(
+                uniqueId: "back-ultra", position: .back, lensKind: .ultraWide,
+                minimumFocusDistanceMm: 20, localizedName: "Back Ultra Wide"
+            ),
+            PhysicalCameraDescriptor(
+                uniqueId: "back-wide", position: .back, lensKind: .wide,
+                minimumFocusDistanceMm: 150, localizedName: "Back Wide"
+            ),
+            // Duplicate uniqueID must be deduplicated cleanly.
+            PhysicalCameraDescriptor(
+                uniqueId: "front-wide", position: .front, lensKind: .wide,
+                minimumFocusDistanceMm: 0, localizedName: "Front Camera Duplicate"
+            ),
+            PhysicalCameraDescriptor(
+                uniqueId: "back-tele-a", position: .back, lensKind: .telephoto,
+                minimumFocusDistanceMm: 300, localizedName: "Back Telephoto 2x"
+            ),
+            PhysicalCameraDescriptor(
+                uniqueId: "usb-cam", position: .other, lensKind: .other,
+                minimumFocusDistanceMm: 0, localizedName: "USB Capture"
+            ),
+        ])
+
+        XCTAssertEqual(
+            labeled.map { ($0.uniqueId, $0.label) },
+            [
+                ("back-wide", "后置广角"),
+                ("back-ultra", "后置超广角 (微距)"),
+                ("back-tele-b", "后置长焦 1"),
+                ("back-tele-a", "后置长焦 2"),
+                ("front-wide", "前置广角"),
+                ("usb-cam", "USB Capture"),
+            ]
+        )
+
+        let liveOpts = [
+            LocalLensProfileOption(
+                profileId: "front:1440x1080@30",
+                lensId: "front-wide",
+                key: ProfilePriorityKey(isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 30, bitrateBps: 5_000_000)
+            ),
+            LocalLensProfileOption(
+                profileId: "front:1440x1080@60",
+                lensId: "front-wide",
+                key: ProfilePriorityKey(isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 60, bitrateBps: 8_000_000)
+            ),
+        ]
+        let recOpts = [
+            LocalLensProfileOption(
+                profileId: "front:1440x1080@60",
+                lensId: "front-wide",
+                key: ProfilePriorityKey(isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 60, bitrateBps: 12_000_000)
+            ),
+            LocalLensProfileOption(
+                profileId: "front:1920x1080@120",
+                lensId: "front-wide",
+                key: ProfilePriorityKey(isFullFrame: false, width: 1920, height: 1080, framesPerSecond: 120, bitrateBps: 18_000_000)
+            ),
+        ]
+        let plan = planLocalLensSwitch(
+            targetLensId: "front-wide",
+            defaultZoomRatioX100: 100,
+            defaultExposureCompensation: 0,
+            previousRotationAdjustmentDegrees: 90,
+            previousMirrorHorizontal: false,
+            liveProfiles: liveOpts,
+            recordProfiles: recOpts
+        )
+        XCTAssertEqual(
+            plan,
+            LocalLensSelectionPlan(
+                lensId: "front-wide",
+                liveProfileId: "front:1440x1080@60",
+                liveBitrateBps: 8_000_000,
+                recordProfileId: "front:1440x1080@60",
+                recordBitrateBps: 12_000_000,
+                rotationAdjustmentDegrees: 90,
+                mirrorHorizontal: false,
+                zoomRatioX100: 100,
+                exposureCompensation: 0
+            )
+        )
+        XCTAssertNil(
+            planLocalLensSwitch(
+                targetLensId: "missing-lens",
+                defaultZoomRatioX100: 100,
+                defaultExposureCompensation: 0,
+                previousRotationAdjustmentDegrees: 0,
+                previousMirrorHorizontal: false,
+                liveProfiles: liveOpts,
+                recordProfiles: recOpts
+            )
+        )
+    }
+
     func testSelectBestLensId() {
         let full1080p60 = ProfilePriorityKey(
             isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 60,
@@ -542,57 +691,71 @@ final class LumaCoreLogicTests: XCTestCase {
             bitrateBps: 25_000_000
         )
 
-        // 1. Full-frame non-wide beats cropped wide.
+        // 1. Back camera always outranks front camera for initial default lens, even when front has full-frame 120fps.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "wide", bestRecordProfile: cropped1080p240),
-                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full1080p120),
-                ],
-                preferredWideLensId: "wide"
+                    LensCandidateRankInput(lensId: "front", isBackFacing: false, isPreferredWide: false, bestRecordProfile: full1080p120),
+                    LensCandidateRankInput(lensId: "back-wide", isBackFacing: true, isPreferredWide: true, bestRecordProfile: cropped1080p240),
+                ]
+            ),
+            "back-wide"
+        )
+
+        // 2. Within back cameras, full-frame non-wide beats cropped wide.
+        XCTAssertEqual(
+            selectBestLensId(
+                candidates: [
+                    LensCandidateRankInput(lensId: "wide", isBackFacing: true, isPreferredWide: true, bestRecordProfile: cropped1080p240),
+                    LensCandidateRankInput(lensId: "ultra", isBackFacing: true, isPreferredWide: false, bestRecordProfile: full1080p120),
+                ]
             ),
             "ultra"
         )
 
-        // 2. Wide wins full-frame tie even when another lens has higher-fps full-frame profile.
+        // 3. Preferred back wide wins full-frame tie even when another back lens has higher-fps full-frame profile.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full1080p120),
-                    LensCandidateRankInput(lensId: "wide", bestRecordProfile: full1080p60),
-                ],
-                preferredWideLensId: "wide"
+                    LensCandidateRankInput(lensId: "ultra", isBackFacing: true, isPreferredWide: false, bestRecordProfile: full1080p120),
+                    LensCandidateRankInput(lensId: "wide", isBackFacing: true, isPreferredWide: true, bestRecordProfile: full1080p60),
+                ]
             ),
             "wide"
         )
 
-        // 3. ProfilePriorityKey.isHigherRecordPriority breaks ties when neither candidate is preferredWideLensId.
+        // 4. ProfilePriorityKey.isHigherRecordPriority breaks ties when neither candidate is preferred wide.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "tele", bestRecordProfile: full1080p60),
-                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: full1080p120),
-                ],
-                preferredWideLensId: "wide"
+                    LensCandidateRankInput(lensId: "tele", isBackFacing: true, isPreferredWide: false, bestRecordProfile: full1080p60),
+                    LensCandidateRankInput(lensId: "ultra", isBackFacing: true, isPreferredWide: false, bestRecordProfile: full1080p120),
+                ]
             ),
             "ultra"
         )
 
-        // 4. Non-nil bestRecordProfile beats nil profile.
+        // 5. Non-nil bestRecordProfile beats nil profile.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "tele", bestRecordProfile: nil),
-                    LensCandidateRankInput(lensId: "ultra", bestRecordProfile: cropped1080p240),
-                ],
-                preferredWideLensId: "wide"
+                    LensCandidateRankInput(lensId: "tele", isBackFacing: true, isPreferredWide: false, bestRecordProfile: nil),
+                    LensCandidateRankInput(lensId: "ultra", isBackFacing: true, isPreferredWide: false, bestRecordProfile: cropped1080p240),
+                ]
             ),
             "ultra"
         )
 
-        // 5. Empty candidates falls back to preferredWideLensId or "".
-        XCTAssertEqual(selectBestLensId(candidates: [], preferredWideLensId: "wide"), "wide")
-        XCTAssertEqual(selectBestLensId(candidates: [], preferredWideLensId: nil), "")
+        // 6. Falls back to front camera cleanly when no back camera exists, or "" if empty.
+        XCTAssertEqual(
+            selectBestLensId(
+                candidates: [
+                    LensCandidateRankInput(lensId: "front", isBackFacing: false, isPreferredWide: false, bestRecordProfile: full1080p60),
+                ]
+            ),
+            "front"
+        )
+        XCTAssertEqual(selectBestLensId(candidates: []), "")
     }
 
     func testResolveNetworkAccessCoversEthernetWifi5g4g3gAndUnknown() {
@@ -857,6 +1020,7 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(classifyIosCameraHealthCode("vt_encode_error_-12908"), .encoderError)
         XCTAssertEqual(classifyIosCameraHealthCode("hs_config_failed"), .configFailed)
         XCTAssertEqual(classifyIosCameraHealthCode("device_lock_failed"), .configFailed)
+        XCTAssertEqual(classifyIosCameraHealthCode("no_camera_device"), .configFailed)
     }
 
     func testPointFocusConvergenceStateMachineCoversStartupScanAlreadyFocusedAndTimeout() {

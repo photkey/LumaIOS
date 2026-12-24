@@ -1185,15 +1185,17 @@ public struct DeviceCapabilities: Equatable, Hashable {
     public var liveProfiles: [MediaProfile]
     public var recordProfiles: [MediaProfile]
     public var currentSelection: MediaSelection
+    public var localSelectionOverride: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(bluetoothAudio: Bool, lenses: [LensCapability], liveProfiles: [MediaProfile], recordProfiles: [MediaProfile], currentSelection: MediaSelection) {
+    public init(bluetoothAudio: Bool, lenses: [LensCapability], liveProfiles: [MediaProfile], recordProfiles: [MediaProfile], currentSelection: MediaSelection, localSelectionOverride: Bool) {
         self.bluetoothAudio = bluetoothAudio
         self.lenses = lenses
         self.liveProfiles = liveProfiles
         self.recordProfiles = recordProfiles
         self.currentSelection = currentSelection
+        self.localSelectionOverride = localSelectionOverride
     }
 
     
@@ -1216,7 +1218,8 @@ public struct FfiConverterTypeDeviceCapabilities: FfiConverterRustBuffer {
                 lenses: FfiConverterSequenceTypeLensCapability.read(from: &buf), 
                 liveProfiles: FfiConverterSequenceTypeMediaProfile.read(from: &buf), 
                 recordProfiles: FfiConverterSequenceTypeMediaProfile.read(from: &buf), 
-                currentSelection: FfiConverterTypeMediaSelection.read(from: &buf)
+                currentSelection: FfiConverterTypeMediaSelection.read(from: &buf), 
+                localSelectionOverride: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -1226,6 +1229,7 @@ public struct FfiConverterTypeDeviceCapabilities: FfiConverterRustBuffer {
         FfiConverterSequenceTypeMediaProfile.write(value.liveProfiles, into: &buf)
         FfiConverterSequenceTypeMediaProfile.write(value.recordProfiles, into: &buf)
         FfiConverterTypeMediaSelection.write(value.currentSelection, into: &buf)
+        FfiConverterBool.write(value.localSelectionOverride, into: &buf)
     }
 }
 

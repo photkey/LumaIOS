@@ -7,17 +7,143 @@ enum CaptureMode: UInt8, Sendable {
     case record = 2
 }
 
-func normalizedRotation90(adjustmentDegrees: Int32) -> Int {
-    ((1 + Int(adjustmentDegrees) / 90) % 4 + 4) % 4
+enum CameraPositionKind: Int, Equatable, Sendable {
+    case back = 0
+    case front = 1
+    case other = 2
+}
+
+enum CameraLensKind: Int, Equatable, Sendable {
+    case wide = 0
+    case ultraWide = 1
+    case telephoto = 2
+    case other = 3
+}
+
+struct PhysicalCameraDescriptor: Equatable, Sendable {
+    let uniqueId: String
+    let position: CameraPositionKind
+    let lensKind: CameraLensKind
+    let minimumFocusDistanceMm: Int
+    let localizedName: String
+}
+
+struct LabeledPhysicalCamera: Equatable, Sendable {
+    let uniqueId: String
+    let label: String
+    let position: CameraPositionKind
+    let lensKind: CameraLensKind
+}
+
+func formatPhysicalCameraBaseLabel(
+    position: CameraPositionKind,
+    lensKind: CameraLensKind,
+    minimumFocusDistanceMm: Int,
+    localizedName: String
+) -> String {
+    let prefix: String
+    switch position {
+    case .back: prefix = "后置"
+    case .front: prefix = "前置"
+    case .other: prefix = ""
+    }
+
+    switch lensKind {
+    case .wide:
+        return prefix.isEmpty ? "广角镜头" : "\(prefix)广角"
+    case .ultraWide:
+        let macro = isMacroCapableUltraWide(minimumFocusDistanceMm: minimumFocusDistanceMm)
+        let base = prefix.isEmpty ? "超广角镜头" : "\(prefix)超广角"
+        return macro ? "\(base) (微距)" : base
+    case .telephoto:
+        return prefix.isEmpty ? "长焦镜头" : "\(prefix)长焦"
+    case .other:
+        let trimmed = localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return prefix.isEmpty ? trimmed : "\(prefix) \(trimmed)"
+        }
+        return prefix.isEmpty ? "外接镜头" : "\(prefix)镜头"
+    }
+}
+
+func sortAndDisambiguatePhysicalCameras(
+    _ descriptors: [PhysicalCameraDescriptor]
+) -> [LabeledPhysicalCamera] {
+    var seenIds: Set<String> = []
+    var deduplicated: [PhysicalCameraDescriptor] = []
+    for desc in descriptors where seenIds.insert(desc.uniqueId).inserted {
+        deduplicated.append(desc)
+    }
+
+    let sorted = deduplicated.enumerated().sorted { lhs, rhs in
+        if lhs.element.position.rawValue != rhs.element.position.rawValue {
+            return lhs.element.position.rawValue < rhs.element.position.rawValue
+        }
+        if lhs.element.lensKind.rawValue != rhs.element.lensKind.rawValue {
+            return lhs.element.lensKind.rawValue < rhs.element.lensKind.rawValue
+        }
+        return lhs.offset < rhs.offset
+    }.map(\.element)
+
+    let baseLabels = sorted.map { desc in
+        formatPhysicalCameraBaseLabel(
+            position: desc.position,
+            lensKind: desc.lensKind,
+            minimumFocusDistanceMm: desc.minimumFocusDistanceMm,
+            localizedName: desc.localizedName
+        )
+    }
+
+    var totalCounts: [String: Int] = [:]
+    for label in baseLabels {
+        totalCounts[label, default: 0] += 1
+    }
+
+    var seenCounts: [String: Int] = [:]
+    return zip(sorted, baseLabels).map { desc, baseLabel in
+        let count = totalCounts[baseLabel] ?? 0
+        let finalLabel: String
+        if count > 1 {
+            let ordinal = (seenCounts[baseLabel] ?? 0) + 1
+            seenCounts[baseLabel] = ordinal
+            finalLabel = "\(baseLabel) \(ordinal)"
+        } else {
+            finalLabel = baseLabel
+        }
+        return LabeledPhysicalCamera(
+            uniqueId: desc.uniqueId,
+            label: finalLabel,
+            position: desc.position,
+            lensKind: desc.lensKind
+        )
+    }
+}
+
+/// Computes the portrait upright quarter-turn rotation (`0..3`) for a physical camera whose newly
+/// created `AVCaptureVideoDataOutput` connection reports `initialConnectionAngleDegrees` before
+/// zero-rotation pass-through is applied (`0°` -> `1` on legacy back/front; `270°` -> `0` on
+/// iPhone 17 square Center Stage front sensors).
+func computeBasePortraitRotation90(initialConnectionAngleDegrees: Double) -> Int {
+    guard initialConnectionAngleDegrees.isFinite else { return 1 }
+    let initialQuarters = Int((initialConnectionAngleDegrees / 90.0).rounded())
+    return ((initialQuarters + 1) % 4 + 4) % 4
+}
+
+func resolvedRotation90(basePortraitRotation90: Int, adjustmentDegrees: Int32) -> Int {
+    ((basePortraitRotation90 + Int(adjustmentDegrees) / 90) % 4 + 4) % 4
 }
 
 func mapNormalizedTapToSensorPoint(
     normXX10000: UInt16,
     normYX10000: UInt16,
+    basePortraitRotation90: Int,
     rotationAdjustmentDegrees: Int32,
     mirrorHorizontal: Bool
 ) -> CGPoint {
-    let rot90 = normalizedRotation90(adjustmentDegrees: rotationAdjustmentDegrees)
+    let rot90 = resolvedRotation90(
+        basePortraitRotation90: basePortraitRotation90,
+        adjustmentDegrees: rotationAdjustmentDegrees
+    )
     let u = min(1.0, max(0.0, Double(normXX10000) / 10_000.0))
     let v = min(1.0, max(0.0, Double(normYX10000) / 10_000.0))
     let um = mirrorHorizontal ? (1.0 - u) : u
@@ -120,28 +246,90 @@ func scoreCaptureFormat(
 
 struct LensCandidateRankInput: Equatable, Sendable {
     let lensId: String
+    let isBackFacing: Bool
+    let isPreferredWide: Bool
     let bestRecordProfile: ProfilePriorityKey?
 }
 
-func selectBestLensId(
-    candidates: [LensCandidateRankInput],
-    preferredWideLensId: String?
-) -> String {
+func selectBestLensId(candidates: [LensCandidateRankInput]) -> String {
     candidates.max { lhs, rhs in
+        if lhs.isBackFacing != rhs.isBackFacing {
+            return !lhs.isBackFacing && rhs.isBackFacing
+        }
+        let hasRecL = lhs.bestRecordProfile != nil
+        let hasRecR = rhs.bestRecordProfile != nil
+        if hasRecL != hasRecR {
+            return !hasRecL && hasRecR
+        }
         let fullL = lhs.bestRecordProfile?.isFullFrame ?? false
         let fullR = rhs.bestRecordProfile?.isFullFrame ?? false
         if fullL != fullR {
             return !fullL && fullR
         }
-        if lhs.lensId != rhs.lensId {
-            if lhs.lensId == preferredWideLensId { return false }
-            if rhs.lensId == preferredWideLensId { return true }
+        if lhs.isPreferredWide != rhs.isPreferredWide {
+            return !lhs.isPreferredWide && rhs.isPreferredWide
         }
         if let bestL = lhs.bestRecordProfile, let bestR = rhs.bestRecordProfile {
             return ProfilePriorityKey.isHigherRecordPriority(bestR, bestL)
         }
-        return lhs.bestRecordProfile == nil && rhs.bestRecordProfile != nil
-    }?.lensId ?? preferredWideLensId ?? ""
+        return false
+    }?.lensId ?? ""
+}
+
+struct LocalLensPersistenceState: Codable, Equatable, Sendable {
+    let lensId: String
+    let pendingOverride: Bool
+}
+
+struct LocalLensSelectionPlan: Equatable, Sendable {
+    let lensId: String
+    let liveProfileId: String
+    let liveBitrateBps: Int32
+    let recordProfileId: String
+    let recordBitrateBps: Int32
+    let rotationAdjustmentDegrees: Int32
+    let mirrorHorizontal: Bool
+    let zoomRatioX100: Int32
+    let exposureCompensation: Int32
+}
+
+struct LocalLensProfileOption: Equatable, Sendable {
+    let profileId: String
+    let lensId: String
+    let key: ProfilePriorityKey
+}
+
+func planLocalLensSwitch(
+    targetLensId: String,
+    defaultZoomRatioX100: Int32,
+    defaultExposureCompensation: Int32,
+    previousRotationAdjustmentDegrees: Int32,
+    previousMirrorHorizontal: Bool,
+    liveProfiles: [LocalLensProfileOption],
+    recordProfiles: [LocalLensProfileOption]
+) -> LocalLensSelectionPlan? {
+    guard let bestLive = liveProfiles
+        .filter({ $0.lensId == targetLensId })
+        .sorted(by: { ProfilePriorityKey.isHigherLivePriority($0.key, $1.key) })
+        .first,
+        let bestRecord = recordProfiles
+        .filter({ $0.lensId == targetLensId })
+        .sorted(by: { ProfilePriorityKey.isHigherRecordPriority($0.key, $1.key) })
+        .first
+    else {
+        return nil
+    }
+    return LocalLensSelectionPlan(
+        lensId: targetLensId,
+        liveProfileId: bestLive.profileId,
+        liveBitrateBps: bestLive.key.bitrateBps,
+        recordProfileId: bestRecord.profileId,
+        recordBitrateBps: bestRecord.key.bitrateBps,
+        rotationAdjustmentDegrees: previousRotationAdjustmentDegrees,
+        mirrorHorizontal: previousMirrorHorizontal,
+        zoomRatioX100: defaultZoomRatioX100,
+        exposureCompensation: defaultExposureCompensation
+    )
 }
 
 struct ProfilePriorityKey: Equatable, Sendable {

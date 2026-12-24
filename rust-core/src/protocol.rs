@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Single unified LTP v2 QUIC ALPN and DNS-SD service name.
 pub const ALPN_LTP_V2: &[u8] = b"luma/v2";
-pub const LTP_PROTOCOL_VERSION: u16 = 6;
+pub const LTP_PROTOCOL_VERSION: u16 = 7;
 pub const LUMA_MDNS_SERVICE_NAME: &str = "luma1";
 
 /// Default desktop LAN UDP port and stateless `LUMAUDP2` relay port.
@@ -1034,6 +1034,7 @@ pub struct DeviceCapabilities {
     pub live_profiles: Vec<MediaProfile>,
     pub record_profiles: Vec<MediaProfile>,
     pub current_selection: MediaSelection,
+    pub local_selection_override: bool,
 }
 
 impl DeviceCapabilities {

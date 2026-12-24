@@ -431,6 +431,7 @@ mod tests {
                 focus_distance_millidiopters: 0,
                 isp_denoise_minimal: true,
             },
+            local_selection_override: false,
         };
 
         let client_start = Arc::clone(&client);

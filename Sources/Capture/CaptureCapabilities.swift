@@ -77,12 +77,114 @@ extension CaptureEngine {
         return dims
     }
 
-    static func discoverBackCameras() -> [AVCaptureDevice] {
-        AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera],
+    struct DiscoveredPhysicalCamera {
+        let device: AVCaptureDevice
+        let label: String
+        let position: CameraPositionKind
+        let lensKind: CameraLensKind
+    }
+
+    private static func mapPositionKind(_ position: AVCaptureDevice.Position) -> CameraPositionKind {
+        switch position {
+        case .back: .back
+        case .front: .front
+        default: .other
+        }
+    }
+
+    private static func mapLensKind(_ deviceType: AVCaptureDevice.DeviceType) -> CameraLensKind {
+        switch deviceType {
+        case .builtInWideAngleCamera: .wide
+        case .builtInUltraWideCamera: .ultraWide
+        case .builtInTelephotoCamera: .telephoto
+        default: .other
+        }
+    }
+
+    /// Discovers every independent physical video camera across all positions (back, front, and
+    /// external UVC), excluding virtual multi-camera / TrueDepth IR composites so every selectable
+    /// physical lens appears once with canonical ordering (`back -> front -> other`).
+    static func discoverPhysicalCameras() -> [DiscoveredPhysicalCamera] {
+        let rawDevices = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [
+                .builtInWideAngleCamera,
+                .builtInUltraWideCamera,
+                .builtInTelephotoCamera,
+                .external,
+            ],
             mediaType: .video,
-            position: .back
-        ).devices
+            position: .unspecified
+        ).devices.filter { !$0.isVirtualDevice }
+
+        var byId: [String: AVCaptureDevice] = [:]
+        var descriptors: [PhysicalCameraDescriptor] = []
+        for device in rawDevices where byId[device.uniqueID] == nil {
+            byId[device.uniqueID] = device
+            descriptors.append(
+                PhysicalCameraDescriptor(
+                    uniqueId: device.uniqueID,
+                    position: mapPositionKind(device.position),
+                    lensKind: mapLensKind(device.deviceType),
+                    minimumFocusDistanceMm: device.minimumFocusDistance,
+                    localizedName: device.localizedName
+                )
+            )
+        }
+
+        return sortAndDisambiguatePhysicalCameras(descriptors).compactMap { labeled in
+            guard let device = byId[labeled.uniqueId] else { return nil }
+            return DiscoveredPhysicalCamera(
+                device: device,
+                label: labeled.label,
+                position: labeled.position,
+                lensKind: labeled.lensKind
+            )
+        }
+    }
+
+    static func makeDefaultSelection(
+        forLensId targetLensId: String,
+        preserving previous: MediaSelection?,
+        in capabilities: DeviceCapabilities
+    ) -> MediaSelection? {
+        guard let lens = capabilities.lenses.first(where: { $0.lensId == targetLensId }) else {
+            return nil
+        }
+        let liveOptions = capabilities.liveProfiles.map {
+            LocalLensProfileOption(profileId: $0.profileId, lensId: $0.lensId, key: $0.priorityKey)
+        }
+        let recordOptions = capabilities.recordProfiles.map {
+            LocalLensProfileOption(profileId: $0.profileId, lensId: $0.lensId, key: $0.priorityKey)
+        }
+        guard let plan = planLocalLensSwitch(
+            targetLensId: targetLensId,
+            defaultZoomRatioX100: lens.defaultZoomRatioX100,
+            defaultExposureCompensation: lens.defaultExposureCompensation,
+            previousRotationAdjustmentDegrees: previous?.rotationAdjustmentDegrees ?? 0,
+            previousMirrorHorizontal: previous?.mirrorHorizontal ?? false,
+            liveProfiles: liveOptions,
+            recordProfiles: recordOptions
+        ) else {
+            return nil
+        }
+        return MediaSelection(
+            liveProfileId: plan.liveProfileId,
+            liveBitrateBps: plan.liveBitrateBps,
+            recordProfileId: plan.recordProfileId,
+            recordBitrateBps: plan.recordBitrateBps,
+            lensId: plan.lensId,
+            rotationAdjustmentDegrees: plan.rotationAdjustmentDegrees,
+            zoomRatioX100: plan.zoomRatioX100,
+            exposureCompensation: plan.exposureCompensation,
+            antibandingMode: lens.defaultAntibandingMode,
+            mirrorHorizontal: plan.mirrorHorizontal,
+            exposureMode: .auto,
+            exposureTimeNs: 0,
+            sensitivityIso: 0,
+            focusMode: .auto,
+            focusDistanceMillidiopters: 0,
+            ispDenoiseMinimal: false
+        )
     }
 
     private static func selectBestFormat(
@@ -149,24 +251,19 @@ extension CaptureEngine {
         return selectBestFormat(in: matchingFormats, maxFullFov: maxFullFov, fps: fps)
     }
 
-    static func discoverCapabilities(bluetoothAudio: Bool) -> DeviceCapabilities {
-        let devices = discoverBackCameras()
+    static func discoverCapabilities(
+        bluetoothAudio: Bool,
+        persistedLocalLens: LocalLensPersistenceState? = nil
+    ) -> (capabilities: DeviceCapabilities, defaultPrimaryLensId: String) {
+        let discovered = discoverPhysicalCameras()
 
         var lenses: [LensCapability] = []
         var liveProfiles: [MediaProfile] = []
         var recordProfiles: [MediaProfile] = []
 
-        for device in devices {
-            let label: String
-            switch device.deviceType {
-            case .builtInWideAngleCamera: label = "后置广角"
-            case .builtInUltraWideCamera:
-                label = isMacroCapableUltraWide(minimumFocusDistanceMm: device.minimumFocusDistance)
-                    ? "后置超广角 (微距)"
-                    : "后置超广角"
-            case .builtInTelephotoCamera: label = "后置长焦"
-            default: label = device.localizedName
-            }
+        for entry in discovered {
+            let device = entry.device
+            let label = entry.label
 
             var minExpNs = Self.safeDurationNs(device.activeFormat.minExposureDuration, fallback: 100_000)
             var maxExpNs = Self.safeDurationNs(device.activeFormat.maxExposureDuration, fallback: 33_333_333)
@@ -382,22 +479,41 @@ extension CaptureEngine {
             recordProfiles.append(contentsOf: lensRecord)
         }
 
-        let wideId = devices.first(where: { $0.deviceType == .builtInWideAngleCamera })?.uniqueID
-        let lensRankInputs = lenses.map { lens in
-            LensCandidateRankInput(
+        let discoveredById = Dictionary(uniqueKeysWithValues: discovered.map { ($0.device.uniqueID, $0) })
+        let usableLensIds = Set(
+            lenses.map(\.lensId).filter { lensId in
+                liveProfiles.contains { $0.lensId == lensId }
+                    && recordProfiles.contains { $0.lensId == lensId }
+            }
+        )
+        let preferredBackWideId = discovered.first {
+            $0.position == .back && $0.lensKind == .wide && usableLensIds.contains($0.device.uniqueID)
+        }?.device.uniqueID
+            ?? discovered.first { $0.position == .back && $0.lensKind == .wide }?.device.uniqueID
+
+        let rankPool = lenses.filter { usableLensIds.isEmpty || usableLensIds.contains($0.lensId) }
+        let lensRankInputs = rankPool.map { lens in
+            let meta = discoveredById[lens.lensId]
+            return LensCandidateRankInput(
                 lensId: lens.lensId,
+                isBackFacing: meta?.position == .back,
+                isPreferredWide: lens.lensId == preferredBackWideId,
                 bestRecordProfile: recordProfiles.first { $0.lensId == lens.lensId }?.priorityKey
             )
         }
-        let bestLensId = selectBestLensId(
-            candidates: lensRankInputs,
-            preferredWideLensId: wideId
-        )
+        let defaultPrimaryLensId = selectBestLensId(candidates: lensRankInputs)
 
-        let defaultLive = liveProfiles.first { $0.lensId == bestLensId }
+        let activePersistedLensId: String? = persistedLocalLens.flatMap { state in
+            usableLensIds.contains(state.lensId) ? state.lensId : nil
+        }
+        let initialLensId = activePersistedLensId ?? defaultPrimaryLensId
+        let initialLocalOverride = activePersistedLensId != nil && (persistedLocalLens?.pendingOverride == true)
+
+        let defaultLive = liveProfiles.first { $0.lensId == initialLensId }
             ?? liveProfiles.first
-        let defaultRecord = recordProfiles.first { $0.lensId == bestLensId }
+        let defaultRecord = recordProfiles.first { $0.lensId == initialLensId }
             ?? recordProfiles.first
+        let initialLensCap = lenses.first { $0.lensId == initialLensId }
 
         let selection = MediaSelection(
             liveProfileId: defaultLive?.profileId ?? "",
@@ -414,11 +530,11 @@ extension CaptureEngine {
                 height: 1080,
                 fps: 120
             ),
-            lensId: bestLensId,
+            lensId: initialLensId,
             rotationAdjustmentDegrees: 0,
-            zoomRatioX100: 100,
-            exposureCompensation: 0,
-            antibandingMode: .hz50,
+            zoomRatioX100: initialLensCap?.defaultZoomRatioX100 ?? 100,
+            exposureCompensation: initialLensCap?.defaultExposureCompensation ?? 0,
+            antibandingMode: initialLensCap?.defaultAntibandingMode ?? .hz50,
             mirrorHorizontal: false,
             exposureMode: .auto,
             exposureTimeNs: 0,
@@ -428,12 +544,14 @@ extension CaptureEngine {
             ispDenoiseMinimal: false
         )
 
-        return DeviceCapabilities(
+        let caps = DeviceCapabilities(
             bluetoothAudio: bluetoothAudio,
             lenses: lenses,
             liveProfiles: liveProfiles,
             recordProfiles: recordProfiles,
-            currentSelection: selection
+            currentSelection: selection,
+            localSelectionOverride: initialLocalOverride
         )
+        return (caps, defaultPrimaryLensId)
     }
 }
