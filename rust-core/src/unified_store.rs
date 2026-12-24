@@ -25,7 +25,6 @@ pub struct IngestFrame<'a> {
     pub device_id: &'a str,
     pub frame_id: u32,
     pub gop_idr_frame_id: u32,
-    pub pts_us: i64,
     pub capture_utc_us: i64,
     pub flags: u32,
     pub annexb_bytes: Bytes,
@@ -39,7 +38,6 @@ enum FrameStorage {
 
 struct StoredFrame {
     meta: FrameMeta,
-    pts_us: i64,
     color_spec: ColorSpec,
     storage: FrameStorage,
 }
@@ -280,7 +278,7 @@ struct PendingTrackHint {
 
 pub struct UnifiedSessionStore {
     session_id: String,
-    epoch: u64,
+    epoch: u32,
     global_hot_ram_limit: usize,
     per_track_hot_limit: usize,
     total_hot_bytes: AtomicUsize,
@@ -289,13 +287,13 @@ pub struct UnifiedSessionStore {
 }
 
 impl UnifiedSessionStore {
-    pub fn new(session_id: impl Into<String>, epoch: u64) -> Self {
+    pub fn new(session_id: impl Into<String>, epoch: u32) -> Self {
         Self::with_limits(session_id, epoch, DEFAULT_HOT_RAM_LIMIT_BYTES)
     }
 
     pub fn with_limits(
         session_id: impl Into<String>,
-        epoch: u64,
+        epoch: u32,
         hot_ram_limit_bytes: usize,
     ) -> Self {
         Self {
@@ -519,7 +517,6 @@ impl UnifiedSessionStore {
             frame.frame_id,
             StoredFrame {
                 meta,
-                pts_us: frame.pts_us,
                 color_spec,
                 storage: FrameStorage::TempFile { file_offset, len },
             },
@@ -569,7 +566,7 @@ impl UnifiedSessionStore {
         &self.session_id
     }
 
-    pub fn epoch(&self) -> u64 {
+    pub fn epoch(&self) -> u32 {
         self.epoch
     }
 
@@ -812,7 +809,7 @@ impl UnifiedSessionStore {
                 sample_metas.push(ArchiveSampleMeta {
                     frame_id: stored.meta.frame_id,
                     flags: stored.meta.flags,
-                    pts_us: stored.pts_us,
+                    capture_utc_us: stored.meta.capture_utc_us,
                 });
                 sample_locs.push((stored.meta.frame_id, stored.storage, stored.meta.is_idr()));
             }
@@ -1022,7 +1019,6 @@ mod tests {
                         frame_id: fid,
                         gop_idr_frame_id: 0,
                         capture_utc_us: i64::from(fid) * 1000,
-                        pts_us: i64::from(fid) * 1000,
                         flags: 0,
                         annexb_bytes: Bytes::from(payload),
                     },
@@ -1053,7 +1049,6 @@ mod tests {
                         frame_id: fid,
                         gop_idr_frame_id: (fid / 30) * 30,
                         capture_utc_us: utc,
-                        pts_us: utc,
                         flags: u32::from(fid.is_multiple_of(30)),
                         annexb_bytes: Bytes::from(vec![0, 0, 0, 1, (fid & 0xff) as u8]),
                     },
@@ -1112,7 +1107,6 @@ mod tests {
                     device_id: "cam1",
                     frame_id: 7,
                     gop_idr_frame_id: 7,
-                    pts_us: 7_000,
                     capture_utc_us: 7_000,
                     flags: FLAG_KEYFRAME,
                     annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x26]),
@@ -1147,7 +1141,6 @@ mod tests {
                     device_id: "cam-offline",
                     frame_id: 0,
                     gop_idr_frame_id: 0,
-                    pts_us: 0,
                     capture_utc_us: 1_000,
                     flags: FLAG_KEYFRAME,
                     annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x26]),
@@ -1189,7 +1182,6 @@ mod tests {
                         device_id: "cam1",
                         frame_id: fid,
                         gop_idr_frame_id: 0,
-                        pts_us: i64::from(fid) * 16_666,
                         capture_utc_us: 1_000_000 + i64::from(fid) * 16_666,
                         flags: if fid == 0 { FLAG_KEYFRAME } else { 0 },
                         annexb_bytes: Bytes::from(payload),

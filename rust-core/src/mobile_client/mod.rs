@@ -1,7 +1,7 @@
 pub mod session;
 pub mod spool;
 
-pub use session::LumaMobileClient;
+pub use session::{LumaMobileClient, MobileTestOptions};
 
 #[cfg(target_os = "android")]
 mod android_jni_bridge {

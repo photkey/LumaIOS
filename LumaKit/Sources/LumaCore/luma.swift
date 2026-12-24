@@ -690,11 +690,6 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
      */
     func deviceCode()  -> String
     
-    /**
-     * Returns the 12-digit device code formatted as `"1234 5678 9012"` (empty when not yet acquired).
-     */
-    func deviceCodeFormatted()  -> String
-    
     func disconnect() 
     
     /**
@@ -735,7 +730,7 @@ public protocol LumaMobileClientProtocol: AnyObject, Sendable {
     
     func updateCapabilities(caps: DeviceCapabilities) 
     
-    func updateHealth(batteryPercent: UInt8, thermalState: ThermalState, bluetoothAudio: Bool, cameraHealthCode: String) 
+    func updateHealth(batteryPercent: UInt8, thermalState: ThermalState, bluetoothAudio: Bool, cameraHealth: CameraHealth) 
     
     func updateTrackColorSpec(colorSpec: ColorSpec) 
     
@@ -837,18 +832,6 @@ open func deviceCode() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_luma_fn_method_lumamobileclient_device_code(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Returns the 12-digit device code formatted as `"1234 5678 9012"` (empty when not yet acquired).
-     */
-open func deviceCodeFormatted() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_luma_fn_method_lumamobileclient_device_code_formatted(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -999,14 +982,14 @@ open func updateCapabilities(caps: DeviceCapabilities)  {try! rustCall() {
 }
 }
     
-open func updateHealth(batteryPercent: UInt8, thermalState: ThermalState, bluetoothAudio: Bool, cameraHealthCode: String)  {try! rustCall() {
+open func updateHealth(batteryPercent: UInt8, thermalState: ThermalState, bluetoothAudio: Bool, cameraHealth: CameraHealth)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_luma_fn_method_lumamobileclient_update_health(
             self.uniffiCloneHandle(),
         FfiConverterUInt8.lower(batteryPercent),
         FfiConverterTypeThermalState_lower(thermalState),
         FfiConverterBool.lower(bluetoothAudio),
-        FfiConverterString.lower(cameraHealthCode),uniffiCallStatus
+        FfiConverterTypeCameraHealth_lower(cameraHealth),uniffiCallStatus
     )
 }
 }
@@ -1071,58 +1054,24 @@ public func FfiConverterTypeLumaMobileClient_lift(_ handle: UInt64) throws -> Lu
 public struct ClientConfig: Equatable, Hashable {
     /**
      * Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
-     * When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
      */
     public var deviceSeed: String
-    public var secretPath: String
-    public var pairedHostPath: String
     /**
-     * Directory storing `epoch_<epoch>.bin` spool files during `MODE_RECORD`.
-     * Empty defaults to a `spool` directory beside `paired_host_path`.
+     * App-private backup-excluded directory storing `paired_host.json`, `device_code.json`, and `spool/`.
      */
-    public var spoolDir: String
-    public var ramBudgetBytes: UInt64
-    /**
-     * Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()`; `"disabled"` disables relays.
-     */
-    public var irohRelayUrl: String
-    /**
-     * Bearer token for `iroh-relay`. Empty uses `default_relay_token()`.
-     */
-    public var irohRelayToken: String
-    /**
-     * Stateless `LUMAUDP2` UDP relay `ip:port` address. Empty uses `default_udp_relay_addr()`; `"disabled"` disables UDP relay.
-     */
-    public var udpRelayAddr: String
+    public var storageDir: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
          * Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
-         * When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
-         */deviceSeed: String, secretPath: String, pairedHostPath: String, 
+         */deviceSeed: String, 
         /**
-         * Directory storing `epoch_<epoch>.bin` spool files during `MODE_RECORD`.
-         * Empty defaults to a `spool` directory beside `paired_host_path`.
-         */spoolDir: String, ramBudgetBytes: UInt64, 
-        /**
-         * Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()`; `"disabled"` disables relays.
-         */irohRelayUrl: String, 
-        /**
-         * Bearer token for `iroh-relay`. Empty uses `default_relay_token()`.
-         */irohRelayToken: String, 
-        /**
-         * Stateless `LUMAUDP2` UDP relay `ip:port` address. Empty uses `default_udp_relay_addr()`; `"disabled"` disables UDP relay.
-         */udpRelayAddr: String) {
+         * App-private backup-excluded directory storing `paired_host.json`, `device_code.json`, and `spool/`.
+         */storageDir: String) {
         self.deviceSeed = deviceSeed
-        self.secretPath = secretPath
-        self.pairedHostPath = pairedHostPath
-        self.spoolDir = spoolDir
-        self.ramBudgetBytes = ramBudgetBytes
-        self.irohRelayUrl = irohRelayUrl
-        self.irohRelayToken = irohRelayToken
-        self.udpRelayAddr = udpRelayAddr
+        self.storageDir = storageDir
     }
 
     
@@ -1142,25 +1091,13 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
         return
             try ClientConfig(
                 deviceSeed: FfiConverterString.read(from: &buf), 
-                secretPath: FfiConverterString.read(from: &buf), 
-                pairedHostPath: FfiConverterString.read(from: &buf), 
-                spoolDir: FfiConverterString.read(from: &buf), 
-                ramBudgetBytes: FfiConverterUInt64.read(from: &buf), 
-                irohRelayUrl: FfiConverterString.read(from: &buf), 
-                irohRelayToken: FfiConverterString.read(from: &buf), 
-                udpRelayAddr: FfiConverterString.read(from: &buf)
+                storageDir: FfiConverterString.read(from: &buf)
         )
     }
 
     public static func write(_ value: ClientConfig, into buf: inout [UInt8]) {
         FfiConverterString.write(value.deviceSeed, into: &buf)
-        FfiConverterString.write(value.secretPath, into: &buf)
-        FfiConverterString.write(value.pairedHostPath, into: &buf)
-        FfiConverterString.write(value.spoolDir, into: &buf)
-        FfiConverterUInt64.write(value.ramBudgetBytes, into: &buf)
-        FfiConverterString.write(value.irohRelayUrl, into: &buf)
-        FfiConverterString.write(value.irohRelayToken, into: &buf)
-        FfiConverterString.write(value.udpRelayAddr, into: &buf)
+        FfiConverterString.write(value.storageDir, into: &buf)
     }
 }
 
@@ -1606,39 +1543,26 @@ public func FfiConverterTypeMediaSelection_lift(_ buf: RustBuffer) throws -> Med
 }
 
 
+/**
+ * Mobile-local telemetry polled by the mobile UI and post-stop drain loop via UniFFI.
+ */
 public struct TelemetrySnapshot: Equatable, Hashable {
-    public var mode: UInt8
-    public var epoch: UInt64
     public var actualFpsX10: UInt16
-    public var encodedFrames: UInt64
     public var bitrateBps: UInt32
     public var ramBufferBytes: UInt64
     public var unackedFrames: UInt32
     public var srttUs: UInt64
     public var pathKind: LinkPathKind
-    public var networkKind: MobileNetworkKind
-    public var batteryPercent: UInt8
-    public var bluetoothAudio: Bool
-    public var thermalState: ThermalState
-    public var cameraHealthCode: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(mode: UInt8, epoch: UInt64, actualFpsX10: UInt16, encodedFrames: UInt64, bitrateBps: UInt32, ramBufferBytes: UInt64, unackedFrames: UInt32, srttUs: UInt64, pathKind: LinkPathKind, networkKind: MobileNetworkKind, batteryPercent: UInt8, bluetoothAudio: Bool, thermalState: ThermalState, cameraHealthCode: String) {
-        self.mode = mode
-        self.epoch = epoch
+    public init(actualFpsX10: UInt16, bitrateBps: UInt32, ramBufferBytes: UInt64, unackedFrames: UInt32, srttUs: UInt64, pathKind: LinkPathKind) {
         self.actualFpsX10 = actualFpsX10
-        self.encodedFrames = encodedFrames
         self.bitrateBps = bitrateBps
         self.ramBufferBytes = ramBufferBytes
         self.unackedFrames = unackedFrames
         self.srttUs = srttUs
         self.pathKind = pathKind
-        self.networkKind = networkKind
-        self.batteryPercent = batteryPercent
-        self.bluetoothAudio = bluetoothAudio
-        self.thermalState = thermalState
-        self.cameraHealthCode = cameraHealthCode
     }
 
     
@@ -1657,38 +1581,22 @@ public struct FfiConverterTypeTelemetrySnapshot: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TelemetrySnapshot {
         return
             try TelemetrySnapshot(
-                mode: FfiConverterUInt8.read(from: &buf), 
-                epoch: FfiConverterUInt64.read(from: &buf), 
                 actualFpsX10: FfiConverterUInt16.read(from: &buf), 
-                encodedFrames: FfiConverterUInt64.read(from: &buf), 
                 bitrateBps: FfiConverterUInt32.read(from: &buf), 
                 ramBufferBytes: FfiConverterUInt64.read(from: &buf), 
                 unackedFrames: FfiConverterUInt32.read(from: &buf), 
                 srttUs: FfiConverterUInt64.read(from: &buf), 
-                pathKind: FfiConverterTypeLinkPathKind.read(from: &buf), 
-                networkKind: FfiConverterTypeMobileNetworkKind.read(from: &buf), 
-                batteryPercent: FfiConverterUInt8.read(from: &buf), 
-                bluetoothAudio: FfiConverterBool.read(from: &buf), 
-                thermalState: FfiConverterTypeThermalState.read(from: &buf), 
-                cameraHealthCode: FfiConverterString.read(from: &buf)
+                pathKind: FfiConverterTypeLinkPathKind.read(from: &buf)
         )
     }
 
     public static func write(_ value: TelemetrySnapshot, into buf: inout [UInt8]) {
-        FfiConverterUInt8.write(value.mode, into: &buf)
-        FfiConverterUInt64.write(value.epoch, into: &buf)
         FfiConverterUInt16.write(value.actualFpsX10, into: &buf)
-        FfiConverterUInt64.write(value.encodedFrames, into: &buf)
         FfiConverterUInt32.write(value.bitrateBps, into: &buf)
         FfiConverterUInt64.write(value.ramBufferBytes, into: &buf)
         FfiConverterUInt32.write(value.unackedFrames, into: &buf)
         FfiConverterUInt64.write(value.srttUs, into: &buf)
         FfiConverterTypeLinkPathKind.write(value.pathKind, into: &buf)
-        FfiConverterTypeMobileNetworkKind.write(value.networkKind, into: &buf)
-        FfiConverterUInt8.write(value.batteryPercent, into: &buf)
-        FfiConverterBool.write(value.bluetoothAudio, into: &buf)
-        FfiConverterTypeThermalState.write(value.thermalState, into: &buf)
-        FfiConverterString.write(value.cameraHealthCode, into: &buf)
     }
 }
 
@@ -1710,7 +1618,7 @@ public func FfiConverterTypeTelemetrySnapshot_lift(_ buf: RustBuffer) throws -> 
 
 public struct TrackBeginParams: Equatable, Hashable {
     public var mode: UInt8
-    public var epoch: UInt64
+    public var epoch: UInt32
     public var width: UInt16
     public var height: UInt16
     public var nominalFps: UInt16
@@ -1720,7 +1628,7 @@ public struct TrackBeginParams: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(mode: UInt8, epoch: UInt64, width: UInt16, height: UInt16, nominalFps: UInt16, bitrateBps: UInt32, rotation90: UInt8, mirrorH: Bool) {
+    public init(mode: UInt8, epoch: UInt32, width: UInt16, height: UInt16, nominalFps: UInt16, bitrateBps: UInt32, rotation90: UInt8, mirrorH: Bool) {
         self.mode = mode
         self.epoch = epoch
         self.width = width
@@ -1748,7 +1656,7 @@ public struct FfiConverterTypeTrackBeginParams: FfiConverterRustBuffer {
         return
             try TrackBeginParams(
                 mode: FfiConverterUInt8.read(from: &buf), 
-                epoch: FfiConverterUInt64.read(from: &buf), 
+                epoch: FfiConverterUInt32.read(from: &buf), 
                 width: FfiConverterUInt16.read(from: &buf), 
                 height: FfiConverterUInt16.read(from: &buf), 
                 nominalFps: FfiConverterUInt16.read(from: &buf), 
@@ -1760,7 +1668,7 @@ public struct FfiConverterTypeTrackBeginParams: FfiConverterRustBuffer {
 
     public static func write(_ value: TrackBeginParams, into buf: inout [UInt8]) {
         FfiConverterUInt8.write(value.mode, into: &buf)
-        FfiConverterUInt64.write(value.epoch, into: &buf)
+        FfiConverterUInt32.write(value.epoch, into: &buf)
         FfiConverterUInt16.write(value.width, into: &buf)
         FfiConverterUInt16.write(value.height, into: &buf)
         FfiConverterUInt16.write(value.nominalFps, into: &buf)
@@ -1862,6 +1770,93 @@ public func FfiConverterTypeAntibandingMode_lift(_ buf: RustBuffer) throws -> An
 #endif
 @Sendable public func FfiConverterTypeAntibandingMode_lower(_ value: AntibandingMode) -> RustBuffer {
     return FfiConverterTypeAntibandingMode.lower(value)
+}
+
+
+
+
+public enum CameraHealth: UInt8, Equatable, Hashable {
+    
+    case ok = 0
+    case permissionDenied = 1
+    case noProfile = 2
+    case configFailed = 3
+    case encoderError = 4
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension CameraHealth: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCameraHealth: FfiConverterRustBuffer {
+    typealias SwiftType = CameraHealth
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CameraHealth {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ok
+        
+        case 2: return .permissionDenied
+        
+        case 3: return .noProfile
+        
+        case 4: return .configFailed
+        
+        case 5: return .encoderError
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CameraHealth, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .ok:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .permissionDenied:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .noProfile:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .configFailed:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .encoderError:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCameraHealth_lift(_ buf: RustBuffer) throws -> CameraHealth {
+    return try FfiConverterTypeCameraHealth.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCameraHealth_lower(_ value: CameraHealth) -> RustBuffer {
+    return FfiConverterTypeCameraHealth.lower(value)
 }
 
 
@@ -2530,11 +2525,11 @@ public func FfiConverterTypeMobileConnState_lift(_ buf: RustBuffer) throws -> Mo
 
 public enum MobileEvent: Equatable, Hashable {
     
-    case deviceCodeUpdated(deviceCode: String, deviceCodeFormatted: String
+    case deviceCodeUpdated(deviceCode: String
     )
     case connectionChanged(state: MobileConnState, boundHostId: String, pathKind: LinkPathKind, srttUs: UInt64
     )
-    case setCaptureState(hwMode: UInt8, epoch: UInt64
+    case setCaptureState(hwMode: UInt8, epoch: UInt32
     )
     case setDynamicBitrate(bitrateBps: UInt32
     )
@@ -2544,17 +2539,15 @@ public enum MobileEvent: Equatable, Hashable {
     )
     case triggerPointFocus(normXX10000: UInt16, normYX10000: UInt16
     )
-    case requestKeyframe(epoch: UInt64
-    )
+    case requestKeyframe
     case bindRequestReceived(requestId: UInt64, hostName: String, timeoutSec: UInt32
     )
-    case bindRequestCancelled(requestId: UInt64, reason: String
+    case bindRequestCancelled(requestId: UInt64
     )
-    case unpaired(reason: String
+    case unpaired
+    case storageFull(epoch: UInt32
     )
-    case storageFull(epoch: UInt64
-    )
-    case protocolVersionMismatch(mobileVersion: UInt16, hostVersion: UInt16, reason: String
+    case protocolVersionMismatch(reason: String
     )
 
 
@@ -2577,13 +2570,13 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .deviceCodeUpdated(deviceCode: try FfiConverterString.read(from: &buf), deviceCodeFormatted: try FfiConverterString.read(from: &buf)
+        case 1: return .deviceCodeUpdated(deviceCode: try FfiConverterString.read(from: &buf)
         )
         
         case 2: return .connectionChanged(state: try FfiConverterTypeMobileConnState.read(from: &buf), boundHostId: try FfiConverterString.read(from: &buf), pathKind: try FfiConverterTypeLinkPathKind.read(from: &buf), srttUs: try FfiConverterUInt64.read(from: &buf)
         )
         
-        case 3: return .setCaptureState(hwMode: try FfiConverterUInt8.read(from: &buf), epoch: try FfiConverterUInt64.read(from: &buf)
+        case 3: return .setCaptureState(hwMode: try FfiConverterUInt8.read(from: &buf), epoch: try FfiConverterUInt32.read(from: &buf)
         )
         
         case 4: return .setDynamicBitrate(bitrateBps: try FfiConverterUInt32.read(from: &buf)
@@ -2598,22 +2591,20 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         case 7: return .triggerPointFocus(normXX10000: try FfiConverterUInt16.read(from: &buf), normYX10000: try FfiConverterUInt16.read(from: &buf)
         )
         
-        case 8: return .requestKeyframe(epoch: try FfiConverterUInt64.read(from: &buf)
-        )
+        case 8: return .requestKeyframe
         
         case 9: return .bindRequestReceived(requestId: try FfiConverterUInt64.read(from: &buf), hostName: try FfiConverterString.read(from: &buf), timeoutSec: try FfiConverterUInt32.read(from: &buf)
         )
         
-        case 10: return .bindRequestCancelled(requestId: try FfiConverterUInt64.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
+        case 10: return .bindRequestCancelled(requestId: try FfiConverterUInt64.read(from: &buf)
         )
         
-        case 11: return .unpaired(reason: try FfiConverterString.read(from: &buf)
+        case 11: return .unpaired
+        
+        case 12: return .storageFull(epoch: try FfiConverterUInt32.read(from: &buf)
         )
         
-        case 12: return .storageFull(epoch: try FfiConverterUInt64.read(from: &buf)
-        )
-        
-        case 13: return .protocolVersionMismatch(mobileVersion: try FfiConverterUInt16.read(from: &buf), hostVersion: try FfiConverterUInt16.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
+        case 13: return .protocolVersionMismatch(reason: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -2624,10 +2615,9 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .deviceCodeUpdated(deviceCode,deviceCodeFormatted):
+        case let .deviceCodeUpdated(deviceCode):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(deviceCode, into: &buf)
-            FfiConverterString.write(deviceCodeFormatted, into: &buf)
             
         
         case let .connectionChanged(state,boundHostId,pathKind,srttUs):
@@ -2641,7 +2631,7 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         case let .setCaptureState(hwMode,epoch):
             writeInt(&buf, Int32(3))
             FfiConverterUInt8.write(hwMode, into: &buf)
-            FfiConverterUInt64.write(epoch, into: &buf)
+            FfiConverterUInt32.write(epoch, into: &buf)
             
         
         case let .setDynamicBitrate(bitrateBps):
@@ -2665,10 +2655,9 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
             FfiConverterUInt16.write(normYX10000, into: &buf)
             
         
-        case let .requestKeyframe(epoch):
+        case .requestKeyframe:
             writeInt(&buf, Int32(8))
-            FfiConverterUInt64.write(epoch, into: &buf)
-            
+        
         
         case let .bindRequestReceived(requestId,hostName,timeoutSec):
             writeInt(&buf, Int32(9))
@@ -2677,26 +2666,22 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
             FfiConverterUInt32.write(timeoutSec, into: &buf)
             
         
-        case let .bindRequestCancelled(requestId,reason):
+        case let .bindRequestCancelled(requestId):
             writeInt(&buf, Int32(10))
             FfiConverterUInt64.write(requestId, into: &buf)
-            FfiConverterString.write(reason, into: &buf)
             
         
-        case let .unpaired(reason):
+        case .unpaired:
             writeInt(&buf, Int32(11))
-            FfiConverterString.write(reason, into: &buf)
-            
+        
         
         case let .storageFull(epoch):
             writeInt(&buf, Int32(12))
-            FfiConverterUInt64.write(epoch, into: &buf)
+            FfiConverterUInt32.write(epoch, into: &buf)
             
         
-        case let .protocolVersionMismatch(mobileVersion,hostVersion,reason):
+        case let .protocolVersionMismatch(reason):
             writeInt(&buf, Int32(13))
-            FfiConverterUInt16.write(mobileVersion, into: &buf)
-            FfiConverterUInt16.write(hostVersion, into: &buf)
             FfiConverterString.write(reason, into: &buf)
             
         }
@@ -3331,9 +3316,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_method_lumamobileclient_device_code() != 32358) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_device_code_formatted() != 36815) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_luma_checksum_method_lumamobileclient_disconnect() != 6764) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3376,7 +3358,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_luma_checksum_method_lumamobileclient_update_capabilities() != 46596) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_luma_checksum_method_lumamobileclient_update_health() != 19639) {
+    if (uniffi_luma_checksum_method_lumamobileclient_update_health() != 57885) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_update_track_color_spec() != 6534) {

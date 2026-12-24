@@ -147,7 +147,7 @@ mod tests {
                 width: 1440,
                 height: 1080,
                 nominal_fps: 120,
-                flags: LtpFrameHeader::build_flags(true, true, true, Rotation90::Deg90, 2, false),
+                flags: LtpFrameHeader::build_flags(true, true, true, Rotation90::Deg90, 2),
                 color_spec: spec.to_u8(),
                 reserved: 0,
             };
@@ -335,20 +335,16 @@ mod tests {
         let mc = MasterClock::new();
         mc.update_sample(
             &ClockPong {
-                seq: 1,
                 t1_mono_us: 1_000_000,
-                t2_host_utc_us: 10_050_000,
-                t3_host_utc_us: 10_050_100,
+                host_utc_us: 10_050_000,
             },
             1_100_000,
         );
         let mono = crate::clock::clock_mono_us();
         mc.update_sample(
             &ClockPong {
-                seq: 2,
                 t1_mono_us: mono - 2_000,
-                t2_host_utc_us: 1_000_000_000 + mono - 1_000,
-                t3_host_utc_us: 1_000_000_000 + mono - 900,
+                host_utc_us: 1_000_000_000 + mono - 1_000,
             },
             mono,
         );
@@ -402,16 +398,11 @@ mod tests {
 
         let client_cfg = crate::protocol::ClientConfig {
             device_seed: String::new(),
-            secret_path: tmp_dir.join("secret.txt").to_string_lossy().into_owned(),
-            paired_host_path: tmp_dir.join("paired.json").to_string_lossy().into_owned(),
-            spool_dir: tmp_dir.join("spool").to_string_lossy().into_owned(),
-            ram_budget_bytes: 16 * 1024 * 1024,
-            iroh_relay_url: "disabled".to_string(),
-            iroh_relay_token: String::new(),
-            udp_relay_addr: "disabled".to_string(),
+            storage_dir: tmp_dir.to_string_lossy().into_owned(),
         };
-        let client = crate::mobile_client::LumaMobileClient::new(
+        let client = crate::mobile_client::LumaMobileClient::new_with_test_opts(
             client_cfg,
+            crate::mobile_client::MobileTestOptions::loopback(),
             Box::new(CbProxy(Arc::clone(&cb))),
         )
         .expect("mobile client");
@@ -586,7 +577,6 @@ mod tests {
                         device_id,
                         frame_id: idx,
                         gop_idr_frame_id: gop_idr,
-                        pts_us: (idx as i64) * 16_666,
                         capture_utc_us: 1_700_000_000_000_000 + (idx as i64) * 16_666,
                         flags,
                         annexb_bytes: bytes::Bytes::copy_from_slice(bytes),

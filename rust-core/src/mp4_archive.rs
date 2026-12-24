@@ -23,7 +23,7 @@ use crate::protocol::{
 pub struct ArchiveSampleMeta {
     pub frame_id: u32,
     pub flags: u32,
-    pub pts_us: i64,
+    pub capture_utc_us: i64,
 }
 
 pub struct ArchiveResult {
@@ -248,7 +248,9 @@ where
         read_annexb(idx, &mut scratch_annexb)?;
         let _ = annexb_to_hvc1_sample_into(&scratch_annexb, &mut scratch_hvc1);
         let duration = if idx + 1 < metas.len() {
-            let delta = metas[idx + 1].pts_us.saturating_sub(s.pts_us);
+            let delta = metas[idx + 1]
+                .capture_utc_us
+                .saturating_sub(s.capture_utc_us);
             if delta > 0 && delta <= u32::MAX as i64 {
                 delta as u32
             } else {

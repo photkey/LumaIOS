@@ -7,7 +7,7 @@ import LumaCore
 
 private struct ActiveTrackKey: Equatable {
     let mode: UInt8
-    let epoch: UInt64
+    let epoch: UInt32
     let width: UInt16
     let height: UInt16
     let nominalFps: UInt16
@@ -36,7 +36,7 @@ final class CaptureEngine: NSObject,
     private var currentHeight: Int32 = 0
     private var currentFps: Int32 = 0
     private var desiredMode: CaptureMode = .standby
-    private var desiredEpoch: UInt64 = 1
+    private var desiredEpoch: UInt32 = 1
     private var desiredEmitTrack: Bool = false
     private var cachedCapabilities: DeviceCapabilities
     private var primaryLensId: String
@@ -64,8 +64,9 @@ final class CaptureEngine: NSObject,
 
     private let healthLock = NSLock()
     private var healthCode: String = "ok"
+    private var lastReportedHealth: CameraHealth = .ok
     private var recordingPipelineActive: Bool = false
-    private let onHealthChanged: @Sendable (String) -> Void
+    private let onHealthChanged: @Sendable (CameraHealth) -> Void
 
     private var notificationTokens: [NSObjectProtocol] = []
 
@@ -73,7 +74,7 @@ final class CaptureEngine: NSObject,
         client: LumaMobileClient,
         bluetoothAudio: Bool,
         onCapabilitiesRefreshed: @escaping @Sendable (DeviceCapabilities) -> Void,
-        onHealthChanged: @escaping @Sendable (String) -> Void = { _ in }
+        onHealthChanged: @escaping @Sendable (CameraHealth) -> Void = { _ in }
     ) {
         self.client = client
         self.onCapabilitiesRefreshed = onCapabilitiesRefreshed
@@ -99,6 +100,20 @@ final class CaptureEngine: NSObject,
         healthLock.lock()
         defer { healthLock.unlock() }
         return healthCode
+    }
+
+    var currentCameraHealth: CameraHealth {
+        Self.mapCameraHealth(currentHealthCode)
+    }
+
+    static func mapCameraHealth(_ code: String) -> CameraHealth {
+        switch classifyIosCameraHealthCode(code) {
+        case .ok: .ok
+        case .permissionDenied: .permissionDenied
+        case .noProfile: .noProfile
+        case .configFailed: .configFailed
+        case .encoderError: .encoderError
+        }
     }
 
     var isRecordingPipelineActive: Bool {
@@ -151,7 +166,7 @@ final class CaptureEngine: NSObject,
         }
     }
 
-    func applyTarget(mode: CaptureMode, epoch: UInt64, emitTrackToHost: Bool) {
+    func applyTarget(mode: CaptureMode, epoch: UInt32, emitTrackToHost: Bool) {
         configQueue.async { [weak self] in
             guard let self else { return }
             self.desiredMode = mode
@@ -649,7 +664,7 @@ final class CaptureEngine: NSObject,
         device targetDevice: AVCaptureDevice,
         profile: MediaProfile,
         mode: CaptureMode,
-        epoch: UInt64,
+        epoch: UInt32,
         bitrateBps: Int32,
         selection: MediaSelection,
         emitTrack: Bool,
@@ -1506,12 +1521,17 @@ final class CaptureEngine: NSObject,
     }
 
     private func setHealthCode(_ code: String) {
+        let mapped = Self.mapCameraHealth(code)
+        var notify: CameraHealth?
         healthLock.lock()
-        let changed = (healthCode != code)
         healthCode = code
+        if lastReportedHealth != mapped {
+            lastReportedHealth = mapped
+            notify = mapped
+        }
         healthLock.unlock()
-        if changed {
-            onHealthChanged(code)
+        if let notify {
+            onHealthChanged(notify)
         }
     }
 

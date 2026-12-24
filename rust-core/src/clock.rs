@@ -6,11 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CLOCK_PING_TAG: u8 = 0x10;
 pub const CLOCK_PONG_TAG: u8 = 0x11;
 
-/// 13-byte QUIC Datagram ping sent by mobile client: `[0x10][seq: u32 LE][t1_mono_us: i64 LE]`.
-pub const CLOCK_PING_LEN: usize = 13;
-/// 29-byte QUIC Datagram pong returned immediately by desktop host:
-/// `[0x11][seq: u32 LE][t1_mono_us: i64 LE][t2_host_utc_us: i64 LE][t3_host_utc_us: i64 LE]`.
-pub const CLOCK_PONG_LEN: usize = 29;
+/// 9-byte QUIC Datagram ping sent by mobile client: `[0x10][t1_mono_us: i64 LE]`.
+pub const CLOCK_PING_LEN: usize = 9;
+/// 17-byte QUIC Datagram pong returned immediately by desktop host:
+/// `[0x11][t1_mono_us: i64 LE][host_utc_us: i64 LE]`.
+pub const CLOCK_PONG_LEN: usize = 17;
 
 /// Process-anchored monotonic host reference timeline in microseconds.
 ///
@@ -86,7 +86,6 @@ pub fn clock_mono_us() -> i64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockPing {
-    pub seq: u32,
     pub t1_mono_us: i64,
 }
 
@@ -94,8 +93,7 @@ impl ClockPing {
     pub fn encode(&self) -> [u8; CLOCK_PING_LEN] {
         let mut out = [0u8; CLOCK_PING_LEN];
         out[0] = CLOCK_PING_TAG;
-        out[1..5].copy_from_slice(&self.seq.to_le_bytes());
-        out[5..13].copy_from_slice(&self.t1_mono_us.to_le_bytes());
+        out[1..9].copy_from_slice(&self.t1_mono_us.to_le_bytes());
         out
     }
 
@@ -104,9 +102,8 @@ impl ClockPing {
             return None;
         }
         Some(Self {
-            seq: u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]),
             t1_mono_us: i64::from_le_bytes([
-                bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
+                bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
             ]),
         })
     }
@@ -114,20 +111,16 @@ impl ClockPing {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockPong {
-    pub seq: u32,
     pub t1_mono_us: i64,
-    pub t2_host_utc_us: i64,
-    pub t3_host_utc_us: i64,
+    pub host_utc_us: i64,
 }
 
 impl ClockPong {
     pub fn encode(&self) -> [u8; CLOCK_PONG_LEN] {
         let mut out = [0u8; CLOCK_PONG_LEN];
         out[0] = CLOCK_PONG_TAG;
-        out[1..5].copy_from_slice(&self.seq.to_le_bytes());
-        out[5..13].copy_from_slice(&self.t1_mono_us.to_le_bytes());
-        out[13..21].copy_from_slice(&self.t2_host_utc_us.to_le_bytes());
-        out[21..29].copy_from_slice(&self.t3_host_utc_us.to_le_bytes());
+        out[1..9].copy_from_slice(&self.t1_mono_us.to_le_bytes());
+        out[9..17].copy_from_slice(&self.host_utc_us.to_le_bytes());
         out
     }
 
@@ -136,17 +129,12 @@ impl ClockPong {
             return None;
         }
         Some(Self {
-            seq: u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]),
             t1_mono_us: i64::from_le_bytes([
-                bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
+                bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
             ]),
-            t2_host_utc_us: i64::from_le_bytes([
-                bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
-                bytes[20],
-            ]),
-            t3_host_utc_us: i64::from_le_bytes([
-                bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27],
-                bytes[28],
+            host_utc_us: i64::from_le_bytes([
+                bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+                bytes[16],
             ]),
         })
     }
@@ -216,21 +204,19 @@ impl MasterClock {
     }
 
     /// Feeds a completed `ClockPong` with client receive time `t4_mono_us`.
-    /// Computes `offset_us = ((t2 - t1) + (t3 - t4)) / 2`, replaces immediately on disjoint
-    /// causal intervals (sleep wake / host restart), and otherwise keeps the minimum-uncertainty
-    /// anchor aged at `50 ppm`.
+    /// Computes `offset_us = ((host_utc_us - t1) + (host_utc_us - t4)) / 2`, replaces immediately
+    /// on disjoint causal intervals (sleep wake / host restart), and otherwise keeps the
+    /// minimum-uncertainty anchor aged at `50 ppm`.
     pub fn update_sample(&self, pong: &ClockPong, t4_mono_us: i64) -> (i64, i64) {
         let t1 = i128::from(pong.t1_mono_us);
-        let t2 = i128::from(pong.t2_host_utc_us);
-        let t3 = i128::from(pong.t3_host_utc_us);
+        let h = i128::from(pong.host_utc_us);
         let t4 = i128::from(t4_mono_us);
-        let raw_rtt = (t4 - t1) - (t3 - t2);
-        if t4 < t1 || t3 < t2 || raw_rtt < 0 {
+        if t4 < t1 {
             return (self.offset_us(), self.best_rtt_us() as i64);
         }
-        let rtt_us = raw_rtt.min(i128::from(i64::MAX)) as i64;
+        let rtt_us = (t4 - t1).min(i128::from(i64::MAX)) as i64;
         let offset_us =
-            (((t2 - t1) + (t3 - t4)) / 2).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            (((h - t1) + (h - t4)) / 2).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         let new_unc = rtt_us / 2;
 
         let mut guard = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,36 +277,31 @@ mod tests {
     #[test]
     fn clock_ping_pong_wire_roundtrip() {
         let ping = ClockPing {
-            seq: 42,
             t1_mono_us: 123_456_789,
         };
         let encoded_ping = ping.encode();
-        assert_eq!(encoded_ping.len(), 13);
+        assert_eq!(encoded_ping.len(), 9);
         assert_eq!(encoded_ping[0], 0x10);
         assert_eq!(ClockPing::decode(&encoded_ping), Some(ping));
-        assert!(ClockPing::decode(&[0x11; 13]).is_none());
+        assert!(ClockPing::decode(&[0x11; 9]).is_none());
 
         let pong = ClockPong {
-            seq: 42,
             t1_mono_us: 123_456_789,
-            t2_host_utc_us: 1_700_000_000_010,
-            t3_host_utc_us: 1_700_000_000_020,
+            host_utc_us: 1_700_000_000_010,
         };
         let encoded_pong = pong.encode();
-        assert_eq!(encoded_pong.len(), 29);
+        assert_eq!(encoded_pong.len(), 17);
         assert_eq!(encoded_pong[0], 0x11);
         assert_eq!(ClockPong::decode(&encoded_pong), Some(pong));
-        assert!(ClockPong::decode(&[0x10; 29]).is_none());
+        assert!(ClockPong::decode(&[0x10; 17]).is_none());
     }
 
     #[test]
     fn update_sample_survives_extreme_timestamps_without_overflow() {
         let clock = MasterClock::new();
         let pong = ClockPong {
-            seq: 1,
             t1_mono_us: i64::MIN,
-            t2_host_utc_us: i64::MAX,
-            t3_host_utc_us: i64::MAX,
+            host_utc_us: i64::MAX,
         };
         let (offset, rtt) = clock.update_sample(&pong, i64::MAX);
         assert_eq!(rtt, i64::MAX);
@@ -331,10 +312,8 @@ mod tests {
     fn seed_from_host_utc_and_reset_filter_serialize_with_update_sample() {
         let clock = MasterClock::new();
         let pong = ClockPong {
-            seq: 1,
             t1_mono_us: 1_000,
-            t2_host_utc_us: 101_000,
-            t3_host_utc_us: 101_000,
+            host_utc_us: 101_000,
         };
         let (synced_offset, rtt) = clock.update_sample(&pong, 1_100);
         assert_eq!(rtt, 100);
@@ -354,30 +333,17 @@ mod tests {
     fn master_clock_rejects_non_causal_negative_rtt() {
         let clock = MasterClock::new();
         let good = ClockPong {
-            seq: 1,
             t1_mono_us: 1_000,
-            t2_host_utc_us: 101_000,
-            t3_host_utc_us: 101_000,
+            host_utc_us: 101_000,
         };
         let (off0, rtt0) = clock.update_sample(&good, 1_200);
         assert_eq!(rtt0, 200);
         assert_eq!(off0, 99_900);
 
-        // Negative RTT ((t4 - t1) = 100 < (t3 - t2) = 500) must be dropped without polluting window.
-        let neg_rtt = ClockPong {
-            seq: 2,
-            t1_mono_us: 2_000,
-            t2_host_utc_us: 102_000,
-            t3_host_utc_us: 102_500,
-        };
-        assert_eq!(clock.update_sample(&neg_rtt, 2_100), (off0, rtt0));
-
-        // Non-causal t4 < t1 must also be rejected.
+        // Non-causal t4 < t1 must be rejected without polluting anchor.
         let reversed = ClockPong {
-            seq: 3,
             t1_mono_us: 5_000,
-            t2_host_utc_us: 105_000,
-            t3_host_utc_us: 105_000,
+            host_utc_us: 105_000,
         };
         assert_eq!(clock.update_sample(&reversed, 4_000), (off0, rtt0));
         assert_eq!(clock.offset_us(), off0);
@@ -399,12 +365,10 @@ mod tests {
         let t1 = 10_000_000i64;
         let (off, rtt) = mc.update_sample(
             &ClockPong {
-                seq: 1,
                 t1_mono_us: t1,
-                t2_host_utc_us: t1 + true_off + 800,
-                t3_host_utc_us: t1 + true_off + 900,
+                host_utc_us: t1 + true_off + 800,
             },
-            t1 + 1_700,
+            t1 + 1_600,
         );
         assert_eq!(rtt, 1_600);
         assert_eq!(off, true_off);
@@ -413,15 +377,12 @@ mod tests {
         //    must NOT evict the clean pre-record anchor.
         for sec in 1..=180i64 {
             let s_t1 = t1 + sec * 1_000_000;
-            let s_t2 = s_t1 + true_off + 34_000;
-            let s_t3 = s_t2 + 100;
-            let s_t4 = s_t1 + 35_100; // RTT = 35_000us, skewed offset = true_off + 16_500
+            let s_host = s_t1 + true_off + 34_000;
+            let s_t4 = s_t1 + 35_000; // RTT = 35_000us, skewed offset = true_off + 16_500
             let (cur_off, cur_rtt) = mc.update_sample(
                 &ClockPong {
-                    seq: (sec + 1) as u32,
                     t1_mono_us: s_t1,
-                    t2_host_utc_us: s_t2,
-                    t3_host_utc_us: s_t3,
+                    host_utc_us: s_host,
                 },
                 s_t4,
             );
@@ -434,12 +395,10 @@ mod tests {
         let late_t1 = t1 + 600_000_000;
         let (aged_off, aged_rtt) = mc.update_sample(
             &ClockPong {
-                seq: 200,
                 t1_mono_us: late_t1,
-                t2_host_utc_us: late_t1 + true_off + 34_000,
-                t3_host_utc_us: late_t1 + true_off + 34_100,
+                host_utc_us: late_t1 + true_off + 34_000,
             },
-            late_t1 + 35_100,
+            late_t1 + 35_000,
         );
         assert_eq!(aged_rtt, 35_000);
         assert!((aged_off - true_off).abs() <= aged_rtt / 2);
@@ -450,12 +409,10 @@ mod tests {
         let wake_t1 = late_t1 + 5_000_000;
         let (re_off, re_rtt) = mc.update_sample(
             &ClockPong {
-                seq: 201,
                 t1_mono_us: wake_t1,
-                t2_host_utc_us: wake_t1 + jumped_off + 25_000,
-                t3_host_utc_us: wake_t1 + jumped_off + 25_100,
+                host_utc_us: wake_t1 + jumped_off + 25_000,
             },
-            wake_t1 + 50_100, // RTT = 50_000us > 35_000us
+            wake_t1 + 50_000, // RTT = 50_000us > 35_000us
         );
         assert_eq!(re_off, jumped_off);
         assert_eq!(re_rtt, 50_000);
@@ -466,20 +423,16 @@ mod tests {
         let base_t1 = 100_000_000i64;
         mc.update_sample(
             &ClockPong {
-                seq: 300,
                 t1_mono_us: base_t1,
-                t2_host_utc_us: base_t1 + true_off + 1_000,
-                t3_host_utc_us: base_t1 + true_off + 1_000,
+                host_utc_us: base_t1 + true_off + 1_000,
             },
             base_t1 + 2_000,
         );
         let restarted_off = true_off + 25_000;
         let (restart_off, restart_rtt) = mc.update_sample(
             &ClockPong {
-                seq: 301,
                 t1_mono_us: base_t1 + 1_000_000,
-                t2_host_utc_us: base_t1 + 1_000_000 + restarted_off + 20_000,
-                t3_host_utc_us: base_t1 + 1_000_000 + restarted_off + 20_000,
+                host_utc_us: base_t1 + 1_000_000 + restarted_off + 20_000,
             },
             base_t1 + 1_040_000,
         );

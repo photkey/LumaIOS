@@ -34,7 +34,7 @@ final class LumaController {
 
     var activeCaptureMode: CaptureMode = .standby
     @ObservationIgnored private var hostRequestedMode: CaptureMode = .standby
-    @ObservationIgnored private var epoch: UInt64 = 1
+    @ObservationIgnored private var epoch: UInt32 = 1
     var actualFpsX10: UInt16 = 0
     var nominalFps: Int32 = 0
     var bitrateBps: UInt32 = 0
@@ -54,7 +54,9 @@ final class LumaController {
 
     var isPaired: Bool = false
     var deviceCode: String = ""
-    var deviceCodeFormatted: String = ""
+    var deviceCodeFormatted: String {
+        formatDeviceCodeDisplay(deviceCode)
+    }
     var copiedFeedback: Bool = false
     var pendingBindRequest: PendingBindRequestUi?
     var statusMessage: String = ""
@@ -126,11 +128,11 @@ final class LumaController {
                         self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: refreshedCaps)
                     }
                 },
-                onHealthChanged: { [weak self] nextHealthCode in
+                onHealthChanged: { [weak self] nextHealth in
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
                             guard let self else { return }
-                            self.pushHealthToClient(healthCode: nextHealthCode)
+                            self.pushHealthToClient(health: nextHealth)
                         }
                     }
                 }
@@ -159,7 +161,6 @@ final class LumaController {
             self.isPaired = paired
             self.connState = paired ? .idle : .unpaired
             self.deviceCode = mobileClient.deviceCode()
-            self.deviceCodeFormatted = mobileClient.deviceCodeFormatted()
 
             Task.detached(priority: .userInitiated) { [weak self] in
                 do {
@@ -431,9 +432,8 @@ final class LumaController {
 
     private func handleMobileEvent(_ event: MobileEvent) {
         switch event {
-        case let .deviceCodeUpdated(deviceCode, deviceCodeFormatted):
+        case let .deviceCodeUpdated(deviceCode):
             self.deviceCode = deviceCode
-            self.deviceCodeFormatted = deviceCodeFormatted
 
         case let .connectionChanged(state, nextHostId, path, rtt):
             let phase: IosConnectionPhase
@@ -525,7 +525,7 @@ final class LumaController {
                 timeoutSec: timeoutSec
             )
 
-        case let .bindRequestCancelled(requestId, _):
+        case let .bindRequestCancelled(requestId):
             clearBindCountdown(requestId: requestId)
 
         case .unpaired:
@@ -545,7 +545,7 @@ final class LumaController {
             syncTelemetryLoop()
             statusMessage = "存储空间不足 (<512MB)，已自动切回待命"
 
-        case let .protocolVersionMismatch(_, _, reason):
+        case let .protocolVersionMismatch(reason):
             hostRequestedMode = .standby
             postStopDraining = false
             statusMessage = reason
@@ -668,14 +668,14 @@ final class LumaController {
         syncTelemetryLoop()
     }
 
-    private func pushHealthToClient(healthCode: String? = nil) {
+    private func pushHealthToClient(health: CameraHealth? = nil) {
         guard let client else { return }
-        let code = healthCode ?? captureEngine?.currentHealthCode ?? "ok"
+        let resolved = health ?? captureEngine?.currentCameraHealth ?? .ok
         client.updateHealth(
             batteryPercent: batteryPercent,
             thermalState: thermalState,
             bluetoothAudio: bluetoothAudio,
-            cameraHealthCode: code
+            cameraHealth: resolved
         )
     }
 
@@ -874,18 +874,9 @@ final class LumaController {
         resourceValues.isExcludedFromBackup = true
         try? lumaDir.setResourceValues(resourceValues)
 
-        let spoolDir = lumaDir.appendingPathComponent("spool", isDirectory: true)
-        try? fm.createDirectory(at: spoolDir, withIntermediateDirectories: true)
-
         return ClientConfig(
             deviceSeed: resolveDeviceSeed(fallbackDir: lumaDir),
-            secretPath: lumaDir.appendingPathComponent("iroh_secret").path,
-            pairedHostPath: lumaDir.appendingPathComponent("paired_host.json").path,
-            spoolDir: spoolDir.path,
-            ramBudgetBytes: 16 * 1024 * 1024,
-            irohRelayUrl: "",
-            irohRelayToken: "",
-            udpRelayAddr: ""
+            storageDir: lumaDir.path
         )
     }
 

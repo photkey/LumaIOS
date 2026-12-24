@@ -359,3 +359,28 @@ func formatIosQueueText(
     }
     return "\(unackedFrames) 帧 · \(ramMb) / \(capMb) MB"
 }
+
+func formatDeviceCodeDisplay(_ raw: String) -> String {
+    let digits = Array(raw.unicodeScalars.filter { $0.value >= 48 && $0.value <= 57 })
+    let clean = String(String.UnicodeScalarView(digits))
+    guard digits.count == 12 else { return clean }
+    let i4 = clean.index(clean.startIndex, offsetBy: 4)
+    let i8 = clean.index(i4, offsetBy: 4)
+    return "\(clean[..<i4]) \(clean[i4..<i8]) \(clean[i8...])"
+}
+
+enum IosCameraHealthKind: UInt8, Equatable, Sendable {
+    case ok = 0
+    case permissionDenied = 1
+    case noProfile = 2
+    case configFailed = 3
+    case encoderError = 4
+}
+
+func classifyIosCameraHealthCode(_ code: String) -> IosCameraHealthKind {
+    if code.isEmpty || code == "ok" { return .ok }
+    if code == "camera_permission_denied" { return .permissionDenied }
+    if code == "no_camera_profile" { return .noProfile }
+    if code.hasPrefix("encoder_") || code.hasPrefix("vt_encode_error_") { return .encoderError }
+    return .configFailed
+}

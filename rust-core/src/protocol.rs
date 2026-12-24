@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Single unified LTP v2 QUIC ALPN and DNS-SD service name.
 pub const ALPN_LTP_V2: &[u8] = b"luma/v2";
-pub const LTP_PROTOCOL_VERSION: u16 = 5;
+pub const LTP_PROTOCOL_VERSION: u16 = 6;
 pub const LUMA_MDNS_SERVICE_NAME: &str = "luma1";
 
 /// Default desktop LAN UDP port and stateless `LUMAUDP2` relay port.
@@ -178,7 +178,6 @@ pub const LTP_FLAG_ROTATION_SHIFT: u8 = 3;
 pub const LTP_FLAG_ROTATION_MASK: u8 = 0b0001_1000;
 pub const LTP_FLAG_TID_SHIFT: u8 = 5;
 pub const LTP_FLAG_TID_MASK: u8 = 0b0110_0000;
-pub const LTP_FLAG_BACKFILL: u8 = 1 << 7;
 
 pub const LTP_FRAME_HEADER_LEN: usize = 32;
 
@@ -212,11 +211,6 @@ impl LtpFrameHeader {
     #[inline]
     pub const fn is_mode_record(&self) -> bool {
         (self.flags & LTP_FLAG_MODE_RECORD) != 0
-    }
-
-    #[inline]
-    pub const fn is_backfill(&self) -> bool {
-        (self.flags & LTP_FLAG_BACKFILL) != 0
     }
 
     #[inline]
@@ -254,7 +248,6 @@ impl LtpFrameHeader {
         mode_record: bool,
         rotation_90: Rotation90,
         tid: u8,
-        backfill: bool,
     ) -> u8 {
         let mut f = 0u8;
         if is_irap {
@@ -269,20 +262,7 @@ impl LtpFrameHeader {
         f |= (rotation_90.as_u8() & 0x03) << LTP_FLAG_ROTATION_SHIFT;
         let clamped_tid = if tid > 3 { 3 } else { tid };
         f |= (clamped_tid & 0x03) << LTP_FLAG_TID_SHIFT;
-        if backfill {
-            f |= LTP_FLAG_BACKFILL;
-        }
         f
-    }
-
-    #[inline]
-    pub fn with_backfill(mut self, backfill: bool) -> Self {
-        if backfill {
-            self.flags |= LTP_FLAG_BACKFILL;
-        } else {
-            self.flags &= !LTP_FLAG_BACKFILL;
-        }
-        self
     }
 
     #[inline]
@@ -627,6 +607,28 @@ impl LumaRoutingMode {
     }
 }
 
+/// Shared relay and routing policy carried across pairing, handshake, and runtime updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportPolicy {
+    pub iroh_relay_mode: IrohRelayMode,
+    pub custom_iroh_relay_urls: Vec<String>,
+    pub iroh_relay_token: String,
+    pub udp_relay_addr: String,
+    pub routing_mode: LumaRoutingMode,
+}
+
+impl Default for TransportPolicy {
+    fn default() -> Self {
+        Self {
+            iroh_relay_mode: IrohRelayMode::Default,
+            custom_iroh_relay_urls: Vec::new(),
+            iroh_relay_token: crate::crypto::default_relay_token(),
+            udp_relay_addr: crate::crypto::default_udp_relay_addr(),
+            routing_mode: LumaRoutingMode::Auto,
+        }
+    }
+}
+
 #[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,6 +779,33 @@ pub enum ThermalState {
     Nominal,
     Warm,
     Hot,
+}
+
+#[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraHealth {
+    #[default]
+    Ok = 0,
+    PermissionDenied = 1,
+    NoProfile = 2,
+    ConfigFailed = 3,
+    EncoderError = 4,
+}
+
+impl CameraHealth {
+    #[inline]
+    #[must_use]
+    pub const fn alert_label(self) -> Option<&'static str> {
+        match self {
+            Self::Ok => None,
+            Self::PermissionDenied => Some("无相机权限"),
+            Self::NoProfile => Some("无可用档位"),
+            Self::ConfigFailed => Some("相机异常"),
+            Self::EncoderError => Some("编码异常"),
+        }
+    }
 }
 
 #[cfg_attr(feature = "mobile", derive(uniffi::Record))]
@@ -1014,50 +1043,44 @@ impl DeviceCapabilities {
     }
 }
 
+/// Mobile-local telemetry polled by the mobile UI and post-stop drain loop via UniFFI.
 #[cfg_attr(feature = "mobile", derive(uniffi::Record))]
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TelemetrySnapshot {
-    pub mode: u8,
-    pub epoch: u64,
     pub actual_fps_x10: u16,
-    pub encoded_frames: u64,
     pub bitrate_bps: u32,
     pub ram_buffer_bytes: u64,
     pub unacked_frames: u32,
     pub srtt_us: u64,
     pub path_kind: LinkPathKind,
+}
+
+/// Compact 4Hz peer telemetry sent over `ClientMsg::Telemetry` and consumed by desktop `DeviceStore`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerTelemetry {
+    pub actual_fps_x10: u16,
+    pub bitrate_bps: u32,
     pub network_kind: MobileNetworkKind,
     pub battery_percent: u8,
     pub bluetooth_audio: bool,
     pub thermal_state: ThermalState,
-    pub camera_health_code: String,
+    pub camera_health: CameraHealth,
 }
 
 #[cfg_attr(feature = "mobile", derive(uniffi::Record))]
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// Platform-stable device identity seed (e.g. `"android:<ANDROID_ID>"` or `"ios:<keychain-uuid>"`).
-    /// When non-empty, deterministically derives the Ed25519 `SecretKey` instead of loading `secret_path`.
     pub device_seed: String,
-    pub secret_path: String,
-    pub paired_host_path: String,
-    /// Directory storing `epoch_<epoch>.bin` spool files during `MODE_RECORD`.
-    /// Empty defaults to a `spool` directory beside `paired_host_path`.
-    pub spool_dir: String,
-    pub ram_budget_bytes: u64,
-    /// Custom/default `iroh-relay` HTTPS URL. Empty uses `default_iroh_relay_url()`; `"disabled"` disables relays.
-    pub iroh_relay_url: String,
-    /// Bearer token for `iroh-relay`. Empty uses `default_relay_token()`.
-    pub iroh_relay_token: String,
-    /// Stateless `LUMAUDP2` UDP relay `ip:port` address. Empty uses `default_udp_relay_addr()`; `"disabled"` disables UDP relay.
-    pub udp_relay_addr: String,
+    /// App-private backup-excluded directory storing `paired_host.json`, `device_code.json`, and `spool/`.
+    pub storage_dir: String,
 }
 
 #[cfg_attr(feature = "mobile", derive(uniffi::Record))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackBeginParams {
     pub mode: u8,
-    pub epoch: u64,
+    pub epoch: u32,
     pub width: u16,
     pub height: u16,
     pub nominal_fps: u16,
@@ -1071,7 +1094,6 @@ pub struct TrackBeginParams {
 pub enum MobileEvent {
     DeviceCodeUpdated {
         device_code: String,
-        device_code_formatted: String,
     },
     ConnectionChanged {
         state: MobileConnState,
@@ -1081,7 +1103,7 @@ pub enum MobileEvent {
     },
     SetCaptureState {
         hw_mode: u8,
-        epoch: u64,
+        epoch: u32,
     },
     SetDynamicBitrate {
         bitrate_bps: u32,
@@ -1096,9 +1118,7 @@ pub enum MobileEvent {
         norm_x_x10000: u16,
         norm_y_x10000: u16,
     },
-    RequestKeyframe {
-        epoch: u64,
-    },
+    RequestKeyframe,
     BindRequestReceived {
         request_id: u64,
         host_name: String,
@@ -1106,17 +1126,12 @@ pub enum MobileEvent {
     },
     BindRequestCancelled {
         request_id: u64,
-        reason: String,
     },
-    Unpaired {
-        reason: String,
-    },
+    Unpaired,
     StorageFull {
-        epoch: u64,
+        epoch: u32,
     },
     ProtocolVersionMismatch {
-        mobile_version: u16,
-        host_version: u16,
         reason: String,
     },
 }
@@ -1493,7 +1508,6 @@ pub enum NetHostEvent {
         alias: String,
     },
     BindFailed {
-        peer_endpoint_id: String,
         reason: String,
     },
     RelayStatusChanged {
@@ -1517,22 +1531,23 @@ pub enum NetHostEvent {
     TelemetryUpdated {
         device_id: String,
         path_kind: LinkPathKind,
-        telemetry: TelemetrySnapshot,
+        srtt_us: u64,
+        telemetry: PeerTelemetry,
     },
     SessionWriteAdvanced {
         session_id: String,
-        epoch: u64,
+        epoch: u32,
         device_id: String,
         progress: TrackDrainProgress,
     },
     StorageFull {
         device_id: String,
         alias: String,
-        epoch: u64,
+        epoch: u32,
     },
     HostStorageError {
         session_id: String,
-        epoch: u64,
+        epoch: u32,
         reason: String,
     },
     PairedStoreReset {
@@ -1540,11 +1555,10 @@ pub enum NetHostEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochSpoolSummary {
-    pub epoch: u64,
+    pub epoch: u32,
     pub total_frames: Option<u32>,
-    pub received_watermark: u32,
 }
 
 /// Control plane messages sent from mobile client to desktop host over `PRIO_CONTROL` uni stream.
@@ -1561,11 +1575,11 @@ pub enum ClientMsg {
     },
     Capabilities(DeviceCapabilities),
     TrackEnded {
-        epoch: u64,
+        epoch: u32,
         total_frames: u32,
         stop_reason: TrackStopReason,
     },
-    Telemetry(TelemetrySnapshot),
+    Telemetry(PeerTelemetry),
     Heartbeat,
     LanPresence {
         device_code: String,
@@ -1579,24 +1593,15 @@ pub enum HostMsg {
         request_id: u64,
         host_name: String,
         device_code: String,
-        host_utc_us: i64,
-        iroh_relay_mode: IrohRelayMode,
-        custom_iroh_relay_urls: Vec<String>,
-        iroh_relay_token: String,
-        udp_relay_addr: String,
-        routing_mode: LumaRoutingMode,
+        policy: TransportPolicy,
     },
     HelloAck {
         host_utc_us: i64,
-        iroh_relay_mode: IrohRelayMode,
-        custom_iroh_relay_urls: Vec<String>,
-        iroh_relay_token: String,
-        udp_relay_addr: String,
-        routing_mode: LumaRoutingMode,
+        policy: TransportPolicy,
     },
     SetCaptureState {
         hw_mode: u8,
-        epoch: u64,
+        epoch: u32,
     },
     ApplyMediaSelection(MediaSelection),
     RebalanceExposure {
@@ -1606,28 +1611,18 @@ pub enum HostMsg {
         norm_x_x10000: u16,
         norm_y_x10000: u16,
     },
-    KeyframeRequest {
-        epoch: u64,
-    },
+    KeyframeRequest,
     ArchiveWatermark {
-        epoch: u64,
+        epoch: u32,
         contiguous_frames: u32,
         complete: bool,
     },
     ArchiveDrained {
-        epoch: u64,
+        epoch: u32,
     },
-    UpdateTransportPolicy {
-        iroh_relay_mode: IrohRelayMode,
-        custom_iroh_relay_urls: Vec<String>,
-        iroh_relay_token: String,
-        udp_relay_addr: String,
-        routing_mode: LumaRoutingMode,
-    },
+    UpdateTransportPolicy(TransportPolicy),
     Heartbeat,
-    Unpair {
-        reason: String,
-    },
+    Unpair,
 }
 
 const MAX_CTRL_FRAME_LEN: usize = 4 * 1024 * 1024;

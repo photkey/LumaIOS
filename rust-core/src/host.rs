@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -28,10 +28,11 @@ use crate::protocol::{
     LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader,
     LumaRoutingMode, MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection, NetHostEvent,
     PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PersistedPairedDevice, PersistedPairedStore,
-    TrackDrainProgress, TrackSpec, TrackStopReason, UNI_STREAM_BACKFILL, UNI_STREAM_LIVE_FRAME,
-    VideoPostParams, accept_ctrl_uni, encode_endpoint_id, format_device_display_name,
-    format_protocol_version_mismatch, next_conn_gen, normalize_device_code, open_ctrl_uni,
-    parse_endpoint_id, read_ctrl_msg, reject_ctrl_uni, write_ctrl_msg,
+    TrackDrainProgress, TrackSpec, TrackStopReason, TransportPolicy, UNI_STREAM_BACKFILL,
+    UNI_STREAM_LIVE_FRAME, VideoPostParams, accept_ctrl_uni, encode_endpoint_id,
+    format_device_display_name, format_protocol_version_mismatch, next_conn_gen,
+    normalize_device_code, open_ctrl_uni, parse_endpoint_id, read_ctrl_msg, reject_ctrl_uni,
+    write_ctrl_msg,
 };
 use crate::registry::resolve_device_code_udp;
 use crate::transport_iroh::{
@@ -58,7 +59,7 @@ const STALE_BACKFILL_DRAINED_COOLDOWN: Duration = Duration::from_millis(500);
 struct HostIngestJob {
     store: Arc<UnifiedSessionStore>,
     device_id: String,
-    epoch: u64,
+    epoch: u32,
     spec: TrackSpec,
     frame_id: u32,
     gop_idr_frame_id: u32,
@@ -156,6 +157,24 @@ impl Default for LumaHostConfig {
     }
 }
 
+impl LumaHostConfig {
+    pub fn transport_policy(&self) -> TransportPolicy {
+        TransportPolicy {
+            iroh_relay_mode: self.iroh_relay_mode,
+            custom_iroh_relay_urls: self.custom_iroh_relay_urls.clone(),
+            iroh_relay_token: resolve_effective_relay_token(
+                self.iroh_relay_mode,
+                &self.iroh_relay_token,
+            ),
+            udp_relay_addr: resolve_effective_udp_relay_str(
+                self.iroh_relay_mode,
+                &self.udp_relay_addr,
+            ),
+            routing_mode: self.routing_mode,
+        }
+    }
+}
+
 struct PeerHandle {
     conn_gen: u64,
     ctrl_tx: mpsc::UnboundedSender<HostMsg>,
@@ -184,11 +203,11 @@ struct HostShared {
     udp_relay_transport: Arc<LumaUdpRelayTransport>,
     path_selector: Arc<LumaPathSelector>,
     _mdns: Option<MdnsHandle>,
-    active_epoch: AtomicU64,
+    active_epoch: AtomicU32,
     active_mode: AtomicU8,
     next_bind_req_id: AtomicU64,
     store: RwLock<Arc<UnifiedSessionStore>>,
-    draining_record_store: RwLock<Option<(u64, Arc<UnifiedSessionStore>)>>,
+    draining_record_store: RwLock<Option<(u32, Arc<UnifiedSessionStore>)>>,
     paired_devices: RwLock<HashMap<String, PersistedPairedDevice>>,
     paired_io_lock: Mutex<()>,
     paired_persist: Mutex<PairedPersistState>,
@@ -227,7 +246,7 @@ impl HostShared {
         Arc::clone(&self.store.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn store_for_epoch(&self, epoch: u64) -> Option<Arc<UnifiedSessionStore>> {
+    fn store_for_epoch(&self, epoch: u32) -> Option<Arc<UnifiedSessionStore>> {
         if self.active_mode.load(Ordering::Acquire) == MODE_RECORD {
             let cur = self.current_store();
             if cur.epoch() == epoch {
@@ -246,25 +265,11 @@ impl HostShared {
         None
     }
 
-    fn full_transport_policy_snapshot(
-        &self,
-    ) -> (
-        IrohRelayMode,
-        Vec<String>,
-        String,
-        String,
-        LumaRoutingMode,
-    ) {
-        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
-        let eff_iroh_tok = resolve_effective_relay_token(cfg.iroh_relay_mode, &cfg.iroh_relay_token);
-        let eff_udp = resolve_effective_udp_relay_str(cfg.iroh_relay_mode, &cfg.udp_relay_addr);
-        (
-            cfg.iroh_relay_mode,
-            cfg.custom_iroh_relay_urls.clone(),
-            eff_iroh_tok,
-            eff_udp,
-            cfg.routing_mode,
-        )
+    fn full_transport_policy_snapshot(&self) -> TransportPolicy {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .transport_policy()
     }
 
     fn find_paired_by_endpoint(&self, remote_id: &EndpointId) -> Option<PersistedPairedDevice> {
@@ -618,12 +623,12 @@ impl HostShared {
         ))
     }
 
-    fn request_keyframe_internal(&self, device_id: &str, epoch: u64) -> bool {
+    fn request_keyframe_internal(&self, device_id: &str) -> bool {
         let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(peer) = peers.get(device_id) else {
             return false;
         };
-        peer.ctrl_tx.send(HostMsg::KeyframeRequest { epoch }).is_ok()
+        peer.ctrl_tx.send(HostMsg::KeyframeRequest).is_ok()
     }
 }
 
@@ -739,7 +744,7 @@ impl LumaHost {
             udp_relay_transport,
             path_selector,
             _mdns: mdns,
-            active_epoch: AtomicU64::new(1),
+            active_epoch: AtomicU32::new(1),
             active_mode: AtomicU8::new(MODE_LIVE),
             next_bind_req_id: AtomicU64::new(1),
             store: RwLock::new(store),
@@ -801,7 +806,7 @@ impl LumaHost {
         self.shared.current_store()
     }
 
-    pub fn active_epoch(&self) -> u64 {
+    pub fn active_epoch(&self) -> u32 {
         self.shared.active_epoch.load(Ordering::Acquire)
     }
 
@@ -925,7 +930,6 @@ impl LumaHost {
                     "未找到该设备码对应的在线手机，请确认 12 位设备码无误且手机已联网".to_string()
                 });
                 self.shared.emit(NetHostEvent::BindFailed {
-                    peer_endpoint_id: String::new(),
                     reason: reason.clone(),
                 });
                 return Err(ClientError::InvalidDeviceCode(reason));
@@ -954,13 +958,7 @@ impl LumaHost {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| cfg.host_name.clone())
         };
-        let (
-            iroh_relay_mode,
-            custom_iroh_relay_urls,
-            iroh_relay_token,
-            udp_relay_addr,
-            routing_mode,
-        ) = self.shared.full_transport_policy_snapshot();
+        let policy = self.shared.full_transport_policy_snapshot();
 
         let dial_addr = self.shared.build_peer_dial_addr(peer_id);
         let conn = tokio::select! {
@@ -974,7 +972,6 @@ impl LumaHost {
                 Ok(Err(e)) => {
                     let reason = format!("无法寻址连接该手机（请确认手机端已启动在线）: {e}");
                     self.shared.emit(NetHostEvent::BindFailed {
-                        peer_endpoint_id: canonical_peer_code,
                         reason: reason.clone(),
                     });
                     return Err(ClientError::Transport(reason));
@@ -982,7 +979,6 @@ impl LumaHost {
                 Err(_) => {
                     let reason = "连接手机超时（请确认手机端在线或网络正常）".to_string();
                     self.shared.emit(NetHostEvent::BindFailed {
-                        peer_endpoint_id: canonical_peer_code,
                         reason: reason.clone(),
                     });
                     return Err(ClientError::Transport(reason));
@@ -1003,12 +999,7 @@ impl LumaHost {
             request_id,
             host_name,
             device_code: device_code.clone(),
-            host_utc_us: host_timeline_us(),
-            iroh_relay_mode,
-            custom_iroh_relay_urls,
-            iroh_relay_token,
-            udp_relay_addr,
-            routing_mode,
+            policy,
         };
         write_ctrl_msg(&mut send, &req_msg)
             .await
@@ -1017,7 +1008,7 @@ impl LumaHost {
         let wait_timeout = Duration::from_secs(u64::from(BIND_CONFIRM_TIMEOUT_SECS) + 4);
         let resp_res = tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = write_ctrl_msg(&mut send, &HostMsg::Unpair { reason: "cancelled".into() }).await;
+                let _ = write_ctrl_msg(&mut send, &HostMsg::Unpair).await;
                 let _ = send.finish();
                 conn.close(0u32.into(), b"bind_cancelled");
                 return Err(ClientError::BindCancelled);
@@ -1034,14 +1025,12 @@ impl LumaHost {
             Ok(Ok(None)) => {
                 let reason = "手机端关闭了绑定连接".to_string();
                 self.shared.emit(NetHostEvent::BindFailed {
-                    peer_endpoint_id: canonical_peer_code,
                     reason: reason.clone(),
                 });
                 return Err(ClientError::Transport(reason));
             }
             Ok(Err(err)) => {
                 self.shared.emit(NetHostEvent::BindFailed {
-                    peer_endpoint_id: canonical_peer_code,
                     reason: err.clone(),
                 });
                 return Err(ClientError::Transport(err));
@@ -1050,7 +1039,6 @@ impl LumaHost {
                 conn.close(408u32.into(), b"bind_timeout");
                 let reason = "等待手机端确认超时（30秒）".to_string();
                 self.shared.emit(NetHostEvent::BindFailed {
-                    peer_endpoint_id: canonical_peer_code,
                     reason: reason.clone(),
                 });
                 return Err(ClientError::BindRejected(reason));
@@ -1080,7 +1068,6 @@ impl LumaHost {
                 reason
             };
             self.shared.emit(NetHostEvent::BindFailed {
-                peer_endpoint_id: canonical_peer_code,
                 reason: reject_msg.clone(),
             });
             return Err(ClientError::BindRejected(reject_msg));
@@ -1181,14 +1168,14 @@ impl LumaHost {
         }
     }
 
-    pub fn advance_epoch(&self, session_id: impl Into<String>, new_epoch: u64, mode: u8) {
+    pub fn advance_epoch(&self, session_id: impl Into<String>, new_epoch: u32, mode: u8) {
         self.advance_epoch_with_flags(session_id, new_epoch, mode, None);
     }
 
     pub fn advance_epoch_with_flags(
         &self,
         session_id: impl Into<String>,
-        new_epoch: u64,
+        new_epoch: u32,
         mode: u8,
         consumer_flags: Option<&[(String, bool, bool)]>,
     ) {
@@ -1206,7 +1193,7 @@ impl LumaHost {
         let prev_epoch = self.shared.active_epoch.load(Ordering::Acquire);
         let prev_mode = self.shared.active_mode.load(Ordering::Acquire);
         let prev_store = self.shared.current_store();
-        let mut epochs_to_drain: Vec<u64> = Vec::with_capacity(2);
+        let mut epochs_to_drain: Vec<u32> = Vec::with_capacity(2);
         if prev_mode == MODE_RECORD && mode == MODE_LIVE {
             let mut drain_guard = self
                 .shared
@@ -1376,11 +1363,10 @@ impl LumaHost {
     }
 
     pub fn request_keyframe(&self, device_id: &str) -> bool {
-        self.shared
-            .request_keyframe_internal(device_id, self.active_epoch())
+        self.shared.request_keyframe_internal(device_id)
     }
 
-    pub fn notify_archive_drained(&self, epoch: u64) {
+    pub fn notify_archive_drained(&self, epoch: u32) {
         let active_ep = self.shared.active_epoch.load(Ordering::Acquire);
         {
             let mut drain = self
@@ -1401,7 +1387,7 @@ impl LumaHost {
         }
     }
 
-    pub fn unpair_peer(&self, device_id: &str, reason: impl Into<String>) -> bool {
+    pub fn unpair_peer(&self, device_id: &str) -> bool {
         let existed = self.shared.remove_paired_entry(device_id).is_some();
         let peer_opt = self
             .shared
@@ -1411,9 +1397,7 @@ impl LumaHost {
             .remove(device_id);
         if let Some(peer) = peer_opt {
             peer.alive.store(false, Ordering::Release);
-            let _ = peer.ctrl_tx.send(HostMsg::Unpair {
-                reason: reason.into(),
-            });
+            let _ = peer.ctrl_tx.send(HostMsg::Unpair);
             let shutdown = peer.shutdown.clone();
             let conn = peer.conn.clone();
             self.shared.rt_handle.spawn(async move {
@@ -1432,12 +1416,15 @@ impl LumaHost {
 
     pub async fn update_transport_policy(
         &self,
-        iroh_relay_mode: IrohRelayMode,
-        custom_iroh_relay_urls: Vec<String>,
-        iroh_relay_token: String,
-        udp_relay_addr: String,
-        routing_mode: LumaRoutingMode,
+        policy: TransportPolicy,
     ) -> Result<(), ClientError> {
+        let TransportPolicy {
+            iroh_relay_mode,
+            custom_iroh_relay_urls,
+            iroh_relay_token,
+            udp_relay_addr,
+            routing_mode,
+        } = policy;
         let target_relay_map = resolve_relay_map(
             iroh_relay_mode,
             &custom_iroh_relay_urls,
@@ -1475,15 +1462,18 @@ impl LumaHost {
             .await;
         *current_relay_map = target_relay_map;
 
+        let eff_policy = TransportPolicy {
+            iroh_relay_mode,
+            custom_iroh_relay_urls,
+            iroh_relay_token: eff_iroh_token,
+            udp_relay_addr: eff_udp_str,
+            routing_mode,
+        };
         let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         for peer in peers.values() {
-            let _ = peer.ctrl_tx.send(HostMsg::UpdateTransportPolicy {
-                iroh_relay_mode,
-                custom_iroh_relay_urls: custom_iroh_relay_urls.clone(),
-                iroh_relay_token: eff_iroh_token.clone(),
-                udp_relay_addr: eff_udp_str.clone(),
-                routing_mode,
-            });
+            let _ = peer
+                .ctrl_tx
+                .send(HostMsg::UpdateTransportPolicy(eff_policy.clone()));
         }
         Ok(())
     }
@@ -1622,22 +1612,12 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
             };
 
             let mut ctrl_send = open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await?;
-            let (
-                iroh_relay_mode,
-                custom_iroh_relay_urls,
-                iroh_relay_token,
-                udp_relay_addr,
-                routing_mode,
-            ) = shared.full_transport_policy_snapshot();
+            let policy = shared.full_transport_policy_snapshot();
             write_ctrl_msg(
                 &mut ctrl_send,
                 &HostMsg::HelloAck {
                     host_utc_us: host_timeline_us(),
-                    iroh_relay_mode,
-                    custom_iroh_relay_urls,
-                    iroh_relay_token,
-                    udp_relay_addr,
-                    routing_mode,
+                    policy,
                 },
             )
             .await?;
@@ -1759,14 +1739,14 @@ async fn run_active_peer_session(
         tokio::spawn(async move {
             let mut hb = tokio::time::interval(HEARTBEAT_INTERVAL);
             let mut wm_tick = tokio::time::interval(ARCHIVE_WATERMARK_INTERVAL);
-            let mut last_wm_sent: HashMap<u64, (u32, bool)> = HashMap::new();
+            let mut last_wm_sent: HashMap<u32, (u32, bool)> = HashMap::new();
             let mut sent_unpair = false;
             loop {
                 tokio::select! {
                     _ = tok.cancelled() => break,
                     maybe_msg = ctrl_rx.recv() => match maybe_msg {
                         Some(msg) => {
-                            let is_unpair = matches!(msg, HostMsg::Unpair { .. });
+                            let is_unpair = matches!(msg, HostMsg::Unpair);
                             if let HostMsg::ArchiveWatermark { epoch, contiguous_frames, complete } = msg {
                                 last_wm_sent.insert(epoch, (contiguous_frames, complete));
                             }
@@ -1849,15 +1829,12 @@ async fn run_active_peer_session(
                     _ = tok.cancelled() => break,
                     res = c.read_datagram() => match res {
                         Ok(dgram) => {
-                            let t2 = host_timeline_us();
                             if dgram.len() == CLOCK_PING_LEN
                                 && let Some(ping) = ClockPing::decode(&dgram)
                             {
                                 let pong = ClockPong {
-                                    seq: ping.seq,
                                     t1_mono_us: ping.t1_mono_us,
-                                    t2_host_utc_us: t2,
-                                    t3_host_utc_us: host_timeline_us(),
+                                    host_utc_us: host_timeline_us(),
                                 };
                                 let _ = c.send_datagram(Bytes::copy_from_slice(&pong.encode()));
                             }
@@ -2109,13 +2086,12 @@ fn handle_client_ctrl_msg(
                 capabilities: caps,
             });
         }
-        ClientMsg::Telemetry(mut tel) => {
+        ClientMsg::Telemetry(tel) => {
             let (pk, srtt) = inspect_connection_path(conn, Some(&shared.endpoint));
-            tel.path_kind = pk;
-            tel.srtt_us = srtt;
             shared.emit(NetHostEvent::TelemetryUpdated {
                 device_id: device_id.to_string(),
                 path_kind: pk,
+                srtt_us: srtt,
                 telemetry: tel,
             });
         }
@@ -2174,7 +2150,7 @@ async fn dispatch_live_frame_bytes(
     };
     let mut annexb = Some(Bytes::from(raw_frame).slice(LTP_FRAME_HEADER_LEN..));
     let active_epoch = shared.active_epoch.load(Ordering::Acquire);
-    let frame_epoch = u64::from(hdr.epoch);
+    let frame_epoch = hdr.epoch;
     let record_store = if hdr.is_mode_record() {
         shared.store_for_epoch(frame_epoch)
     } else {
@@ -2245,7 +2221,7 @@ async fn handle_backfill_stream(
     uni: &mut RecvStream,
     inbound_ms: Arc<AtomicU64>,
 ) {
-    let mut last_drained_sent: HashMap<u64, Instant> = HashMap::new();
+    let mut last_drained_sent: HashMap<u32, Instant> = HashMap::new();
     let mut len_buf = [0u8; 4];
     let mut hdr_buf = [0u8; LTP_FRAME_HEADER_LEN];
 
@@ -2290,7 +2266,7 @@ async fn handle_backfill_stream(
         let Ok(spec) = hdr.track_spec() else {
             continue;
         };
-        let epoch = u64::from(hdr.epoch);
+        let epoch = hdr.epoch;
         let Some(st) = shared.store_for_epoch(epoch) else {
             let now = Instant::now();
             if last_drained_sent
@@ -2332,8 +2308,8 @@ async fn handle_backfill_stream(
 /// throttling live `SessionWriteAdvanced` to 250ms, and surfacing disk write errors via
 /// `NetHostEvent::HostStorageError`.
 fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<HostIngestCmd>) {
-    let mut last_progress_emit: HashMap<(u64, String), Instant> = HashMap::new();
-    let mut storage_err_epochs: HashSet<u64> = HashSet::new();
+    let mut last_progress_emit: HashMap<(u32, String), Instant> = HashMap::new();
+    let mut storage_err_epochs: HashSet<u32> = HashSet::new();
 
     while let Some(cmd) = rx.blocking_recv() {
         let HostIngestCmd::Frame(job) = cmd else {
@@ -2350,7 +2326,6 @@ fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<
                 device_id: &job.device_id,
                 frame_id: job.frame_id,
                 gop_idr_frame_id: job.gop_idr_frame_id,
-                pts_us: job.capture_utc_us,
                 capture_utc_us: job.capture_utc_us,
                 flags: job.flags,
                 annexb_bytes: job.annexb,

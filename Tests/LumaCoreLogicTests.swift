@@ -844,6 +844,19 @@ final class LumaCoreLogicTests: XCTestCase {
             formatIosQueueText(activeCaptureMode: .record, unackedFrames: 2, ramBufferBytes: 2 * 1024 * 1024),
             "2 帧 · 2 / 16 MB"
         )
+        XCTAssertEqual(formatDeviceCodeDisplay(""), "")
+        XCTAssertEqual(formatDeviceCodeDisplay("582910473621"), "5829 1047 3621")
+        XCTAssertEqual(formatDeviceCodeDisplay("5829-1047-3621"), "5829 1047 3621")
+
+        XCTAssertEqual(classifyIosCameraHealthCode(""), .ok)
+        XCTAssertEqual(classifyIosCameraHealthCode("ok"), .ok)
+        XCTAssertEqual(classifyIosCameraHealthCode("camera_permission_denied"), .permissionDenied)
+        XCTAssertEqual(classifyIosCameraHealthCode("no_camera_profile"), .noProfile)
+        XCTAssertEqual(classifyIosCameraHealthCode("encoder_init_failed"), .encoderError)
+        XCTAssertEqual(classifyIosCameraHealthCode("encoder_format_error"), .encoderError)
+        XCTAssertEqual(classifyIosCameraHealthCode("vt_encode_error_-12908"), .encoderError)
+        XCTAssertEqual(classifyIosCameraHealthCode("hs_config_failed"), .configFailed)
+        XCTAssertEqual(classifyIosCameraHealthCode("device_lock_failed"), .configFailed)
     }
 
     func testPointFocusConvergenceStateMachineCoversStartupScanAlreadyFocusedAndTimeout() {

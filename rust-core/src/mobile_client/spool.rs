@@ -31,7 +31,7 @@ pub struct SpooledFrame {
 
 #[derive(Debug)]
 pub enum BackfillPoll {
-    Frame(u64, SpooledFrame),
+    Frame(u32, SpooledFrame),
     Wait(Duration),
     Idle,
 }
@@ -44,7 +44,7 @@ struct DiskFrameEntry {
 }
 
 struct EpochSpool {
-    epoch: u64,
+    epoch: u32,
     file_seq: u64,
     path: PathBuf,
     file: Arc<File>,
@@ -61,7 +61,7 @@ struct EpochSpool {
 }
 
 impl EpochSpool {
-    fn open(spool_dir: &Path, epoch: u64) -> Result<Self, String> {
+    fn open(spool_dir: &Path, epoch: u32) -> Result<Self, String> {
         std::fs::create_dir_all(spool_dir)
             .map_err(|e| format!("create spool dir '{}': {e}", spool_dir.display()))?;
         let file_seq = SPOOL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -185,7 +185,6 @@ impl EpochSpool {
         EpochSpoolSummary {
             epoch: self.epoch,
             total_frames: self.sealed_total_frames,
-            received_watermark: self.acked_contiguous,
         }
     }
 }
@@ -207,7 +206,7 @@ pub struct MobileEpochSpool {
     base_hot_budget: usize,
     under_pressure: AtomicBool,
     free_space_override: AtomicU64,
-    inner: Mutex<HashMap<u64, EpochSpool>>,
+    inner: Mutex<HashMap<u32, EpochSpool>>,
 }
 
 impl MobileEpochSpool {
@@ -282,11 +281,11 @@ impl MobileEpochSpool {
 
     /// Abandons any older unfinished epochs BEFORE checking available free storage, then opens a
     /// fresh recording spool for `epoch`.
-    pub fn begin_epoch(&self, epoch: u64) -> Result<bool, String> {
+    pub fn begin_epoch(&self, epoch: u32) -> Result<bool, String> {
         // Reclaim flash space from abandoned prior epochs before evaluating the 512 MiB floor.
         let abandoned: Vec<EpochSpool> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let stale_keys: Vec<u64> = guard.keys().copied().filter(|&ep| ep != epoch).collect();
+            let stale_keys: Vec<u32> = guard.keys().copied().filter(|&ep| ep != epoch).collect();
             stale_keys
                 .into_iter()
                 .filter_map(|k| guard.remove(&k))
@@ -311,7 +310,7 @@ impl MobileEpochSpool {
     /// `SpoolAppendOutcome::StorageFull`.
     pub fn append_frame(
         &self,
-        epoch: u64,
+        epoch: u32,
         header: LtpFrameHeader,
         annexb: Bytes,
     ) -> Result<SpoolAppendOutcome, String> {
@@ -405,11 +404,11 @@ impl MobileEpochSpool {
         Ok(SpoolAppendOutcome::Appended)
     }
 
-    pub fn seal_epoch(&self, epoch: u64) -> Option<u32> {
+    pub fn seal_epoch(&self, epoch: u32) -> Option<u32> {
         self.seal_epoch_with_reason(epoch, TrackStopReason::Normal)
     }
 
-    pub fn seal_epoch_with_reason(&self, epoch: u64, reason: TrackStopReason) -> Option<u32> {
+    pub fn seal_epoch_with_reason(&self, epoch: u32, reason: TrackStopReason) -> Option<u32> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let sp = guard.get_mut(&epoch)?;
         let total = sp.entries.len() as u32;
@@ -418,7 +417,7 @@ impl MobileEpochSpool {
         Some(total)
     }
 
-    pub fn update_watermark(&self, epoch: u64, contiguous_frames: u32, complete: bool) -> bool {
+    pub fn update_watermark(&self, epoch: u32, contiguous_frames: u32, complete: bool) -> bool {
         let removed = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(sp) = guard.get_mut(&epoch) else {
@@ -444,7 +443,7 @@ impl MobileEpochSpool {
         false
     }
 
-    pub fn abandon_epoch(&self, epoch: u64) -> bool {
+    pub fn abandon_epoch(&self, epoch: u32) -> bool {
         let removed = self
             .inner
             .lock()
@@ -478,7 +477,7 @@ impl MobileEpochSpool {
     ) -> Result<BackfillPoll, String> {
         let (planned, min_wait_ms) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut epochs: Vec<u64> = guard.keys().copied().collect();
+            let mut epochs: Vec<u32> = guard.keys().copied().collect();
             epochs.sort_unstable();
             let mut found = None;
             let mut min_wait = u64::MAX;
@@ -519,7 +518,7 @@ impl MobileEpochSpool {
 
     /// Rewinds a single epoch's backfill cursor back to `frame_id` (clamped at `acked_contiguous`)
     /// after an individual backfill write timeout so the frame is cleanly retried on a fresh stream.
-    pub fn rewind_backfill_cursor(&self, epoch: u64, frame_id: u32) {
+    pub fn rewind_backfill_cursor(&self, epoch: u32, frame_id: u32) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sp) = guard.get_mut(&epoch) {
             sp.next_backfill_id = sp.next_backfill_id.min(frame_id).max(sp.acked_contiguous);
@@ -535,7 +534,7 @@ impl MobileEpochSpool {
         }
     }
 
-    pub fn read_frame(&self, epoch: u64, frame_id: u32) -> Result<Option<SpooledFrame>, String> {
+    pub fn read_frame(&self, epoch: u32, frame_id: u32) -> Result<Option<SpooledFrame>, String> {
         let plan = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.get(&epoch).and_then(|sp| sp.plan_read(frame_id))
@@ -563,7 +562,15 @@ impl MobileEpochSpool {
         out
     }
 
-    pub fn sealed_pending_stops(&self) -> Vec<(u64, u32, TrackStopReason)> {
+    pub fn acked_watermarks(&self) -> Vec<(u32, u32)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .map(|sp| (sp.epoch, sp.acked_contiguous))
+            .collect()
+    }
+
+    pub fn sealed_pending_stops(&self) -> Vec<(u32, u32, TrackStopReason)> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = guard
             .values()
@@ -576,7 +583,7 @@ impl MobileEpochSpool {
         out
     }
 
-    pub fn spool_file_exists(&self, epoch: u64) -> bool {
+    pub fn spool_file_exists(&self, epoch: u32) -> bool {
         let prefix = format!("epoch_{epoch}_");
         let Ok(entries) = std::fs::read_dir(&self.spool_dir) else {
             return false;
@@ -702,7 +709,6 @@ mod tests {
                 true,
                 Rotation90::Deg90,
                 0,
-                false,
             ),
             color_spec: ColorSpec::default().to_u8(),
             reserved: 0,

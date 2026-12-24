@@ -31,8 +31,8 @@ pub const LUMAUDP2_MSG_FWD_DATA: u8 = 0x03;
 pub const LUMAUDP2_MSG_REBIND: u8 = 0x04;
 pub const LUMAUDP2_MSG_REG_CHALLENGE: u8 = 0x09;
 
-pub const LUMAUDP2_REG_REQ_LEN: usize = 132;
-pub const LUMAUDP2_REG_ACK_LEN: usize = 34;
+pub const LUMAUDP2_REG_REQ_LEN: usize = 130;
+pub const LUMAUDP2_REG_ACK_LEN: usize = 26;
 pub const LUMAUDP2_REG_CHALLENGE_LEN: usize = 34;
 pub const LUMAUDP2_FWD_HDR_LEN: usize = 10;
 pub const LUMAUDP2_REBIND_LEN: usize = 2;
@@ -522,7 +522,6 @@ impl CustomSender for LumaLanSender {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LumaUdp2RegReq {
-    pub flags: u16,
     pub client_pubkey: EndpointId,
     pub req_id: u64,
     pub cookie: u64,
@@ -553,31 +552,29 @@ pub fn compute_lumaudp2_token_proof(token: &str, header: &[u8]) -> [u8; 16] {
     compute_lumaudp2_token_proof_with_key(&key, header)
 }
 
-/// Encodes and Ed25519-signs a 132-byte `0x01 RegReq` packet (zero wall-clock dependence):
-/// `[0] magic(0x4C) [1] 0x01 [2..4] flags [4..36] pubkey [36..44] req_id(CSPRNG) [44..52] cookie
-///  [52..68] token_proof(16B) [68..132] ed25519_sig(64B over 0..68)`.
+/// Encodes and Ed25519-signs a 130-byte `0x01 RegReq` packet (zero wall-clock dependence):
+/// `[0] magic(0x4C) [1] 0x01 [2..34] pubkey [34..42] req_id(CSPRNG) [42..50] cookie
+///  [50..66] token_proof(16B over 0..50) [66..130] ed25519_sig(64B over 0..66)`.
 pub fn encode_lumaudp2_reg_req(
     secret_key: &SecretKey,
     req_id: u64,
     cookie: u64,
-    flags: u16,
     relay_token: &str,
 ) -> [u8; LUMAUDP2_REG_REQ_LEN] {
     let mut pkt = [0u8; LUMAUDP2_REG_REQ_LEN];
     pkt[0] = LUMAUDP2_MAGIC;
     pkt[1] = LUMAUDP2_MSG_REG_REQ;
-    pkt[2..4].copy_from_slice(&flags.to_le_bytes());
-    pkt[4..36].copy_from_slice(secret_key.public().as_bytes());
-    pkt[36..44].copy_from_slice(&req_id.to_le_bytes());
-    pkt[44..52].copy_from_slice(&cookie.to_le_bytes());
-    let proof = compute_lumaudp2_token_proof(relay_token, &pkt[0..52]);
-    pkt[52..68].copy_from_slice(&proof);
-    let sig = secret_key.sign(&pkt[0..68]);
-    pkt[68..132].copy_from_slice(&sig.to_bytes());
+    pkt[2..34].copy_from_slice(secret_key.public().as_bytes());
+    pkt[34..42].copy_from_slice(&req_id.to_le_bytes());
+    pkt[42..50].copy_from_slice(&cookie.to_le_bytes());
+    let proof = compute_lumaudp2_token_proof(relay_token, &pkt[0..50]);
+    pkt[50..66].copy_from_slice(&proof);
+    let sig = secret_key.sign(&pkt[0..66]);
+    pkt[66..130].copy_from_slice(&sig.to_bytes());
     pkt
 }
 
-/// Decodes and verifies a 132-byte `0x01 RegReq` packet using a pre-derived BLAKE3 key.
+/// Decodes and verifies a 130-byte `0x01 RegReq` packet using a pre-derived BLAKE3 key.
 /// Enforces constant-time `token_proof` verification BEFORE Ed25519 verification for anti-DoS.
 pub fn decode_lumaudp2_reg_req_with_key(
     pkt: &[u8],
@@ -587,30 +584,31 @@ pub fn decode_lumaudp2_reg_req_with_key(
     {
         return Err("invalid LUMAUDP2 RegReq framing".to_string());
     }
-    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..52]);
-    if !crate::crypto::constant_time_eq(&expected_proof, &pkt[52..68]) {
+    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..50]);
+    if !crate::crypto::constant_time_eq(&expected_proof, &pkt[50..66]) {
         return Err("RegReq token_proof invalid".to_string());
     }
-    let flags = u16::from_le_bytes([pkt[2], pkt[3]]);
-    let pk_bytes: [u8; 32] = pkt[4..36].try_into().expect("32B");
+    let pk_bytes: [u8; 32] = pkt[2..34].try_into().expect("32B");
     let client_pubkey =
         EndpointId::from_bytes(&pk_bytes).map_err(|e| format!("invalid client pubkey: {e}"))?;
-    let req_id = u64::from_le_bytes(pkt[36..44].try_into().expect("8B"));
-    let cookie = u64::from_le_bytes(pkt[44..52].try_into().expect("8B"));
-    let sig_bytes: [u8; 64] = pkt[68..132].try_into().expect("64B");
+    let req_id = u64::from_le_bytes(pkt[34..42].try_into().expect("8B"));
+    if req_id == 0 {
+        return Err("RegReq req_id must be non-zero".to_string());
+    }
+    let cookie = u64::from_le_bytes(pkt[42..50].try_into().expect("8B"));
+    let sig_bytes: [u8; 64] = pkt[66..130].try_into().expect("64B");
     let sig = Signature::from_bytes(&sig_bytes);
     client_pubkey
-        .verify(&pkt[0..68], &sig)
+        .verify(&pkt[0..66], &sig)
         .map_err(|e| format!("RegReq signature invalid: {e}"))?;
     Ok(LumaUdp2RegReq {
-        flags,
         client_pubkey,
         req_id,
         cookie,
     })
 }
 
-/// Decodes and verifies a 132-byte `0x01 RegReq` packet.
+/// Decodes and verifies a 130-byte `0x01 RegReq` packet.
 pub fn decode_lumaudp2_reg_req(
     pkt: &[u8],
     expected_token: &str,
@@ -619,66 +617,45 @@ pub fn decode_lumaudp2_reg_req(
     decode_lumaudp2_reg_req_with_key(pkt, &derived_key)
 }
 
-#[inline]
-fn encode_lumaudp2_ctrl34(
-    msg_type: u8,
-    val: u64,
-    echo_req_id: u64,
-    derived_key: &[u8; 32],
-) -> [u8; 34] {
-    let mut pkt = [0u8; 34];
-    pkt[0] = LUMAUDP2_MAGIC;
-    pkt[1] = msg_type;
-    pkt[2..10].copy_from_slice(&val.to_le_bytes());
-    pkt[10..18].copy_from_slice(&echo_req_id.to_le_bytes());
-    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..18]);
-    pkt[18..34].copy_from_slice(&mac);
-    pkt
-}
-
-#[inline]
-fn decode_lumaudp2_ctrl34(
-    pkt: &[u8],
-    expected_msg_type: u8,
-    derived_key: &[u8; 32],
-) -> Option<(u64, u64)> {
-    if pkt.len() != 34 || pkt[0] != LUMAUDP2_MAGIC || pkt[1] != expected_msg_type {
-        return None;
-    }
-    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..18]);
-    if !crate::crypto::constant_time_eq(&expected_mac, &pkt[18..34]) {
-        return None;
-    }
-    let val = u64::from_le_bytes(pkt[2..10].try_into().ok()?);
-    let echo_req_id = u64::from_le_bytes(pkt[10..18].try_into().ok()?);
-    Some((val, echo_req_id))
-}
-
-/// Encodes a 34-byte `0x02 RegAck`: `[0x4C][0x02][conn_tag:8B][echo_req_id:8B][token_mac:16B]`.
+/// Encodes a 26-byte `0x02 RegAck`: `[0x4C][0x02][echo_req_id:8B][token_mac:16B]`.
 /// Spoof resistance relies on matching the client's 64-bit CSPRNG `echo_req_id`; `token_mac`
 /// filters unauthenticated traffic and authenticates replies once private production tokens rotate.
 pub fn encode_lumaudp2_reg_ack_with_key(
-    conn_tag: u64,
     echo_req_id: u64,
     derived_key: &[u8; 32],
 ) -> [u8; LUMAUDP2_REG_ACK_LEN] {
-    encode_lumaudp2_ctrl34(LUMAUDP2_MSG_REG_ACK, conn_tag, echo_req_id, derived_key)
+    let mut pkt = [0u8; LUMAUDP2_REG_ACK_LEN];
+    pkt[0] = LUMAUDP2_MAGIC;
+    pkt[1] = LUMAUDP2_MSG_REG_ACK;
+    pkt[2..10].copy_from_slice(&echo_req_id.to_le_bytes());
+    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..10]);
+    pkt[10..26].copy_from_slice(&mac);
+    pkt
 }
 
 pub fn encode_lumaudp2_reg_ack(
-    conn_tag: u64,
     echo_req_id: u64,
     relay_token: &str,
 ) -> [u8; LUMAUDP2_REG_ACK_LEN] {
     let key = derive_lumaudp2_token_key(relay_token);
-    encode_lumaudp2_reg_ack_with_key(conn_tag, echo_req_id, &key)
+    encode_lumaudp2_reg_ack_with_key(echo_req_id, &key)
 }
 
-pub fn decode_lumaudp2_reg_ack_with_key(pkt: &[u8], derived_key: &[u8; 32]) -> Option<(u64, u64)> {
-    decode_lumaudp2_ctrl34(pkt, LUMAUDP2_MSG_REG_ACK, derived_key)
+pub fn decode_lumaudp2_reg_ack_with_key(pkt: &[u8], derived_key: &[u8; 32]) -> Option<u64> {
+    if pkt.len() != LUMAUDP2_REG_ACK_LEN
+        || pkt[0] != LUMAUDP2_MAGIC
+        || pkt[1] != LUMAUDP2_MSG_REG_ACK
+    {
+        return None;
+    }
+    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..10]);
+    if !crate::crypto::constant_time_eq(&expected_mac, &pkt[10..26]) {
+        return None;
+    }
+    u64::from_le_bytes(pkt[2..10].try_into().ok()?).into()
 }
 
-pub fn decode_lumaudp2_reg_ack(pkt: &[u8], expected_token: &str) -> Option<(u64, u64)> {
+pub fn decode_lumaudp2_reg_ack(pkt: &[u8], expected_token: &str) -> Option<u64> {
     let key = derive_lumaudp2_token_key(expected_token);
     decode_lumaudp2_reg_ack_with_key(pkt, &key)
 }
@@ -689,7 +666,14 @@ pub fn encode_lumaudp2_reg_challenge_with_key(
     echo_req_id: u64,
     derived_key: &[u8; 32],
 ) -> [u8; LUMAUDP2_REG_CHALLENGE_LEN] {
-    encode_lumaudp2_ctrl34(LUMAUDP2_MSG_REG_CHALLENGE, cookie, echo_req_id, derived_key)
+    let mut pkt = [0u8; LUMAUDP2_REG_CHALLENGE_LEN];
+    pkt[0] = LUMAUDP2_MAGIC;
+    pkt[1] = LUMAUDP2_MSG_REG_CHALLENGE;
+    pkt[2..10].copy_from_slice(&cookie.to_le_bytes());
+    pkt[10..18].copy_from_slice(&echo_req_id.to_le_bytes());
+    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..18]);
+    pkt[18..34].copy_from_slice(&mac);
+    pkt
 }
 
 pub fn encode_lumaudp2_reg_challenge(
@@ -705,7 +689,19 @@ pub fn decode_lumaudp2_reg_challenge_with_key(
     pkt: &[u8],
     derived_key: &[u8; 32],
 ) -> Option<(u64, u64)> {
-    decode_lumaudp2_ctrl34(pkt, LUMAUDP2_MSG_REG_CHALLENGE, derived_key)
+    if pkt.len() != LUMAUDP2_REG_CHALLENGE_LEN
+        || pkt[0] != LUMAUDP2_MAGIC
+        || pkt[1] != LUMAUDP2_MSG_REG_CHALLENGE
+    {
+        return None;
+    }
+    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..18]);
+    if !crate::crypto::constant_time_eq(&expected_mac, &pkt[18..34]) {
+        return None;
+    }
+    let cookie = u64::from_le_bytes(pkt[2..10].try_into().ok()?);
+    let echo_req_id = u64::from_le_bytes(pkt[10..18].try_into().ok()?);
+    Some((cookie, echo_req_id))
 }
 
 pub fn decode_lumaudp2_reg_challenge(pkt: &[u8], expected_token: &str) -> Option<(u64, u64)> {
@@ -783,7 +779,6 @@ struct UdpRelayInner {
     recv_waker: Mutex<Option<std::task::Waker>>,
     local_addrs: Watchable<Vec<CustomAddr>>,
     cellular_bind_target: AtomicU64,
-    conn_tag: AtomicU64,
     reg_state: Mutex<UdpRegState>,
     last_ack_mono_us: AtomicU64,
     last_rebind_mono_us: AtomicU64,
@@ -795,7 +790,6 @@ impl UdpRelayInner {
     fn invalidate_lease(&self) {
         *self.reg_state.lock().unwrap_or_else(|e| e.into_inner()) = UdpRegState::default();
         self.last_ack_mono_us.store(0, Ordering::Release);
-        self.conn_tag.store(0, Ordering::Release);
         self.rtt_us.store(0, Ordering::Release);
     }
 
@@ -859,7 +853,7 @@ impl UdpRelayInner {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let pkt = encode_lumaudp2_reg_req(&self.secret_key, req_id, cookie, 0, &token);
+        let pkt = encode_lumaudp2_reg_req(&self.secret_key, req_id, cookie, &token);
         let target = send_target_addr(is_v6, canonical_socket_addr(relay_sa));
         match sock.try_send_to(&pkt, target) {
             Ok(_) => {}
@@ -1018,7 +1012,6 @@ impl LumaUdpRelayTransport {
                 recv_waker: Mutex::new(None),
                 local_addrs: Watchable::new(initial_addrs),
                 cellular_bind_target: AtomicU64::new(0),
-                conn_tag: AtomicU64::new(0),
                 reg_state: Mutex::new(UdpRegState::default()),
                 last_ack_mono_us: AtomicU64::new(0),
                 last_rebind_mono_us: AtomicU64::new(0),
@@ -1235,7 +1228,7 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                         match pkt[1] {
                             LUMAUDP2_MSG_REG_ACK => {
                                 if configured_relay == Some(from_sa)
-                                    && let Some((tag, echo_req_id)) =
+                                    && let Some(echo_req_id) =
                                         decode_lumaudp2_reg_ack_with_key(pkt, &derived_key)
                                     && echo_req_id != 0
                                 {
@@ -1254,7 +1247,6 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                     };
                                     if let Some(sent_us) = sent_us {
                                         let now_us = (clock_mono_us().max(0) as u64).max(1);
-                                        self.inner.conn_tag.store(tag, Ordering::Release);
                                         self.inner.last_ack_mono_us.store(now_us, Ordering::Release);
                                         if now_us >= sent_us {
                                             self.inner.rtt_us.store(
@@ -2058,7 +2050,7 @@ mod tests {
             let req = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
             assert_eq!(req.cookie, TEST_COOKIE_1);
             assert_ne!(req.req_id, req0.req_id);
-            let ack = encode_lumaudp2_reg_ack(0xAABB_CCDD, req.req_id, TEST_TOK);
+            let ack = encode_lumaudp2_reg_ack(req.req_id, TEST_TOK);
             mock_relay.send_to(&ack, peer).await.unwrap();
 
             // Verify FwdData and subsequent server->client 0x04 Rebind triggers cookie re-challenge + signed RegReq.
@@ -2082,8 +2074,7 @@ mod tests {
                             );
                             mock_relay.send_to(&chall2, peer2).await.unwrap();
                         } else {
-                            let ack2 =
-                                encode_lumaudp2_reg_ack(0xAABB_CCDE, req2.req_id, TEST_TOK);
+                            let ack2 = encode_lumaudp2_reg_ack(req2.req_id, TEST_TOK);
                             mock_relay.send_to(&ack2, peer2).await.unwrap();
                             saw_rereg = true;
                         }
@@ -2140,7 +2131,11 @@ mod tests {
                     _ = std::future::poll_fn(|cx| {
                         let mut slice = [IoSliceMut::new(&mut storage)];
                         let _ = udp_ep.poll_recv(cx, &mut slice, &mut metas, &mut udp_infos);
-                        if udp_tr.inner.conn_tag.load(Ordering::Acquire) == 0xAABB_CCDE {
+                        let done = udp_tr.is_connected() && {
+                            let st = udp_tr.inner.reg_state.lock().unwrap();
+                            st.cached_cookie == TEST_COOKIE_2 && st.pending_req_id == 0
+                        };
+                        if done {
                             Poll::Ready(())
                         } else {
                             Poll::Pending
@@ -2190,11 +2185,11 @@ mod tests {
             let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
             let req = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
             // Send wrong-token ACK and wrong-req_id ACK first; client must reject both.
-            let bad_tok_ack = encode_lumaudp2_reg_ack(0xBAD1, req.req_id, "wrong-tok");
+            let bad_tok_ack = encode_lumaudp2_reg_ack(req.req_id, "wrong-tok");
             mock_relay.send_to(&bad_tok_ack, peer).await.unwrap();
-            let bad_id_ack = encode_lumaudp2_reg_ack(0xBAD2, req.req_id ^ 1, TEST_TOK);
+            let bad_id_ack = encode_lumaudp2_reg_ack(req.req_id ^ 1, TEST_TOK);
             mock_relay.send_to(&bad_id_ack, peer).await.unwrap();
-            let ack = encode_lumaudp2_reg_ack(0xCAFE_BABE, req.req_id, TEST_TOK);
+            let ack = encode_lumaudp2_reg_ack(req.req_id, TEST_TOK);
             mock_relay.send_to(&ack, peer).await.unwrap();
             peer
         });
@@ -2287,8 +2282,7 @@ mod tests {
                     relay.send_to(&chall, peer).await.unwrap();
                     continue;
                 }
-                let tag = if phase == 0 { 0x1111 } else { 0x2222 };
-                let ack = encode_lumaudp2_reg_ack(tag, req.req_id, TEST_TOK);
+                let ack = encode_lumaudp2_reg_ack(req.req_id, TEST_TOK);
                 relay.send_to(&ack, peer).await.unwrap();
                 if phase == 0 {
                     // Simulate Wi-Fi -> 5G IP change immediately (< 20ms) after first challenge.
@@ -2318,7 +2312,11 @@ mod tests {
             std::future::poll_fn(|cx| {
                 let mut slice = [IoSliceMut::new(&mut storage)];
                 let _ = udp_ep.poll_recv(cx, &mut slice, &mut metas, &mut infos);
-                if udp_tr.inner.conn_tag.load(Ordering::Acquire) == 0x1111 {
+                let done = udp_tr.is_connected() && {
+                    let st = udp_tr.inner.reg_state.lock().unwrap();
+                    st.cached_cookie == COOKIE_1 && st.pending_req_id == 0
+                };
+                if done {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -2335,7 +2333,11 @@ mod tests {
             std::future::poll_fn(|cx| {
                 let mut slice = [IoSliceMut::new(&mut storage)];
                 let _ = udp_ep.poll_recv(cx, &mut slice, &mut metas, &mut infos);
-                if udp_tr.inner.conn_tag.load(Ordering::Acquire) == 0x2222 {
+                let done = udp_tr.is_connected() && {
+                    let st = udp_tr.inner.reg_state.lock().unwrap();
+                    st.cached_cookie == COOKIE_2 && st.pending_req_id == 0
+                };
+                if done {
                     Poll::Ready(())
                 } else {
                     Poll::Pending

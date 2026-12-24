@@ -16,10 +16,10 @@ pub const LUMAUDP2_MSG_ID_ACQUIRE_ACK: u8 = 0x06;
 pub const LUMAUDP2_MSG_ID_RESOLVE_REQ: u8 = 0x07;
 pub const LUMAUDP2_MSG_ID_RESOLVE_ACK: u8 = 0x08;
 
-pub const LUMAUDP2_ID_ACQUIRE_REQ_LEN: usize = 124;
-pub const LUMAUDP2_ID_ACQUIRE_ACK_LEN: usize = 72;
-pub const LUMAUDP2_ID_RESOLVE_REQ_LEN: usize = 40;
-pub const LUMAUDP2_ID_RESOLVE_ACK_LEN: usize = 72;
+pub const LUMAUDP2_ID_ACQUIRE_REQ_LEN: usize = 122;
+pub const LUMAUDP2_ID_ACQUIRE_ACK_LEN: usize = 71;
+pub const LUMAUDP2_ID_RESOLVE_REQ_LEN: usize = 38;
+pub const LUMAUDP2_ID_RESOLVE_ACK_LEN: usize = 71;
 
 pub const REGISTRY_STATUS_OK: u8 = 0x00;
 pub const REGISTRY_STATUS_NOT_FOUND: u8 = 0x01;
@@ -47,7 +47,6 @@ pub fn random_registry_req_id() -> Result<u64, String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdAcquireReq {
-    pub flags: u16,
     pub client_pubkey: EndpointId,
     pub req_id: u64,
 }
@@ -74,9 +73,9 @@ pub struct IdResolveAck {
     pub endpoint_id: Option<EndpointId>,
 }
 
-/// Encodes a 124-byte `0x05 IdAcquireReq` packet:
-/// `[0] 0x4C | [1] 0x05 | [2..4] flags | [4..36] pubkey | [36..44] req_id
-///  | [44..60] token_proof(16B over 0..44) | [60..124] ed25519_sig(64B over 0..60)`.
+/// Encodes a 122-byte `0x05 IdAcquireReq` packet:
+/// `[0] 0x4C | [1] 0x05 | [2..34] pubkey | [34..42] req_id
+///  | [42..58] token_proof(16B over 0..42) | [58..122] ed25519_sig(64B over 0..58)`.
 pub fn encode_id_acquire_req(
     secret_key: &SecretKey,
     req_id: u64,
@@ -85,17 +84,16 @@ pub fn encode_id_acquire_req(
     let mut pkt = [0u8; LUMAUDP2_ID_ACQUIRE_REQ_LEN];
     pkt[0] = LUMAUDP2_MAGIC;
     pkt[1] = LUMAUDP2_MSG_ID_ACQUIRE_REQ;
-    pkt[2..4].copy_from_slice(&0u16.to_le_bytes());
-    pkt[4..36].copy_from_slice(secret_key.public().as_bytes());
-    pkt[36..44].copy_from_slice(&req_id.to_le_bytes());
-    let proof = compute_lumaudp2_token_proof(relay_token, &pkt[0..44]);
-    pkt[44..60].copy_from_slice(&proof);
-    let sig = secret_key.sign(&pkt[0..60]);
-    pkt[60..124].copy_from_slice(&sig.to_bytes());
+    pkt[2..34].copy_from_slice(secret_key.public().as_bytes());
+    pkt[34..42].copy_from_slice(&req_id.to_le_bytes());
+    let proof = compute_lumaudp2_token_proof(relay_token, &pkt[0..42]);
+    pkt[42..58].copy_from_slice(&proof);
+    let sig = secret_key.sign(&pkt[0..58]);
+    pkt[58..122].copy_from_slice(&sig.to_bytes());
     pkt
 }
 
-/// Decodes and verifies a 124-byte `0x05 IdAcquireReq` packet using a pre-derived BLAKE3 key.
+/// Decodes and verifies a 122-byte `0x05 IdAcquireReq` packet using a pre-derived BLAKE3 key.
 /// Verifies `token_proof` in constant time BEFORE Ed25519 signature verification.
 pub fn decode_id_acquire_req_with_key(
     pkt: &[u8],
@@ -107,30 +105,31 @@ pub fn decode_id_acquire_req_with_key(
     {
         return Err("invalid IdAcquireReq framing".to_string());
     }
-    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..44]);
-    if !constant_time_eq(&expected_proof, &pkt[44..60]) {
+    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..42]);
+    if !constant_time_eq(&expected_proof, &pkt[42..58]) {
         return Err("IdAcquireReq token_proof invalid".to_string());
     }
-    let flags = u16::from_le_bytes([pkt[2], pkt[3]]);
-    let pk_bytes: [u8; 32] = pkt[4..36].try_into().expect("32B");
+    let pk_bytes: [u8; 32] = pkt[2..34].try_into().expect("32B");
     let client_pubkey =
         EndpointId::from_bytes(&pk_bytes).map_err(|e| format!("invalid client pubkey: {e}"))?;
-    let req_id = u64::from_le_bytes(pkt[36..44].try_into().expect("8B"));
-    let sig_bytes: [u8; 64] = pkt[60..124].try_into().expect("64B");
+    let req_id = u64::from_le_bytes(pkt[34..42].try_into().expect("8B"));
+    if req_id == 0 {
+        return Err("IdAcquireReq req_id must be non-zero".to_string());
+    }
+    let sig_bytes: [u8; 64] = pkt[58..122].try_into().expect("64B");
     let sig = Signature::from_bytes(&sig_bytes);
     client_pubkey
-        .verify(&pkt[0..60], &sig)
+        .verify(&pkt[0..58], &sig)
         .map_err(|e| format!("IdAcquireReq signature invalid: {e}"))?;
     Ok(IdAcquireReq {
-        flags,
         client_pubkey,
         req_id,
     })
 }
 
-/// Encodes an authenticated 72-byte `0x06 IdAcquireAck` packet:
-/// `[0] 0x4C | [1] 0x06 | [2] status | [3] 0 | [4..12] echo_req_id | [12..44] pubkey
-///  | [44..56] code(12B) | [56..72] ack_mac(16B keyed BLAKE3 over 0..56)`.
+/// Encodes an authenticated 71-byte `0x06 IdAcquireAck` packet:
+/// `[0] 0x4C | [1] 0x06 | [2] status | [3..11] echo_req_id | [11..43] pubkey
+///  | [43..55] code(12B) | [55..71] ack_mac(16B keyed BLAKE3 over 0..55)`.
 pub fn encode_id_acquire_ack_with_key(
     status: u8,
     echo_req_id: u64,
@@ -142,16 +141,15 @@ pub fn encode_id_acquire_ack_with_key(
     pkt[0] = LUMAUDP2_MAGIC;
     pkt[1] = LUMAUDP2_MSG_ID_ACQUIRE_ACK;
     pkt[2] = status;
-    pkt[3] = 0;
-    pkt[4..12].copy_from_slice(&echo_req_id.to_le_bytes());
-    pkt[12..44].copy_from_slice(client_pubkey.as_bytes());
-    pkt[44..56].copy_from_slice(device_code);
-    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..56]);
-    pkt[56..72].copy_from_slice(&mac);
+    pkt[3..11].copy_from_slice(&echo_req_id.to_le_bytes());
+    pkt[11..43].copy_from_slice(client_pubkey.as_bytes());
+    pkt[43..55].copy_from_slice(device_code);
+    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..55]);
+    pkt[55..71].copy_from_slice(&mac);
     pkt
 }
 
-/// Decodes and MAC-verifies a 72-byte `0x06 IdAcquireAck` packet in constant time.
+/// Decodes and MAC-verifies a 71-byte `0x06 IdAcquireAck` packet in constant time.
 pub fn decode_id_acquire_ack_with_key(
     pkt: &[u8],
     derived_key: &[u8; 32],
@@ -162,15 +160,15 @@ pub fn decode_id_acquire_ack_with_key(
     {
         return None;
     }
-    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..56]);
-    if !constant_time_eq(&expected_mac, &pkt[56..72]) {
+    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..55]);
+    if !constant_time_eq(&expected_mac, &pkt[55..71]) {
         return None;
     }
     let status = pkt[2];
-    let echo_req_id = u64::from_le_bytes(pkt[4..12].try_into().ok()?);
-    let pk_bytes: [u8; 32] = pkt[12..44].try_into().ok()?;
+    let echo_req_id = u64::from_le_bytes(pkt[3..11].try_into().ok()?);
+    let pk_bytes: [u8; 32] = pkt[11..43].try_into().ok()?;
     let client_pubkey = EndpointId::from_bytes(&pk_bytes).ok()?;
-    let device_code: [u8; 12] = pkt[44..56].try_into().ok()?;
+    let device_code: [u8; 12] = pkt[43..55].try_into().ok()?;
     Some(IdAcquireAck {
         status,
         echo_req_id,
@@ -179,8 +177,8 @@ pub fn decode_id_acquire_ack_with_key(
     })
 }
 
-/// Encodes a 40-byte `0x07 IdResolveReq` packet:
-/// `[0] 0x4C | [1] 0x07 | [2..10] req_id | [10..22] code(12B) | [22..24] 0 | [24..40] token_proof(16B over 0..24)`.
+/// Encodes a 38-byte `0x07 IdResolveReq` packet:
+/// `[0] 0x4C | [1] 0x07 | [2..10] req_id | [10..22] code(12B) | [22..38] token_proof(16B over 0..22)`.
 pub fn encode_id_resolve_req(
     req_id: u64,
     device_code: &[u8; 12],
@@ -191,9 +189,8 @@ pub fn encode_id_resolve_req(
     pkt[1] = LUMAUDP2_MSG_ID_RESOLVE_REQ;
     pkt[2..10].copy_from_slice(&req_id.to_le_bytes());
     pkt[10..22].copy_from_slice(device_code);
-    pkt[22..24].copy_from_slice(&0u16.to_le_bytes());
-    let proof = compute_lumaudp2_token_proof(relay_token, &pkt[0..24]);
-    pkt[24..40].copy_from_slice(&proof);
+    let proof = compute_lumaudp2_token_proof(relay_token, &pkt[0..22]);
+    pkt[22..38].copy_from_slice(&proof);
     pkt
 }
 
@@ -207,11 +204,14 @@ pub fn decode_id_resolve_req_with_key(
     {
         return Err("invalid IdResolveReq framing".to_string());
     }
-    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..24]);
-    if !constant_time_eq(&expected_proof, &pkt[24..40]) {
+    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..22]);
+    if !constant_time_eq(&expected_proof, &pkt[22..38]) {
         return Err("IdResolveReq token_proof invalid".to_string());
     }
     let req_id = u64::from_le_bytes(pkt[2..10].try_into().expect("8B"));
+    if req_id == 0 {
+        return Err("IdResolveReq req_id must be non-zero".to_string());
+    }
     let device_code: [u8; 12] = pkt[10..22].try_into().expect("12B");
     Ok(IdResolveReq {
         req_id,
@@ -219,9 +219,9 @@ pub fn decode_id_resolve_req_with_key(
     })
 }
 
-/// Encodes an authenticated 72-byte `0x08 IdResolveAck` packet:
-/// `[0] 0x4C | [1] 0x08 | [2] status | [3] 0 | [4..12] echo_req_id | [12..24] code(12B)
-///  | [24..56] endpoint_id(32B) | [56..72] ack_mac(16B keyed BLAKE3 over 0..56)`.
+/// Encodes an authenticated 71-byte `0x08 IdResolveAck` packet:
+/// `[0] 0x4C | [1] 0x08 | [2] status | [3..11] echo_req_id | [11..23] code(12B)
+///  | [23..55] endpoint_id(32B) | [55..71] ack_mac(16B keyed BLAKE3 over 0..55)`.
 pub fn encode_id_resolve_ack_with_key(
     status: u8,
     echo_req_id: u64,
@@ -233,18 +233,17 @@ pub fn encode_id_resolve_ack_with_key(
     pkt[0] = LUMAUDP2_MAGIC;
     pkt[1] = LUMAUDP2_MSG_ID_RESOLVE_ACK;
     pkt[2] = status;
-    pkt[3] = 0;
-    pkt[4..12].copy_from_slice(&echo_req_id.to_le_bytes());
-    pkt[12..24].copy_from_slice(device_code);
+    pkt[3..11].copy_from_slice(&echo_req_id.to_le_bytes());
+    pkt[11..23].copy_from_slice(device_code);
     if let Some(ep) = endpoint_id {
-        pkt[24..56].copy_from_slice(ep.as_bytes());
+        pkt[23..55].copy_from_slice(ep.as_bytes());
     }
-    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..56]);
-    pkt[56..72].copy_from_slice(&mac);
+    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..55]);
+    pkt[55..71].copy_from_slice(&mac);
     pkt
 }
 
-/// Decodes and MAC-verifies a 72-byte `0x08 IdResolveAck` packet in constant time.
+/// Decodes and MAC-verifies a 71-byte `0x08 IdResolveAck` packet in constant time.
 pub fn decode_id_resolve_ack_with_key(
     pkt: &[u8],
     derived_key: &[u8; 32],
@@ -255,15 +254,15 @@ pub fn decode_id_resolve_ack_with_key(
     {
         return None;
     }
-    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..56]);
-    if !constant_time_eq(&expected_mac, &pkt[56..72]) {
+    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..55]);
+    if !constant_time_eq(&expected_mac, &pkt[55..71]) {
         return None;
     }
     let status = pkt[2];
-    let echo_req_id = u64::from_le_bytes(pkt[4..12].try_into().ok()?);
-    let device_code: [u8; 12] = pkt[12..24].try_into().ok()?;
+    let echo_req_id = u64::from_le_bytes(pkt[3..11].try_into().ok()?);
+    let device_code: [u8; 12] = pkt[11..23].try_into().ok()?;
     let endpoint_id = if status == REGISTRY_STATUS_OK {
-        let ep_bytes: [u8; 32] = pkt[24..56].try_into().ok()?;
+        let ep_bytes: [u8; 32] = pkt[23..55].try_into().ok()?;
         Some(EndpointId::from_bytes(&ep_bytes).ok()?)
     } else {
         None
