@@ -12,7 +12,7 @@
 LumaIOS/
 ├── project.yml                  # XcodeGen 工程唯一声明源（用于生成 Luma.xcodeproj）
 ├── sync_rust_core.ps1           # 从 ../Luma/crates/luma-net 镜像源码并重生成 Swift 绑定的脚本
-├── build_ios_ci.ps1             # 通过 GitHub Actions 远程编译/单测并拉回本地 IPA 的标准脚本
+├── build_ios_ci.ps1             # 一键提交/推送、静默等待 GitHub Actions CI、拉回校验 IPA 并输出精简诊断结果的唯一发布工具
 ├── .github/workflows/ios.yml    # macOS CI 自动构建 XCFramework、执行 LumaTests 与打包 IPA 流水线
 ├── rust-core/                   # 自动镜像的 luma-net 副本（保证仓库独立自包含构建，禁手改）
 ├── LumaKit/                     # 本地 Swift Package（封装 LumaFFI.xcframework 与自动生成的 luma.swift）
@@ -36,12 +36,17 @@ LumaIOS/
 3. **单一采集管线与零拷贝热路径**：
    - 视频采集、辅助预览与二维码扫描统一复用单一相机采集管线，未连接且无预览需求时保持待机停机省电；相机帧率、曝光与对焦参数设置必须严格钳制在当前激活格式的合法区间内。
    - 高帧率编码输出直推 Rust 核心时保持底层内存块指针直读，避免逐帧内存拷贝；录制及断点续传尾流排空切入后台时须申请后台任务保活防止数据截断，且 5G 蜂窝热备严格门控至 `MODE_RECORD` 及排空未完期间。
-4. **GitHub Actions 唯一远程编译验证与公开仓隔离红线**：
-   - Windows 开发机无 Xcode/Swift 工具链，**所有 Swift 语法校验、`LumaTests` 单元测试与 iOS IPA 构建验证必须通过 GitHub Actions（`.github/workflows/ios.yml`）在 macOS runner 执行**，并在完成后通过 `.\build_ios_ci.ps1`（或 `gh run download`）将 `Luma-unsigned.ipa` 下载回本地 `build/ipa/`（已加入 `.gitignore`）。
+4. **GitHub Actions 强制发布闭环、低 Token 工具化流程与公开仓隔离红线**：
+   - **强制触发时机**：凡涉及**较大修改**（功能新增/重构、核心采集/编码/网络逻辑或跨端契约变更），或**经用户反馈测试成功的修改**，必须及时推送至 GitHub 触发 macOS Actions（`.github/workflows/ios.yml`）执行远程 Swift 编译、`LumaTests` 单元测试与 IPA 打包验证。
+   - **闭环修复铁律（不通过不收尾）**：
+     - CI 通过（`RESULT: SUCCESS`）后，工具自动原子下载并校验最新 `build/ipa/Luma-unsigned.ipa`（含 ZIP 完整性与 SHA-256），及时交付用户；
+     - CI 失败（`RESULT: FAILED` 且 `FAILURE_KIND: build_or_test_failed`）时，必须依据工具输出的 `DIAGNOSTICS`（必要时再按需读取 `FULL_LOG`）查明根因并修复，然后重新运行发布工具，循环直至 `RESULT: SUCCESS` 并产出最新 IPA；
+     - 若返回 `FAILURE_KIND: infra_runner_unavailable`（工具已自动重试 1 次），明确告知用户系 GitHub macOS runner 容量故障而非代码问题，待恢复后用 `-Trigger` 重试。
+   - **唯一发布工具与省 Token 规则**：Windows 开发机无 Xcode/Swift 工具链，**所有发布与远程验证一律直接运行 `.\build_ios_ci.ps1` 单一工具**（支持 `-CommitMessage "<msg>"` 自动暂存提交并推送，或已提交后运行 `-Push`；`rust-core/` 有改动时自动先本地 `cargo check` 快速拦截），**严禁 AI 手工拆步执行 `git push` / `gh run list` / `gh run watch` / `gh run view --log` / `gh run download` / `Get-FileHash` 等多轮命令，也严禁在等待期间轮询**（以后台异步方式执行并等待其结束通知，通常 4–8 分钟；脚本静默轮询并在结束时输出单段紧凑结果，退出码 `0` = 成功、`1` = 预检/构建/单测失败、`2` = runner 故障/超时，可选 `-Json`）。
    - **仅 `LumaIOS` 允许推送至 GitHub（Public 仓库）**；严禁将关联仓库 `../Luma` 或 `../LumaAndroid` 上传/推送至 GitHub。
    - **当前快速联调阶段直接推送跑通流程**：`LumaIOS`（含从 `../Luma/crates/luma-net` 同步的内置联调中继默认参数）可直接推送至 GitHub 触发 macOS CI 编译与 IPA 构建，无需拦截内置中继默认参数；正式上线前再统一切换服务器与密钥配置（届时改用 GitHub Actions Secrets `LUMA_DEFAULT_*` 在构建期注入）。
 
-## 三、 跨仓同步与验证命令
+## 三、 跨仓同步与一键发布验证命令
 
 ```powershell
 # 1. Windows / 跨平台开发机：同步 ../Luma/crates/luma-net 并重新生成 luma.swift 绑定
@@ -50,7 +55,10 @@ LumaIOS/
 # 2. 校验镜像后的 rust-core 在 mobile 特性下零警告编译通过
 cargo check --manifest-path rust-core/Cargo.toml --no-default-features --features mobile
 
-# 3. 推送已提交代码至 GitHub，等待 macOS Actions 完成编译/单测并下载 IPA 回本地 build\ipa\Luma-unsigned.ipa
+# 3. 一键提交（可选）、推送、静默等待 macOS Actions、下载校验 build\ipa\Luma-unsigned.ipa 并返回精简结果
+#    方式 A：自动暂存提交当前改动并推送打包（最省步骤/Token）
+.\build_ios_ci.ps1 -CommitMessage "fix: <summary>"
+#    方式 B：已提交后直接推送打包（遇 runner 故障重跑用 -Trigger；输出 JSON 加 -Json）
 .\build_ios_ci.ps1 -Push
 ```
 
