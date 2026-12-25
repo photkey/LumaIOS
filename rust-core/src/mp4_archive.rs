@@ -310,6 +310,12 @@ where
         file.write_all(&owned)
             .map_err(|e| format!("write mp4 finalize patch at {offset}: {e}"))?;
     }
+    tracing::info!(
+        path = %mp4_path.display(),
+        rotation_90 = ?spec.rotation_90,
+        mirror_h = spec.mirror_h,
+        "wrote mp4 tkhd orientation matrix"
+    );
 
     if cancel.load(Ordering::Acquire) {
         return Err("archive cancelled".to_string());

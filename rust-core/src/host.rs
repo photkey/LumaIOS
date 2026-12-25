@@ -27,9 +27,10 @@ use crate::protocol::{
     EpochSpoolSummary, FLAG_KEYFRAME, HostMsg, IrohRelayMode, LTP_FRAME_HEADER_LEN,
     LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader,
     LumaRoutingMode, MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection, NetHostEvent,
-    PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PersistedPairedDevice, PersistedPairedStore,
-    TrackDrainProgress, TrackSpec, TrackStopReason, TransportPolicy, UNI_STREAM_BACKFILL,
-    UNI_STREAM_LIVE_FRAME, VideoPostParams, accept_ctrl_uni, encode_endpoint_id,
+    PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PeerMetadataUpdate, PersistedPairedDevice,
+    PersistedPairedStore, TrackDrainProgress, TrackSpec, TrackStopReason, TransportPolicy,
+    UNI_STREAM_BACKFILL, UNI_STREAM_LIVE_FRAME, VideoPostParams, accept_ctrl_uni,
+    encode_endpoint_id,
     format_device_display_name, format_protocol_version_mismatch, next_conn_gen,
     normalize_device_code, open_ctrl_uni, parse_endpoint_id, read_ctrl_msg, reject_ctrl_uni,
     write_ctrl_msg,
@@ -285,6 +286,26 @@ impl HostShared {
                     .unwrap_or(false)
             })
             .cloned()
+    }
+
+    fn offline_paired_peer_ids(&self) -> Vec<EndpointId> {
+        let online_ids: std::collections::HashSet<String> = {
+            let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers
+                .iter()
+                .filter(|(_, h)| h.alive.load(Ordering::Acquire))
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let guard = self
+            .paired_devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|(dev_id, _)| !online_ids.contains(*dev_id))
+            .filter_map(|(_, entry)| parse_endpoint_id(&entry.peer_endpoint_id).ok())
+            .collect()
     }
 
     fn resolve_local_device_code_hint(&self, device_code: &str) -> Option<EndpointId> {
@@ -1089,6 +1110,7 @@ impl LumaHost {
             peer_endpoint_id: canonical_peer_code.clone(),
             alias: clean_alias.clone(),
             saved_selection: None,
+            mirror_vertical: false,
             active_preset: PRESET_NATIVE_CLEAR.to_string(),
             saved_post: VideoPostParams::native_clear(),
         };
@@ -1247,52 +1269,16 @@ impl LumaHost {
         }
     }
 
-    pub fn set_peer_selection(&self, device_id: &str, selection: MediaSelection) -> bool {
-        let persisted = selection.without_transient_focus();
-        let updated = {
-            let mut guard = self
-                .shared
-                .paired_devices
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get_mut(device_id)
-                && entry.saved_selection.as_ref() != Some(&persisted)
-            {
-                entry.saved_selection = Some(persisted);
-                true
-            } else {
-                false
-            }
-        };
-        if updated {
-            self.shared.schedule_persist_paired_devices();
-        }
-        updated
-    }
-
     pub fn send_media_selection(&self, device_id: &str, selection: MediaSelection) -> bool {
-        let sent = {
-            let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-            peers.get(device_id).is_some_and(|peer| {
-                peer.ctrl_tx
-                    .send(HostMsg::ApplyMediaSelection(selection.clone()))
-                    .is_ok()
-            })
-        };
-        self.set_peer_selection(device_id, selection);
-        sent
+        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.get(device_id).is_some_and(|peer| {
+            peer.ctrl_tx
+                .send(HostMsg::ApplyMediaSelection(selection))
+                .is_ok()
+        })
     }
 
-    pub fn sync_peers_metadata(
-        &self,
-        peers: &[(
-            String,
-            String,
-            Option<MediaSelection>,
-            String,
-            VideoPostParams,
-        )],
-    ) -> bool {
+    pub fn sync_peers_metadata(&self, peers: &[PeerMetadataUpdate]) -> bool {
         let updated = {
             let mut guard = self
                 .shared
@@ -1300,24 +1286,28 @@ impl LumaHost {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let mut dirty = false;
-            for (device_id, alias, sel, active_preset, post) in peers {
-                let Some(entry) = guard.get_mut(device_id) else {
+            for update in peers {
+                let Some(entry) = guard.get_mut(&update.device_id) else {
                     continue;
                 };
-                if entry.alias != *alias {
-                    entry.alias = alias.clone();
+                if entry.alias != update.alias {
+                    entry.alias = update.alias.clone();
                     dirty = true;
                 }
-                if let Some(s) = sel {
+                if let Some(s) = &update.saved_selection {
                     let clean_sel = s.without_transient_focus();
                     if entry.saved_selection.as_ref() != Some(&clean_sel) {
                         entry.saved_selection = Some(clean_sel);
                         dirty = true;
                     }
                 }
-                let clamped = post.clamped();
-                if entry.active_preset != *active_preset || entry.saved_post != clamped {
-                    entry.active_preset = active_preset.clone();
+                if entry.mirror_vertical != update.mirror_vertical {
+                    entry.mirror_vertical = update.mirror_vertical;
+                    dirty = true;
+                }
+                let clamped = update.saved_post.clamped();
+                if entry.active_preset != update.active_preset || entry.saved_post != clamped {
+                    entry.active_preset = update.active_preset.clone();
                     entry.saved_post = clamped;
                     dirty = true;
                 }
@@ -2390,32 +2380,82 @@ fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<
     }
 }
 
+fn spawn_wake_knock_burst(shared: Arc<HostShared>) {
+    tokio::spawn(async move {
+        let targets = shared.offline_paired_peer_ids();
+        if targets.is_empty() {
+            return;
+        }
+        let mut sent = 0usize;
+        for peer_id in &targets {
+            if shared.udp_relay_transport.send_wake_knock(peer_id) {
+                sent += 1;
+            }
+        }
+        tracing::info!(
+            offline_paired = targets.len(),
+            sent, "LUMAUDP2 wake knock burst #1 sent to offline paired devices"
+        );
+        tokio::select! {
+            _ = shared.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+        }
+        if !shared.udp_relay_transport.is_connected() {
+            return;
+        }
+        let remaining = shared.offline_paired_peer_ids();
+        if remaining.is_empty() {
+            return;
+        }
+        let mut resent = 0usize;
+        for peer_id in &remaining {
+            if shared.udp_relay_transport.send_wake_knock(peer_id) {
+                resent += 1;
+            }
+        }
+        tracing::info!(
+            offline_paired = remaining.len(),
+            resent, "LUMAUDP2 wake knock burst #2 sent to still-offline paired devices"
+        );
+    });
+}
+
 fn spawn_relay_status_monitor(shared: Arc<HostShared>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         let mut last_state: Option<(bool, bool, Option<u32>)> = None;
+        let mut last_knock_epoch = 0u64;
         let mut tick_idx = 0u32;
         loop {
-            tokio::select! {
+            let is_timer_tick = tokio::select! {
                 _ = shared.shutdown.cancelled() => break,
-                _ = interval.tick() => {
-                    tick_idx = tick_idx.wrapping_add(1);
-                    if tick_idx.is_multiple_of(10) {
-                        shared.udp_relay_transport.refresh_registration();
-                    }
-                    let iroh_relay_online = shared.endpoint.addr().relay_urls().next().is_some();
-                    let udp_connected = shared.udp_relay_transport.is_connected();
-                    let udp_rtt = shared.udp_relay_transport.rtt_ms();
-                    let cur = (iroh_relay_online, udp_connected, udp_rtt);
-                    if last_state != Some(cur) {
-                        last_state = Some(cur);
-                        shared.emit(NetHostEvent::RelayStatusChanged {
-                            iroh_relay_online,
-                            udp_relay_connected: udp_connected,
-                            udp_relay_rtt_ms: udp_rtt,
-                        });
-                    }
+                _ = shared.udp_relay_transport.reg_ack_notified() => false,
+                _ = interval.tick() => true,
+            };
+            if is_timer_tick {
+                tick_idx = tick_idx.wrapping_add(1);
+                if tick_idx.is_multiple_of(10) {
+                    shared.udp_relay_transport.refresh_registration();
                 }
+            }
+            let iroh_relay_online = shared.endpoint.addr().relay_urls().next().is_some();
+            let udp_connected = shared.udp_relay_transport.is_connected();
+            let udp_rtt = shared.udp_relay_transport.rtt_ms();
+            if udp_connected {
+                let epoch = shared.udp_relay_transport.connected_epoch();
+                if epoch > 0 && epoch != last_knock_epoch {
+                    last_knock_epoch = epoch;
+                    spawn_wake_knock_burst(Arc::clone(&shared));
+                }
+            }
+            let cur = (iroh_relay_online, udp_connected, udp_rtt);
+            if last_state != Some(cur) {
+                last_state = Some(cur);
+                shared.emit(NetHostEvent::RelayStatusChanged {
+                    iroh_relay_online,
+                    udp_relay_connected: udp_connected,
+                    udp_relay_rtt_ms: udp_rtt,
+                });
             }
         }
     })
@@ -2471,6 +2511,8 @@ pub fn parse_paired_store_bytes(
     for mut dev in store.devices {
         if let Some(sel) = dev.saved_selection.take() {
             dev.saved_selection = Some(sel.without_transient_focus());
+        } else {
+            dev.mirror_vertical = false;
         }
         dev.saved_post = dev.saved_post.clamped();
         map.insert(dev.device_id.clone(), dev);
@@ -2505,6 +2547,28 @@ fn load_paired_store_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{AntibandingMode, ExposureMode, FocusMode};
+
+    fn sample_selection(rot: i32, mirror_h: bool) -> MediaSelection {
+        MediaSelection {
+            live_profile_id: "1440x1080@60".to_string(),
+            live_bitrate_bps: 6_000_000,
+            record_profile_id: "1440x1080@120".to_string(),
+            record_bitrate_bps: 16_000_000,
+            lens_id: "back-0".to_string(),
+            rotation_adjustment_degrees: rot,
+            zoom_ratio_x100: 100,
+            exposure_compensation: 0,
+            antibanding_mode: AntibandingMode::Auto,
+            mirror_horizontal: mirror_h,
+            exposure_mode: ExposureMode::Auto,
+            exposure_time_ns: 0,
+            sensitivity_iso: 0,
+            focus_mode: FocusMode::Auto,
+            focus_distance_millidiopters: 0,
+            isp_denoise_minimal: true,
+        }
+    }
 
     #[test]
     fn schema_v4_paired_store_is_cleanly_reset_on_v5() {
@@ -2516,5 +2580,144 @@ mod tests {
         assert!(map.is_empty());
         assert!(reset_reason.is_some());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn schema_v5_without_mirror_vertical_loads_losslessly_and_skips_false_on_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("paired_devices.json");
+        let sel = sample_selection(90, true);
+        let legacy_v5_json = serde_json::json!({
+            "schema_version": PAIRED_STORE_SCHEMA_VERSION,
+            "devices": [{
+                "device_id": "582910473621",
+                "peer_endpoint_id": "peer-v5-compat",
+                "alias": "1号机位",
+                "saved_selection": sel,
+                "active_preset": PRESET_NATIVE_CLEAR,
+                "saved_post": VideoPostParams::native_clear(),
+            }]
+        });
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&legacy_v5_json).expect("serialize v5"),
+        )
+        .expect("write v5");
+
+        let (map, reset_reason) = load_paired_store_file(Some(&path));
+        assert!(reset_reason.is_none());
+        assert!(path.exists());
+        let dev = map.get("582910473621").expect("loaded device");
+        assert!(!dev.mirror_vertical);
+        assert_eq!(dev.alias, "1号机位");
+        assert_eq!(dev.saved_selection.as_ref(), Some(&sel));
+        assert_eq!(dev.active_preset, PRESET_NATIVE_CLEAR);
+
+        // Saving with mirror_vertical == false must omit the key for rollback safety.
+        let store_false = PersistedPairedStore {
+            schema_version: PAIRED_STORE_SCHEMA_VERSION,
+            devices: vec![dev.clone()],
+        };
+        save_paired_store_file(&path, &store_false).expect("save false");
+        let text_false = std::fs::read_to_string(&path).expect("read false");
+        assert!(
+            !text_false.contains("\"mirror_vertical\""),
+            "mirror_vertical=false must be omitted from JSON"
+        );
+
+        // Saving with mirror_vertical == true must write the key and roundtrip cleanly.
+        let mut dev_true = dev.clone();
+        dev_true.mirror_vertical = true;
+        let store_true = PersistedPairedStore {
+            schema_version: PAIRED_STORE_SCHEMA_VERSION,
+            devices: vec![dev_true.clone()],
+        };
+        save_paired_store_file(&path, &store_true).expect("save true");
+        let text_true = std::fs::read_to_string(&path).expect("read true");
+        assert!(text_true.contains("\"mirror_vertical\": true"));
+        let (reloaded, reason2) = load_paired_store_file(Some(&path));
+        assert!(reason2.is_none());
+        assert_eq!(reloaded.get("582910473621"), Some(&dev_true));
+    }
+
+    #[tokio::test]
+    async fn sync_peers_metadata_updates_selection_and_mirror_vertical_independently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("paired_devices.json");
+        let folded_sel = sample_selection(180, true);
+        let initial = PersistedPairedStore {
+            schema_version: PAIRED_STORE_SCHEMA_VERSION,
+            devices: vec![PersistedPairedDevice {
+                device_id: "582910473621".to_string(),
+                peer_endpoint_id: "peer-sync-test".to_string(),
+                alias: "主视角".to_string(),
+                saved_selection: Some(folded_sel.clone()),
+                mirror_vertical: false,
+                active_preset: PRESET_NATIVE_CLEAR.to_string(),
+                saved_post: VideoPostParams::native_clear(),
+            }],
+        };
+        save_paired_store_file(&path, &initial).expect("seed paired db");
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(path.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+
+        // Same wire selection (180°, H=true), but UI decomposition flipped from
+        // (180°, H=true, V=false) to (0°, H=false, V=true): mirror_vertical alone must mark dirty.
+        let update = PeerMetadataUpdate {
+            device_id: "582910473621".to_string(),
+            alias: "主视角".to_string(),
+            saved_selection: Some(folded_sel.clone()),
+            mirror_vertical: true,
+            active_preset: PRESET_NATIVE_CLEAR.to_string(),
+            saved_post: VideoPostParams::native_clear(),
+        };
+        assert!(host.sync_peers_metadata(std::slice::from_ref(&update)));
+        assert!(!host.sync_peers_metadata(std::slice::from_ref(&update)));
+
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (map, _) = load_paired_store_file(Some(&path));
+            if map.get("582910473621").is_some_and(|d| d.mirror_vertical) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "mirror_vertical=true was not persisted"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Flipping back to false must also mark dirty and omit the key on disk.
+        let update_off = PeerMetadataUpdate {
+            mirror_vertical: false,
+            ..update
+        };
+        assert!(host.sync_peers_metadata(std::slice::from_ref(&update_off)));
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let raw = std::fs::read_to_string(&path).unwrap_or_default();
+            if !raw.contains("\"mirror_vertical\"") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl2,
+                "mirror_vertical=false was not persisted"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        host.shutdown().await;
     }
 }

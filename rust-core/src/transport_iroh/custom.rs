@@ -15,7 +15,7 @@ use iroh::endpoint::transports::{
 use iroh::{EndpointId, SecretKey};
 use iroh_base::{CustomAddr, Signature};
 use n0_watcher::Watchable;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::clock::clock_mono_us;
 use crate::protocol::LumaRoutingMode;
@@ -36,6 +36,10 @@ pub const LUMAUDP2_REG_ACK_LEN: usize = 26;
 pub const LUMAUDP2_REG_CHALLENGE_LEN: usize = 34;
 pub const LUMAUDP2_FWD_HDR_LEN: usize = 10;
 pub const LUMAUDP2_REBIND_LEN: usize = 2;
+/// 8-byte magic prefix for authenticated 64-byte Wake-on-Relay knocks inside `0x03 FwdData`.
+/// First byte `0x00` violates RFC 9000 QUIC Fixed Bit (=1), so older clients silently drop it.
+pub const LUMAUDP2_WAKE_KNOCK_MAGIC: [u8; 8] = *b"\x00LUMAWK1";
+pub const LUMAUDP2_WAKE_KNOCK_LEN: usize = 64;
 const REBIND_CLIENT_COOLDOWN_US: u64 = 200_000; // 200ms
 const REG_INFLIGHT_COOLDOWN_US: u64 = 250_000; // 250ms (> 100ms relay CHALLENGE_RATE_LIMIT)
 const UDP_RELAY_LEASE_US: u64 = 60_000_000; // 60s registration lease
@@ -722,6 +726,63 @@ pub fn is_lumaudp2_rebind(pkt: &[u8]) -> bool {
         && pkt[1] == LUMAUDP2_MSG_REBIND
 }
 
+/// Encodes a 64-byte authenticated Wake-on-Relay payload carried inside `0x03 FwdData`:
+/// `[magic:8B "\x00LUMAWK1"][nonce:8B LE][host_pubkey:32B][token_mac:16B]`.
+pub fn encode_lumaudp2_wake_knock_with_key(
+    host_id: &EndpointId,
+    nonce: u64,
+    derived_key: &[u8; 32],
+) -> [u8; LUMAUDP2_WAKE_KNOCK_LEN] {
+    let mut payload = [0u8; LUMAUDP2_WAKE_KNOCK_LEN];
+    payload[0..8].copy_from_slice(&LUMAUDP2_WAKE_KNOCK_MAGIC);
+    payload[8..16].copy_from_slice(&nonce.to_le_bytes());
+    payload[16..48].copy_from_slice(host_id.as_bytes());
+    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &payload[0..48]);
+    payload[48..64].copy_from_slice(&mac);
+    payload
+}
+
+pub fn encode_lumaudp2_wake_knock(
+    host_id: &EndpointId,
+    nonce: u64,
+    relay_token: &str,
+) -> [u8; LUMAUDP2_WAKE_KNOCK_LEN] {
+    let key = derive_lumaudp2_token_key(relay_token);
+    encode_lumaudp2_wake_knock_with_key(host_id, nonce, &key)
+}
+
+/// Validates a 64-byte Wake-on-Relay payload against `derived_key` and the relay-stamped
+/// `src_short_id`, returning `(host_endpoint_id, nonce)` on authentic knocks.
+pub fn decode_lumaudp2_wake_knock_with_key(
+    payload: &[u8],
+    src_short_id: u64,
+    derived_key: &[u8; 32],
+) -> Option<(EndpointId, u64)> {
+    if payload.len() != LUMAUDP2_WAKE_KNOCK_LEN || payload[0..8] != LUMAUDP2_WAKE_KNOCK_MAGIC {
+        return None;
+    }
+    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &payload[0..48]);
+    if !crate::crypto::constant_time_eq(&expected_mac, &payload[48..64]) {
+        return None;
+    }
+    let nonce = u64::from_le_bytes(payload[8..16].try_into().ok()?);
+    let pk_bytes: [u8; 32] = payload[16..48].try_into().ok()?;
+    let host_id = EndpointId::from_bytes(&pk_bytes).ok()?;
+    if peer_short_id(&host_id) != src_short_id {
+        return None;
+    }
+    Some((host_id, nonce))
+}
+
+pub fn decode_lumaudp2_wake_knock(
+    payload: &[u8],
+    src_short_id: u64,
+    expected_token: &str,
+) -> Option<(EndpointId, u64)> {
+    let key = derive_lumaudp2_token_key(expected_token);
+    decode_lumaudp2_wake_knock_with_key(payload, src_short_id, &key)
+}
+
 /// Encodes a 26-byte inline `LUMAUDP2` `CustomAddr`: `[16B relay_ip][2B relay_port BE][8B peer_short_id LE]`.
 pub fn encode_lumaudp2_addr(relay_addr: SocketAddr, peer_short_id: u64) -> CustomAddr {
     let relay_addr = canonical_socket_addr(relay_addr);
@@ -768,6 +829,15 @@ struct UdpRegState {
     pending_sent_mono_us: u64,
 }
 
+#[derive(Clone)]
+struct WakeKnockHandler(Arc<dyn Fn(EndpointId) + Send + Sync>);
+
+impl std::fmt::Debug for WakeKnockHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WakeKnockHandler(..)")
+    }
+}
+
 #[derive(Debug)]
 struct UdpRelayInner {
     secret_key: SecretKey,
@@ -783,6 +853,9 @@ struct UdpRelayInner {
     last_ack_mono_us: AtomicU64,
     last_rebind_mono_us: AtomicU64,
     rtt_us: AtomicU64,
+    connected_epoch: AtomicU64,
+    reg_ack_notify: Arc<Notify>,
+    wake_knock_handler: Mutex<Option<WakeKnockHandler>>,
     loopback_only: bool,
 }
 
@@ -1016,6 +1089,9 @@ impl LumaUdpRelayTransport {
                 last_ack_mono_us: AtomicU64::new(0),
                 last_rebind_mono_us: AtomicU64::new(0),
                 rtt_us: AtomicU64::new(0),
+                connected_epoch: AtomicU64::new(0),
+                reg_ack_notify: Arc::new(Notify::new()),
+                wake_knock_handler: Mutex::new(None),
                 loopback_only,
             }),
         }
@@ -1142,6 +1218,81 @@ impl LumaUdpRelayTransport {
         let us = self.inner.rtt_us.load(Ordering::Acquire);
         (us > 0).then_some(((us + 500) / 1_000) as u32)
     }
+
+    #[must_use]
+    pub fn connected_epoch(&self) -> u64 {
+        self.inner.connected_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn reg_ack_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.reg_ack_notify.notified()
+    }
+
+    pub fn set_wake_knock_handler<F>(&self, handler: F)
+    where
+        F: Fn(EndpointId) + Send + Sync + 'static,
+    {
+        *self
+            .inner
+            .wake_knock_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(WakeKnockHandler(Arc::new(handler)));
+    }
+
+    /// Sends a 74-byte authenticated Wake-on-Relay knock through `LUMAUDP2` (`0x03 FwdData`)
+    /// to wake an offline paired mobile peer without initiating an outbound QUIC connection.
+    pub fn send_wake_knock(&self, target_peer: &EndpointId) -> bool {
+        let Some(relay_sa) = *self
+            .inner
+            .relay_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return false;
+        };
+        let Some((sock, is_v6)) = self
+            .inner
+            .socket
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        let derived_key = *self
+            .inner
+            .derived_token_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let host_id = self.inner.secret_key.public();
+        let nonce = random_nonzero_req_id();
+        let payload = encode_lumaudp2_wake_knock_with_key(&host_id, nonce, &derived_key);
+        let mut pkt = [0u8; LUMAUDP2_FWD_HDR_LEN + LUMAUDP2_WAKE_KNOCK_LEN];
+        pkt[0] = LUMAUDP2_MAGIC;
+        pkt[1] = LUMAUDP2_MSG_FWD_DATA;
+        pkt[2..10].copy_from_slice(&peer_short_id(target_peer).to_le_bytes());
+        pkt[10..].copy_from_slice(&payload);
+        let target = send_target_addr(is_v6, canonical_socket_addr(relay_sa));
+        match sock.try_send_to(&pkt, target) {
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if let Some(rt) = self.inner.rt_handle.get() {
+                    rt.spawn(async move {
+                        if let Err(err) = sock.send_to(&pkt, target).await {
+                            tracing::warn!(%err, "LUMAUDP2 send_wake_knock send_to failed");
+                        }
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "LUMAUDP2 send_wake_knock try_send_to failed");
+                false
+            }
+        }
+    }
 }
 
 impl CustomTransport for LumaUdpRelayTransport {
@@ -1247,6 +1398,7 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                     };
                                     if let Some(sent_us) = sent_us {
                                         let now_us = (clock_mono_us().max(0) as u64).max(1);
+                                        let was_connected = self.inner.is_connected_at(now_us);
                                         self.inner.last_ack_mono_us.store(now_us, Ordering::Release);
                                         if now_us >= sent_us {
                                             self.inner.rtt_us.store(
@@ -1254,6 +1406,12 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                                 Ordering::Release,
                                             );
                                         }
+                                        if !was_connected {
+                                            self.inner
+                                                .connected_epoch
+                                                .fetch_add(1, Ordering::AcqRel);
+                                        }
+                                        self.inner.reg_ack_notify.notify_one();
                                     }
                                 }
                             }
@@ -1278,6 +1436,28 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                 let src_short_id =
                                     u64::from_le_bytes(pkt[2..10].try_into().expect("8B"));
                                 let payload = &pkt[LUMAUDP2_FWD_HDR_LEN..n];
+                                if payload.len() == LUMAUDP2_WAKE_KNOCK_LEN
+                                    && payload[0..8] == LUMAUDP2_WAKE_KNOCK_MAGIC
+                                {
+                                    if let Some((host_id, _nonce)) =
+                                        decode_lumaudp2_wake_knock_with_key(
+                                            payload,
+                                            src_short_id,
+                                            &derived_key,
+                                        )
+                                    {
+                                        let handler = self
+                                            .inner
+                                            .wake_knock_handler
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clone();
+                                        if let Some(h) = handler {
+                                            (h.0)(host_id);
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if payload.len() <= bufs[count].len() {
                                     bufs[count][..payload.len()].copy_from_slice(payload);
                                     metas[count] = noq_udp::RecvMeta::default();
@@ -2369,5 +2549,158 @@ mod tests {
         assert_eq!(send_target_addr(false, v6), v6);
         assert_eq!(send_target_addr(true, v4), mapped_v4);
         assert_eq!(send_target_addr(true, v6), v6);
+    }
+
+    #[test]
+    fn wake_knock_codec_authenticates_token_and_host_id() {
+        let host_sk = SecretKey::from_bytes(&[0x42u8; 32]);
+        let host_id = host_sk.public();
+        let short_id = peer_short_id(&host_id);
+        let nonce = 0xDEAD_BEEF_CAFE_1234u64;
+        let payload = encode_lumaudp2_wake_knock(&host_id, nonce, "wake-secret");
+        assert_eq!(payload.len(), LUMAUDP2_WAKE_KNOCK_LEN);
+        // Must have RFC 9000 QUIC Fixed Bit == 0 so legacy clients drop it silently.
+        assert_eq!(payload[0] & 0x40, 0);
+
+        let (decoded_id, decoded_nonce) =
+            decode_lumaudp2_wake_knock(&payload, short_id, "wake-secret")
+                .expect("valid wake knock must decode");
+        assert_eq!(decoded_id, host_id);
+        assert_eq!(decoded_nonce, nonce);
+
+        assert!(
+            decode_lumaudp2_wake_knock(&payload, short_id, "wrong-secret").is_none(),
+            "wrong relay token must fail MAC"
+        );
+        assert!(
+            decode_lumaudp2_wake_knock(&payload, short_id ^ 1, "wake-secret").is_none(),
+            "mismatched relay src_short_id must be rejected"
+        );
+        let mut tampered = payload;
+        tampered[50] ^= 0xFF;
+        assert!(
+            decode_lumaudp2_wake_knock(&tampered, short_id, "wake-secret").is_none(),
+            "tampered MAC must be rejected"
+        );
+        assert!(
+            decode_lumaudp2_wake_knock(&payload[..63], short_id, "wake-secret").is_none(),
+            "truncated payload must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn lumaudp2_wake_knock_intercepted_before_quic_and_triggers_handler() {
+        const TEST_TOK: &str = "wake-knock-intercept-token";
+        let mock_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_sa = mock_relay.local_addr().unwrap();
+
+        let host_sk = SecretKey::from_bytes(&[0x11u8; 32]);
+        let host_id = host_sk.public();
+        let mobile_sk = SecretKey::from_bytes(&[0x22u8; 32]);
+        let mobile_id = mobile_sk.public();
+
+        let host_tr = LumaUdpRelayTransport::new(host_sk, Some(relay_sa), TEST_TOK.into(), true);
+        let mobile_tr =
+            LumaUdpRelayTransport::new(mobile_sk, Some(relay_sa), TEST_TOK.into(), true);
+
+        let received_host = Arc::new(Mutex::new(None::<EndpointId>));
+        let received_host_c = Arc::clone(&received_host);
+        mobile_tr.set_wake_knock_handler(move |id| {
+            *received_host_c.lock().unwrap() = Some(id);
+        });
+
+        let mut host_ep = host_tr.bind().unwrap();
+        let mut mobile_ep = mobile_tr.bind().unwrap();
+
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let mut by_short: HashMap<u64, SocketAddr> = HashMap::new();
+            let mut by_addr: HashMap<SocketAddr, u64> = HashMap::new();
+            let mut forwarded = 0usize;
+            while forwarded < 2 {
+                let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
+                if n >= 2 && buf[0] == LUMAUDP2_MAGIC {
+                    match buf[1] {
+                        LUMAUDP2_MSG_REG_REQ => {
+                            let req = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
+                            let short = peer_short_id(&req.client_pubkey);
+                            by_short.insert(short, peer);
+                            by_addr.insert(peer, short);
+                            let ack = encode_lumaudp2_reg_ack(req.req_id, TEST_TOK);
+                            mock_relay.send_to(&ack, peer).await.unwrap();
+                        }
+                        LUMAUDP2_MSG_FWD_DATA if n > LUMAUDP2_FWD_HDR_LEN => {
+                            let dst_short = u64::from_le_bytes(buf[2..10].try_into().unwrap());
+                            if let (Some(&src_short), Some(&dst_sa)) =
+                                (by_addr.get(&peer), by_short.get(&dst_short))
+                            {
+                                buf[2..10].copy_from_slice(&src_short.to_le_bytes());
+                                mock_relay.send_to(&buf[..n], dst_sa).await.unwrap();
+                                forwarded += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        // Drive both endpoints until RegAck is received.
+        let mut s_h = [0u8; 512];
+        let mut s_m = [0u8; 512];
+        let mut m_h = [noq_udp::RecvMeta::default()];
+        let mut m_m = [noq_udp::RecvMeta::default()];
+        let dummy = encode_lumaudp2_addr(relay_sa, 0);
+        let mut i_h = [RecvInfo::new(dummy.clone(), None)];
+        let mut i_m = [RecvInfo::new(dummy, None)];
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !host_tr.is_connected() || !mobile_tr.is_connected() {
+                let _ = std::future::poll_fn(|cx| {
+                    let mut sh = [IoSliceMut::new(&mut s_h)];
+                    let _ = host_ep.poll_recv(cx, &mut sh, &mut m_h, &mut i_h);
+                    let mut sm = [IoSliceMut::new(&mut s_m)];
+                    let _ = mobile_ep.poll_recv(cx, &mut sm, &mut m_m, &mut i_m);
+                    Poll::Ready(())
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both endpoints must register");
+        assert_eq!(host_tr.connected_epoch(), 1);
+
+        // Send a wake knock from host -> mobile AND a normal QUIC-like payload; only the latter
+        // should surface from poll_recv while the wake knock triggers wake_knock_handler.
+        assert!(host_tr.send_wake_knock(&mobile_id));
+        let sender = LumaUdpRelaySender {
+            inner: Arc::clone(&host_tr.inner),
+        };
+        let mobile_addr = encode_lumaudp2_addr(relay_sa, peer_short_id(&mobile_id));
+        std::future::poll_fn(|cx| {
+            sender.poll_send_chunks(cx, &mobile_addr, b"\xC0quic_data_pkt", None)
+        })
+        .await
+        .unwrap();
+
+        let quic_count = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut sm = [IoSliceMut::new(&mut s_m)];
+                mobile_ep.poll_recv(cx, &mut sm, &mut m_m, &mut i_m)
+            }),
+        )
+        .await
+        .expect("recv normal pkt")
+        .unwrap();
+        assert_eq!(quic_count, 1);
+        assert_eq!(&s_m[..m_m[0].len], b"\xC0quic_data_pkt");
+        assert_eq!(
+            *received_host.lock().unwrap(),
+            Some(host_id),
+            "wake knock handler must receive authenticated host EndpointId"
+        );
+        relay_task.await.unwrap();
     }
 }

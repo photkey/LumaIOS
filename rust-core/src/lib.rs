@@ -666,6 +666,7 @@ mod tests {
                 peer_endpoint_id: "abc".to_string(),
                 alias: "主视角".to_string(),
                 saved_selection: None,
+                mirror_vertical: false,
                 active_preset: PRESET_SMART_ANTI_BLUR.to_string(),
                 saved_post: VideoPostParams::smart_anti_blur(),
             }],

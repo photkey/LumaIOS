@@ -1476,6 +1476,19 @@ pub struct PersistedPairedDevice {
     pub peer_endpoint_id: String,
     pub alias: String,
     pub saved_selection: Option<MediaSelection>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirror_vertical: bool,
+    pub active_preset: String,
+    pub saved_post: VideoPostParams,
+}
+
+/// Named metadata snapshot synced from desktop `DeviceStore` into `LumaHost`.
+#[derive(Debug, Clone)]
+pub struct PeerMetadataUpdate {
+    pub device_id: String,
+    pub alias: String,
+    pub saved_selection: Option<MediaSelection>,
+    pub mirror_vertical: bool,
     pub active_preset: String,
     pub saved_post: VideoPostParams,
 }

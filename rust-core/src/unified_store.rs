@@ -73,6 +73,52 @@ impl TrackIndex {
         }
     }
 
+    fn update_spec(
+        &mut self,
+        incoming: TrackSpec,
+        frame_id: Option<u32>,
+        session_id: &str,
+        device_id: &str,
+    ) {
+        let prev = self.spec;
+        let applied = match frame_id {
+            None => {
+                if self.frames.is_empty() && prev != incoming {
+                    self.spec = incoming;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(fid) => {
+                let max_id = self.frames.last_key_value().map(|(&id, _)| id);
+                if max_id.is_none_or(|m| fid >= m) {
+                    if prev != incoming {
+                        self.spec = incoming;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !self.frames.is_empty()
+            && (incoming.rotation_90, incoming.mirror_h) != (prev.rotation_90, prev.mirror_h)
+        {
+            tracing::warn!(
+                session_id,
+                device_id,
+                frame_id = ?frame_id,
+                prev_rot = ?prev.rotation_90,
+                prev_mirror_h = prev.mirror_h,
+                incoming_rot = ?incoming.rotation_90,
+                incoming_mirror_h = incoming.mirror_h,
+                applied,
+                "mid-track orientation mismatch observed"
+            );
+        }
+    }
+
     fn trim_hot_to(&mut self, hot_limit: usize) {
         while self.hot_bytes > hot_limit {
             let Some(old_id) = self.hot_order.pop_front() else {
@@ -339,9 +385,7 @@ impl UnifiedSessionStore {
             .remove(device_id);
         {
             let mut idx = entry.index.write().unwrap_or_else(|e| e.into_inner());
-            if idx.spec != spec {
-                idx.spec = spec;
-            }
+            idx.update_spec(spec, None, &self.session_id, device_id);
             if let Some(hint) = pending {
                 if let Some(v) = hint.expected_total_frames {
                     idx.expected_total_frames = Some(v);
@@ -368,11 +412,8 @@ impl UnifiedSessionStore {
     pub fn ensure_track(&self, device_id: &str, spec: TrackSpec) {
         let track = self.get_or_create_track(device_id, spec);
         if track.index.read().unwrap_or_else(|e| e.into_inner()).spec != spec {
-            track
-                .index
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .spec = spec;
+            let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
+            idx.update_spec(spec, None, &self.session_id, device_id);
         }
     }
 
@@ -494,14 +535,12 @@ impl UnifiedSessionStore {
 
         let per_track_limit = self.effective_per_track_hot_limit();
         let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = spec
-            && idx.spec != s
-        {
-            idx.spec = s;
-        }
         idx.last_progress_mono_ms = (clock_mono_us() / 1000).max(0) as u64;
         if let Some(existing) = idx.frames.get(&frame.frame_id) {
             return Ok((existing.meta, false, idx.drain_progress_snapshot()));
+        }
+        if let Some(s) = spec {
+            idx.update_spec(s, Some(frame.frame_id), &self.session_id, frame.device_id);
         }
 
         let color_spec = spec.map(|s| s.color_spec).unwrap_or(idx.spec.color_spec);
@@ -1209,5 +1248,121 @@ mod tests {
             let idx = trk.index.read().unwrap();
             assert!(idx.mmap_track.is_some());
         }
+    }
+
+    #[test]
+    fn track_spec_ignores_stale_backfill_and_metadata_only_updates_when_non_empty() {
+        let store = UnifiedSessionStore::new("s-stale-spec", 1);
+        let latest_spec = TrackSpec {
+            width: 1440,
+            height: 1080,
+            nominal_fps: 120,
+            rotation_90: Rotation90::Deg180,
+            mirror_h: true,
+            color_spec: ColorSpec::default(),
+        };
+        store
+            .append_frame_with_status(
+                IngestFrame {
+                    device_id: "cam1",
+                    frame_id: 10,
+                    gop_idr_frame_id: 10,
+                    capture_utc_us: 10_000,
+                    flags: FLAG_KEYFRAME,
+                    annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x26]),
+                },
+                Some(latest_spec),
+            )
+            .expect("append frame 10");
+
+        let stale_spec = TrackSpec {
+            width: 1440,
+            height: 1080,
+            nominal_fps: 120,
+            rotation_90: Rotation90::Deg0,
+            mirror_h: false,
+            color_spec: ColorSpec::default(),
+        };
+        store
+            .append_frame_with_status(
+                IngestFrame {
+                    device_id: "cam1",
+                    frame_id: 0,
+                    gop_idr_frame_id: 0,
+                    capture_utc_us: 1_000,
+                    flags: FLAG_KEYFRAME,
+                    annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x26]),
+                },
+                Some(stale_spec),
+            )
+            .expect("append backfill frame 0");
+        assert_eq!(store.track_spec("cam1"), Some(latest_spec));
+
+        store.ensure_track("cam1", stale_spec);
+        let _ = store.get_or_create_track("cam1", stale_spec);
+        assert_eq!(store.track_spec("cam1"), Some(latest_spec));
+    }
+
+    #[test]
+    fn track_spec_accepts_newer_frame_hfr_resolution_and_late_join_orientation() {
+        let store = UnifiedSessionStore::new("s-newer-spec", 1);
+        let initial_spec = TrackSpec {
+            width: 1440,
+            height: 1080,
+            nominal_fps: 120,
+            rotation_90: Rotation90::Deg0,
+            mirror_h: false,
+            color_spec: ColorSpec {
+                matrix: ColorMatrix::Bt601,
+                range: ColorRange::Full,
+                siting: ChromaSiting::Center,
+            },
+        };
+        store
+            .append_frame_with_status(
+                IngestFrame {
+                    device_id: "cam1",
+                    frame_id: 0,
+                    gop_idr_frame_id: 0,
+                    capture_utc_us: 1_000,
+                    flags: FLAG_KEYFRAME,
+                    annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x26]),
+                },
+                Some(initial_spec),
+            )
+            .expect("append frame 0");
+
+        let reconciled_spec = TrackSpec {
+            width: 1280,
+            height: 960,
+            nominal_fps: 60,
+            rotation_90: Rotation90::Deg270,
+            mirror_h: true,
+            color_spec: ColorSpec {
+                matrix: ColorMatrix::Bt709,
+                range: ColorRange::Limited,
+                siting: ChromaSiting::Left,
+            },
+        };
+        store
+            .append_frame_with_status(
+                IngestFrame {
+                    device_id: "cam1",
+                    frame_id: 5,
+                    gop_idr_frame_id: 5,
+                    capture_utc_us: 5_000,
+                    flags: FLAG_KEYFRAME,
+                    annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x26]),
+                },
+                Some(reconciled_spec),
+            )
+            .expect("append frame 5");
+        assert_eq!(store.track_spec("cam1"), Some(reconciled_spec));
+
+        // Per-frame color_spec must stay independent between frame 0 and frame 5.
+        let (_, spec0, _) = store.read_encoded_frame_bytes("cam1", 0).unwrap();
+        let (_, spec5, _) = store.read_encoded_frame_bytes("cam1", 5).unwrap();
+        assert_eq!(spec0.color_spec, initial_spec.color_spec);
+        assert_eq!(spec5.color_spec, reconciled_spec.color_spec);
     }
 }

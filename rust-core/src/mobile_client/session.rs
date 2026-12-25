@@ -52,7 +52,18 @@ use crate::transport_iroh::{
 };
 
 const INBOUND_SILENCE_WATCHDOG: Duration = Duration::from_secs(12);
+const WATCHDOG_TICK_INTERVAL: Duration = Duration::from_secs(2);
+const WATCHDOG_FREEZE_GAP_MS: u64 = 4_500;
+const WATCHDOG_FREEZE_GRACE_MS: u64 = 4_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+const RECONNECT_STAGE1_WINDOW: Duration = Duration::from_secs(60);
+const RECONNECT_STAGE1_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const RECONNECT_STAGE1_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
+const RECONNECT_STAGE2_CADENCE: Duration = Duration::from_secs(24);
+const RECONNECT_STAGE2_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const FREEZE_DIAL_OVERSHOOT_MARGIN: Duration = Duration::from_millis(1500);
+const FREEZE_SLEEP_OVERSHOOT_MARGIN: Duration = Duration::from_secs(2);
+const WAKE_KNOCK_CLIENT_COOLDOWN_US: u64 = 500_000;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const LIVE_SEND_STALL_TIMEOUT: Duration = Duration::from_millis(250);
 const LIVE_IRAP_HARD_STALL_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -81,6 +92,88 @@ pub struct SavedPairingRecord {
     pub policy: TransportPolicy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectCycleAction {
+    Dial { timeout: Duration },
+    KeepaliveOnly,
+}
+
+fn plan_reconnect_cycle(
+    disconnected_for: Duration,
+    stage1_window: Duration,
+    stage2_tick: u64,
+    forced_dial: bool,
+) -> ReconnectCycleAction {
+    if forced_dial || disconnected_for < stage1_window {
+        return ReconnectCycleAction::Dial {
+            timeout: RECONNECT_STAGE1_DIAL_TIMEOUT,
+        };
+    }
+    if stage2_tick.is_multiple_of(2) {
+        ReconnectCycleAction::Dial {
+            timeout: RECONNECT_STAGE2_DIAL_TIMEOUT,
+        }
+    } else {
+        ReconnectCycleAction::KeepaliveOnly
+    }
+}
+
+fn next_reconnect_sleep(
+    disconnected_for: Duration,
+    stage1_window: Duration,
+    stage2_cadence: Duration,
+    current_backoff: Duration,
+) -> (Duration, Duration) {
+    if disconnected_for < stage1_window {
+        let base = if current_backoff.is_zero() {
+            Duration::from_millis(150)
+        } else {
+            current_backoff
+        };
+        let next = if current_backoff.is_zero() {
+            Duration::from_millis(300)
+        } else {
+            (current_backoff * 2).min(RECONNECT_STAGE1_MAX_BACKOFF)
+        };
+        (base, next)
+    } else {
+        (stage2_cadence, RECONNECT_STAGE1_MAX_BACKOFF)
+    }
+}
+
+#[inline]
+fn is_freeze_overshoot(elapsed: Duration, expected: Duration, margin: Duration) -> bool {
+    elapsed > expected.saturating_add(margin)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogDecision {
+    Healthy,
+    GrantFreezeGrace { new_inbound_floor_ms: u64 },
+    TimedOut,
+}
+
+fn evaluate_inbound_watchdog(
+    now_ms: u64,
+    last_tick_ms: u64,
+    last_inbound_ms: u64,
+    grace_already_used: bool,
+) -> WatchdogDecision {
+    let silence_ms = now_ms.saturating_sub(last_inbound_ms);
+    let limit_ms = INBOUND_SILENCE_WATCHDOG.as_millis() as u64;
+    if silence_ms <= limit_ms {
+        return WatchdogDecision::Healthy;
+    }
+    let tick_gap_ms = now_ms.saturating_sub(last_tick_ms);
+    if !grace_already_used && tick_gap_ms > WATCHDOG_FREEZE_GAP_MS {
+        let grace_floor = now_ms.saturating_sub(limit_ms.saturating_sub(WATCHDOG_FREEZE_GRACE_MS));
+        return WatchdogDecision::GrantFreezeGrace {
+            new_inbound_floor_ms: grace_floor.max(last_inbound_ms),
+        };
+    }
+    WatchdogDecision::TimedOut
+}
+
 /// Rust-only test overrides for loopback isolation, mock relays, and custom transports.
 #[derive(Clone)]
 pub struct MobileTestOptions {
@@ -90,6 +183,8 @@ pub struct MobileTestOptions {
     pub udp_relay_addr: String,
     pub extra_custom_transports: Vec<Arc<dyn CustomTransport>>,
     pub clear_ip_transports: bool,
+    pub reconnect_stage1_window: Option<Duration>,
+    pub reconnect_stage2_cadence: Option<Duration>,
 }
 
 impl Default for MobileTestOptions {
@@ -101,6 +196,8 @@ impl Default for MobileTestOptions {
             udp_relay_addr: String::new(),
             extra_custom_transports: Vec::new(),
             clear_ip_transports: false,
+            reconnect_stage1_window: None,
+            reconnect_stage2_cadence: None,
         }
     }
 }
@@ -882,6 +979,9 @@ struct SessionShared {
     mbb_requested: AtomicBool,
     prefer_udp_relay_once: AtomicBool,
     last_cellular_failover_mono_us: AtomicU64,
+    wake_knock_received: AtomicBool,
+    reset_reconnect_stage: AtomicBool,
+    last_wake_knock_mono_us: AtomicU64,
     rt_handle: tokio::runtime::Handle,
 }
 
@@ -1768,6 +1868,9 @@ impl LumaMobileClient {
         self.shared
             .short_session_backoff_ms
             .store(0, Ordering::Release);
+        self.shared
+            .reset_reconnect_stage
+            .store(true, Ordering::Release);
         spawn_device_code_acquire_supervisor(Arc::clone(&self.shared));
         if !self.shared.connected.load(Ordering::Acquire) {
             let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
@@ -1910,6 +2013,9 @@ impl LumaMobileClient {
                 self.shared
                     .short_session_backoff_ms
                     .store(0, Ordering::Release);
+                self.shared
+                    .reset_reconnect_stage
+                    .store(true, Ordering::Release);
                 let cur_pk = LinkPathKind::from_u8(self.shared.path_kind.load(Ordering::Acquire));
                 if cur_pk != LinkPathKind::Lan {
                     self.shared.mbb_requested.store(true, Ordering::Release);
@@ -1939,6 +2045,7 @@ impl LumaMobileClient {
             if clear_lan_addrs {
                 let _ = shared.maybe_trigger_cellular_fast_failover("lan_lost");
             }
+            shared.reset_reconnect_stage.store(true, Ordering::Release);
             shared.lan_notify.notify_waiters();
         });
     }
@@ -2107,8 +2214,21 @@ impl LumaMobileClient {
             mbb_requested: AtomicBool::new(false),
             prefer_udp_relay_once: AtomicBool::new(false),
             last_cellular_failover_mono_us: AtomicU64::new(0),
+            wake_knock_received: AtomicBool::new(false),
+            reset_reconnect_stage: AtomicBool::new(false),
+            last_wake_knock_mono_us: AtomicU64::new(0),
             rt_handle,
         });
+
+        let wake_shared = Arc::downgrade(&shared);
+        shared
+            .udp_relay_transport
+            .set_wake_knock_handler(move |host_id| {
+                let Some(s) = wake_shared.upgrade() else {
+                    return;
+                };
+                handle_wake_knock(&s, host_id);
+            });
 
         Ok(Arc::new(Self {
             shared,
@@ -2566,6 +2686,44 @@ fn spawn_unpaired_presence_supervisor(shared: Arc<SessionShared>) {
     }));
 }
 
+fn handle_wake_knock(s: &Arc<SessionShared>, host_id: EndpointId) {
+    if s.manual_disconnect.load(Ordering::Acquire)
+        || s.version_mismatch_paused.load(Ordering::Acquire)
+        || s.connected.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let matches_saved = s
+        .saved_record
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|rec| rec.host_endpoint_id == host_id);
+    if !matches_saved {
+        return;
+    }
+    let now_us = (clock_mono_us().max(0) as u64).max(1);
+    let prev = s.last_wake_knock_mono_us.load(Ordering::Acquire);
+    if prev != 0 && now_us.saturating_sub(prev) < WAKE_KNOCK_CLIENT_COOLDOWN_US {
+        return;
+    }
+    if s.last_wake_knock_mono_us
+        .compare_exchange(prev, now_us, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    info!(
+        host_id = %encode_endpoint_id(&host_id),
+        "received authenticated LUMAUDP2 wake knock; dialing host immediately"
+    );
+    s.short_session_backoff_ms.store(0, Ordering::Release);
+    s.wake_knock_received.store(true, Ordering::Release);
+    s.reset_reconnect_stage.store(true, Ordering::Release);
+    spawn_reconnect_supervisor_with_backoff(Arc::clone(s), Duration::ZERO);
+    s.lan_notify.notify_waiters();
+}
+
 fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
     spawn_reconnect_supervisor_with_backoff(shared, Duration::from_millis(300));
 }
@@ -2584,8 +2742,20 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
     let my_seq = shared.reconnect_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let s = Arc::clone(&shared);
     let task = shared.rt_handle.spawn(async move {
+        let stage1_window = s
+            .test_opts
+            .reconnect_stage1_window
+            .unwrap_or(RECONNECT_STAGE1_WINDOW);
+        let stage2_cadence = s
+            .test_opts
+            .reconnect_stage2_cadence
+            .unwrap_or(RECONNECT_STAGE2_CADENCE);
         let mut backoff = initial_backoff;
         let mut reconnecting_emitted = false;
+        let mut disconnected_since_us = clock_mono_us().max(0) as u64;
+        let mut stage2_tick = 0u64;
+        let mut consecutive_freeze_retries = 0u8;
+        let mut force_dial_once = false;
         loop {
             if s.manual_disconnect.load(Ordering::Acquire)
                 || s.version_mismatch_paused.load(Ordering::Acquire)
@@ -2607,6 +2777,13 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 break;
             }
 
+            if s.reset_reconnect_stage.swap(false, Ordering::AcqRel) {
+                disconnected_since_us = clock_mono_us().max(0) as u64;
+                stage2_tick = 0;
+                consecutive_freeze_retries = 0;
+                backoff = Duration::from_millis(300);
+            }
+
             if !is_connected {
                 let penalty_ms = s.short_session_backoff_ms.load(Ordering::Acquire);
                 if penalty_ms > 0 {
@@ -2622,8 +2799,11 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                                 }
                             }
                             _ = s.lan_notify.notified() => {
-                                // Do not short-circuit active short-session penalty backoff on lan_notify.
-                                if s.manual_disconnect.load(Ordering::Acquire) {
+                                // Only break penalty wait on manual disconnect or explicit clear
+                                // (e.g., Wake-on-Relay knock, connect_saved_host, LAN MBB).
+                                if s.manual_disconnect.load(Ordering::Acquire)
+                                    || s.short_session_backoff_ms.load(Ordering::Acquire) == 0
+                                {
                                     break;
                                 }
                             }
@@ -2642,52 +2822,102 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 break;
             };
             s.udp_relay_transport.refresh_registration();
-            let prefer_udp_relay = s.prefer_udp_relay_once.swap(false, Ordering::AcqRel);
-            let dial_addr =
-                s.build_dial_addr_with_mode(saved.host_endpoint_id, &saved.host_addrs, prefer_udp_relay);
 
-            match tokio::time::timeout(Duration::from_secs(8), ep.connect(dial_addr, ALPN_LTP_V2))
-                .await
-            {
-                Ok(Ok(conn)) => {
-                    if conn.remote_id() != saved.host_endpoint_id {
-                        conn.close(401u32.into(), b"host_id_mismatch");
-                    } else {
-                        match perform_hello_and_activate(Arc::clone(&s), ep, conn, saved.clone())
-                            .await
-                        {
-                            Ok(()) => {
-                                backoff = Duration::from_millis(300);
-                                reconnecting_emitted = false;
-                                continue;
-                            }
-                            Err(HelloError::UntrustedHost) => {
-                                apply_remote_unpair(&s, false);
-                                break;
-                            }
-                            Err(HelloError::VersionMismatch {
-                                mobile_version,
-                                host_version,
-                            }) => {
-                                apply_protocol_version_mismatch(
-                                    &s,
-                                    &saved,
-                                    mobile_version,
-                                    host_version,
-                                );
-                                break;
-                            }
-                            Err(HelloError::Transient(err)) => {
-                                debug!("mobile Hello/MBB attempt failed: {err}");
+            let wake_triggered = s.wake_knock_received.swap(false, Ordering::AcqRel);
+            let forced_dial = mbb_wanted || wake_triggered || std::mem::take(&mut force_dial_once);
+            let now_us = clock_mono_us().max(0) as u64;
+            let disconnected_for = Duration::from_micros(now_us.saturating_sub(disconnected_since_us));
+            if !forced_dial && disconnected_for >= stage1_window {
+                stage2_tick = stage2_tick.wrapping_add(1);
+            }
+            let action = plan_reconnect_cycle(disconnected_for, stage1_window, stage2_tick, forced_dial);
+
+            match action {
+                ReconnectCycleAction::KeepaliveOnly => {
+                    debug!(
+                        stage2_tick,
+                        disconnected_secs = disconnected_for.as_secs(),
+                        "mobile Stage 2 cellular RRC_IDLE keepalive-only tick (LUMAUDP2 refreshed)"
+                    );
+                    consecutive_freeze_retries = 0;
+                }
+                ReconnectCycleAction::Dial { timeout: dial_timeout } => {
+                    let prefer_udp_relay = s.prefer_udp_relay_once.swap(false, Ordering::AcqRel);
+                    let dial_addr = s.build_dial_addr_with_mode(
+                        saved.host_endpoint_id,
+                        &saved.host_addrs,
+                        prefer_udp_relay,
+                    );
+                    let attempt_started_us = clock_mono_us().max(0) as u64;
+                    match tokio::time::timeout(dial_timeout, ep.connect(dial_addr, ALPN_LTP_V2))
+                        .await
+                    {
+                        Ok(Ok(conn)) => {
+                            consecutive_freeze_retries = 0;
+                            if conn.remote_id() != saved.host_endpoint_id {
+                                conn.close(401u32.into(), b"host_id_mismatch");
+                            } else {
+                                match perform_hello_and_activate(
+                                    Arc::clone(&s),
+                                    ep,
+                                    conn,
+                                    saved.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        backoff = Duration::from_millis(300);
+                                        reconnecting_emitted = false;
+                                        disconnected_since_us = clock_mono_us().max(0) as u64;
+                                        stage2_tick = 0;
+                                        continue;
+                                    }
+                                    Err(HelloError::UntrustedHost) => {
+                                        apply_remote_unpair(&s, false);
+                                        break;
+                                    }
+                                    Err(HelloError::VersionMismatch {
+                                        mobile_version,
+                                        host_version,
+                                    }) => {
+                                        apply_protocol_version_mismatch(
+                                            &s,
+                                            &saved,
+                                            mobile_version,
+                                            host_version,
+                                        );
+                                        break;
+                                    }
+                                    Err(HelloError::Transient(err)) => {
+                                        debug!("mobile Hello/MBB attempt failed: {err}");
+                                    }
+                                }
                             }
                         }
+                        Ok(Err(err)) => {
+                            consecutive_freeze_retries = 0;
+                            debug!("mobile dial ALPN_LTP_V2 failed: {err}");
+                        }
+                        Err(_) => {
+                            let elapsed = Duration::from_micros(
+                                (clock_mono_us().max(0) as u64).saturating_sub(attempt_started_us),
+                            );
+                            if is_freeze_overshoot(elapsed, dial_timeout, FREEZE_DIAL_OVERSHOOT_MARGIN)
+                                && consecutive_freeze_retries == 0
+                            {
+                                consecutive_freeze_retries = 1;
+                                info!(
+                                    elapsed_ms = elapsed.as_millis() as u64,
+                                    dial_timeout_ms = dial_timeout.as_millis() as u64,
+                                    "mobile dial timed out across OS freeze; retrying immediately in thaw window"
+                                );
+                                force_dial_once = true;
+                                continue;
+                            }
+                            consecutive_freeze_retries = 0;
+                            debug!("mobile dial ALPN_LTP_V2 timed out");
+                        }
                     }
-                }
-                Ok(Err(err)) => {
-                    debug!("mobile dial ALPN_LTP_V2 failed: {err}");
-                }
-                Err(_) => {
-                    debug!("mobile dial ALPN_LTP_V2 timed out");
                 }
             }
 
@@ -2699,21 +2929,45 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 s.emit_connection_changed(MobileConnState::Reconnecting, &bound_host_id);
             }
 
-            let wait = if backoff.is_zero() {
-                Duration::from_millis(150)
+            if s.wake_knock_received.load(Ordering::Acquire)
+                || s.reset_reconnect_stage.load(Ordering::Acquire)
+            {
+                backoff = Duration::from_millis(300);
+                continue;
+            }
+
+            let now_after_us = clock_mono_us().max(0) as u64;
+            let disconnected_after =
+                Duration::from_micros(now_after_us.saturating_sub(disconnected_since_us));
+            let (base_wait, next_backoff) =
+                next_reconnect_sleep(disconnected_after, stage1_window, stage2_cadence, backoff);
+            let wait = if backoff.is_zero() && disconnected_after < stage1_window {
+                base_wait
             } else {
-                jitter_duration(backoff)
+                jitter_duration(base_wait)
             };
-            backoff = if backoff.is_zero() {
-                Duration::from_millis(300)
+            backoff = next_backoff;
+
+            let sleep_started_us = clock_mono_us().max(0) as u64;
+            let woke_by_notify = tokio::select! {
+                _ = s.lan_notify.notified() => true,
+                _ = tokio::time::sleep(wait) => false,
+            };
+            if woke_by_notify {
+                backoff = Duration::from_millis(300);
+                consecutive_freeze_retries = 0;
             } else {
-                (backoff * 2).min(Duration::from_secs(15))
-            };
-            tokio::select! {
-                _ = s.lan_notify.notified() => {
-                    backoff = Duration::from_millis(300);
+                let slept = Duration::from_micros(
+                    (clock_mono_us().max(0) as u64).saturating_sub(sleep_started_us),
+                );
+                if is_freeze_overshoot(slept, wait, FREEZE_SLEEP_OVERSHOOT_MARGIN) {
+                    debug!(
+                        slept_ms = slept.as_millis() as u64,
+                        expected_ms = wait.as_millis() as u64,
+                        "reconnect sleep overshot due to OS freeze/doze; refreshing & dialing now"
+                    );
+                    force_dial_once = true;
                 }
-                _ = tokio::time::sleep(wait) => {}
             }
         }
         let mut g = s.reconnect_task.lock().unwrap_or_else(|e| e.into_inner());
@@ -2953,21 +3207,19 @@ fn activate_ltp_v2_session(
             let host_id = bound_host_id.clone();
             tokio::spawn(async move {
                 let mut wire_err = false;
-                let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+                let mut watchdog = tokio::time::interval(WATCHDOG_TICK_INTERVAL);
+                watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut last_tick_ms = (clock_mono_us() / 1000).max(0) as u64;
+                let mut freeze_grace_used = false;
                 loop {
                     tokio::select! {
+                        biased;
                         _ = tok.cancelled() => break,
-                        _ = watchdog.tick() => {
-                            let now_ms = (clock_mono_us() / 1000).max(0) as u64;
-                            let prev = inbound_ms.load(Ordering::Acquire);
-                            if now_ms.saturating_sub(prev) > INBOUND_SILENCE_WATCHDOG.as_millis() as u64 {
-                                warn!("mobile inbound control silence watchdog fired");
-                                break;
-                            }
-                        }
                         res = read_ctrl_msg::<_, HostMsg>(&mut ctrl_recv) => match res {
                             Ok(Some(msg)) => {
-                                inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
+                                let now_ms = (clock_mono_us() / 1000).max(0) as u64;
+                                inbound_ms.store(now_ms, Ordering::Release);
+                                freeze_grace_used = false;
                                 handle_host_ctrl_msg(&s, msg).await;
                             }
                             Ok(None) => break,
@@ -2975,6 +3227,33 @@ fn activate_ltp_v2_session(
                                 wire_err = err.is_wire_format();
                                 debug!("mobile ctrl read error: {err}");
                                 break;
+                            }
+                        },
+                        _ = watchdog.tick() => {
+                            let now_ms = (clock_mono_us() / 1000).max(0) as u64;
+                            let prev = inbound_ms.load(Ordering::Acquire);
+                            let decision = evaluate_inbound_watchdog(
+                                now_ms,
+                                last_tick_ms,
+                                prev,
+                                freeze_grace_used,
+                            );
+                            last_tick_ms = now_ms;
+                            match decision {
+                                WatchdogDecision::Healthy => {}
+                                WatchdogDecision::GrantFreezeGrace { new_inbound_floor_ms } => {
+                                    freeze_grace_used = true;
+                                    inbound_ms.store(new_inbound_floor_ms, Ordering::Release);
+                                    info!(
+                                        silence_ms = now_ms.saturating_sub(prev),
+                                        grace_ms = WATCHDOG_FREEZE_GRACE_MS,
+                                        "mobile inbound watchdog detected OS freeze recovery; granting grace window"
+                                    );
+                                }
+                                WatchdogDecision::TimedOut => {
+                                    warn!("mobile inbound control silence watchdog fired");
+                                    break;
+                                }
                             }
                         }
                     }
@@ -4470,5 +4749,100 @@ mod tests {
         assert_eq!(live0.header.capture_utc_us, 3_000_000 + jumped_off);
 
         client.disconnect();
+    }
+
+    #[test]
+    fn reconnect_two_stage_cadence_and_freeze_overshoot() {
+        let w = RECONNECT_STAGE1_WINDOW;
+        let c = RECONNECT_STAGE2_CADENCE;
+        // Stage 1 (< 60s): always dial with 6s timeout, backoff capped at 5s.
+        assert_eq!(
+            plan_reconnect_cycle(Duration::from_secs(0), w, 0, false),
+            ReconnectCycleAction::Dial {
+                timeout: RECONNECT_STAGE1_DIAL_TIMEOUT
+            }
+        );
+        assert_eq!(
+            plan_reconnect_cycle(Duration::from_secs(59), w, 1, false),
+            ReconnectCycleAction::Dial {
+                timeout: RECONNECT_STAGE1_DIAL_TIMEOUT
+            }
+        );
+        assert_eq!(
+            next_reconnect_sleep(Duration::from_secs(10), w, c, Duration::from_secs(3)),
+            (Duration::from_secs(3), Duration::from_secs(5))
+        );
+
+        // Stage 2 (>= 60s): odd ticks refresh LUMAUDP2 only; even ticks do a 5s fallback dial.
+        assert_eq!(
+            plan_reconnect_cycle(Duration::from_secs(60), w, 1, false),
+            ReconnectCycleAction::KeepaliveOnly
+        );
+        assert_eq!(
+            plan_reconnect_cycle(Duration::from_secs(85), w, 2, false),
+            ReconnectCycleAction::Dial {
+                timeout: RECONNECT_STAGE2_DIAL_TIMEOUT
+            }
+        );
+        assert_eq!(
+            plan_reconnect_cycle(Duration::from_secs(110), w, 3, true),
+            ReconnectCycleAction::Dial {
+                timeout: RECONNECT_STAGE1_DIAL_TIMEOUT
+            },
+            "forced dial (wake knock / MBB / freeze thaw) must bypass Stage 2 keepalive-only tick"
+        );
+        assert_eq!(
+            next_reconnect_sleep(Duration::from_secs(90), w, c, Duration::from_secs(5)),
+            (RECONNECT_STAGE2_CADENCE, RECONNECT_STAGE1_MAX_BACKOFF)
+        );
+
+        // Freeze overshoot detection.
+        assert!(!is_freeze_overshoot(
+            Duration::from_millis(7400),
+            RECONNECT_STAGE1_DIAL_TIMEOUT,
+            FREEZE_DIAL_OVERSHOOT_MARGIN
+        ));
+        assert!(is_freeze_overshoot(
+            Duration::from_millis(7600),
+            RECONNECT_STAGE1_DIAL_TIMEOUT,
+            FREEZE_DIAL_OVERSHOOT_MARGIN
+        ));
+    }
+
+    #[test]
+    fn watchdog_freeze_grace_policy() {
+        // Normal silence within 12s -> Healthy.
+        assert_eq!(
+            evaluate_inbound_watchdog(10_000, 8_000, 1_000, false),
+            WatchdogDecision::Healthy
+        );
+        // Normal silence > 12s with normal 2s tick cadence -> immediate TimedOut.
+        assert_eq!(
+            evaluate_inbound_watchdog(20_000, 18_000, 7_000, false),
+            WatchdogDecision::TimedOut
+        );
+        // 18s OS freeze jump (tick gap 18s > 4.5s) -> grant 1x 4s grace window.
+        let decision = evaluate_inbound_watchdog(25_000, 7_000, 6_000, false);
+        assert_eq!(
+            decision,
+            WatchdogDecision::GrantFreezeGrace {
+                new_inbound_floor_ms: 17_000
+            }
+        );
+        // During the 4s grace window (27s - 17s = 10s <= 12s) -> Healthy.
+        assert_eq!(
+            evaluate_inbound_watchdog(27_000, 25_000, 17_000, true),
+            WatchdogDecision::Healthy
+        );
+        // After the 4s grace window expires with no heartbeat (29.5s - 17s = 12.5s > 12s) -> TimedOut.
+        assert_eq!(
+            evaluate_inbound_watchdog(29_500, 27_500, 17_000, true),
+            WatchdogDecision::TimedOut
+        );
+        // Second freeze while grace already used -> TimedOut (never infinite grace).
+        assert_eq!(
+            evaluate_inbound_watchdog(45_000, 25_000, 17_000, true),
+            WatchdogDecision::TimedOut
+        );
     }
 }
