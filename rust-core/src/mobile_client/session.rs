@@ -3153,6 +3153,14 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
             shared
                 .ingest
                 .set_configured_live_bitrate(sel.live_bitrate_bps.max(0) as u32);
+            if let Some(ref mut caps) = *shared
+                .last_capabilities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                caps.current_selection = sel.clone();
+                caps.local_selection_override = false;
+            }
             shared
                 .listener
                 .on_event(MobileEvent::ApplyMediaSelection { selection: sel });
@@ -3997,6 +4005,13 @@ fn apply_remote_unpair(shared: &Arc<SessionShared>, emit_unpaired_ev: bool) {
     shared.teardown_session_only_sync(b"unpaired");
     shared.ingest.reset_to_standby();
     shared.spool.abandon_all();
+    if let Some(ref mut caps) = *shared
+        .last_capabilities
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        caps.local_selection_override = false;
+    }
     shared.relay_policy_gen.fetch_add(1, Ordering::AcqRel);
     shared.path_selector.set_routing_mode(LumaRoutingMode::Auto);
     {
