@@ -181,15 +181,10 @@ impl TrackIndex {
     }
 
     fn drain_progress_snapshot(&self) -> TrackDrainProgress {
-        let total_frames = self.frames.len() as u32;
         TrackDrainProgress {
             expected_total_frames: self.expected_total_frames,
-            contiguous_frames: if self.mmap_track.is_some() && self.track_finished {
-                total_frames
-            } else {
-                self.contiguous_next_id
-            },
-            total_received_frames: total_frames,
+            contiguous_frames: self.contiguous_next_id,
+            total_received_frames: self.frames.len() as u32,
             last_progress_mono_ms: self.last_progress_mono_ms,
             track_finished: self.track_finished,
         }
@@ -1364,5 +1359,76 @@ mod tests {
         let (_, spec5, _) = store.read_encoded_frame_bytes("cam1", 5).unwrap();
         assert_eq!(spec0.color_spec, initial_spec.color_spec);
         assert_eq!(spec5.color_spec, reconciled_spec.color_spec);
+    }
+
+    #[test]
+    fn archived_gapped_track_preserves_contiguous_watermark_invariant() {
+        let store = UnifiedSessionStore::new("s-gapped-archive", 1);
+        let spec = test_spec();
+        let vps_sps_pps_idr: Vec<u8> = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+            0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09, 0, 0, 0, 1,
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0x96, 0x56, 0x69, 0x24,
+            0xca, 0xe0, 0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73, 0xc0, 0x20, 0, 0, 0, 1, 0x26, 0x01,
+            0xaf, 0x11,
+        ];
+        // Frames 0, 1, 3, 4 present; frame 2 missing (contiguous_next_id == 2, total == 4).
+        for fid in [0u32, 1, 3, 4] {
+            let payload = if fid == 0 {
+                vps_sps_pps_idr.clone()
+            } else {
+                vec![0, 0, 0, 1, 0x02, 0x01, fid as u8]
+            };
+            store
+                .append_frame(
+                    IngestFrame {
+                        device_id: "cam1",
+                        frame_id: fid,
+                        gop_idr_frame_id: 0,
+                        capture_utc_us: 1_000_000 + i64::from(fid) * 16_666,
+                        flags: if fid == 0 { FLAG_KEYFRAME } else { 0 },
+                        annexb_bytes: Bytes::from(payload),
+                    },
+                    Some(spec),
+                )
+                .unwrap();
+        }
+        store.set_track_progress_hint("cam1", Some(5), Some(true));
+        let before = store.drain_progress("cam1");
+        assert_eq!(before.contiguous_frames, 2);
+        assert_eq!(before.total_received_frames, 4);
+        assert!(before.track_finished);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        store
+            .archive_and_hot_swap_to_mmap("cam1", "", dir.path(), &cancel)
+            .expect("archive gapped track");
+        assert!(store.is_mmap_backed("cam1"));
+
+        // Archiving a gapped track must NEVER lie about contiguous_frames == total_received_frames.
+        let after = store.drain_progress("cam1");
+        assert_eq!(after.contiguous_frames, 2);
+        assert_eq!(after.total_received_frames, 4);
+        assert!(after.track_finished);
+
+        // Filling missing frame 2 via late backfill advances contiguous_frames to 5.
+        store
+            .append_frame(
+                IngestFrame {
+                    device_id: "cam1",
+                    frame_id: 2,
+                    gop_idr_frame_id: 0,
+                    capture_utc_us: 1_000_000 + 2 * 16_666,
+                    flags: 0,
+                    annexb_bytes: Bytes::from_static(&[0, 0, 0, 1, 0x02, 0x01, 2]),
+                },
+                Some(spec),
+            )
+            .unwrap();
+        let filled = store.drain_progress("cam1");
+        assert_eq!(filled.contiguous_frames, 5);
+        assert_eq!(filled.total_received_frames, 5);
     }
 }

@@ -18,7 +18,8 @@ const fn non_empty_or(opt: Option<&'static str>, fallback: &'static str) -> &'st
 }
 
 /// Built-in domestic self-hosted relay defaults (`101.132.79.194`), overridable via
-/// `LUMA_DEFAULT_*` at compile time or `LUMA_*` environment variables at runtime.
+/// `LUMA_DEFAULT_*` (or gitignored `state/relay_token` in `build.rs`) at compile time,
+/// or `LUMA_*` environment variables at runtime. Relay token is never hardcoded in source.
 pub const DEFAULT_IROH_RELAY_URL: &str = non_empty_or(
     option_env!("LUMA_DEFAULT_IROH_RELAY_URL"),
     "https://101.132.79.194:3340",
@@ -29,7 +30,7 @@ pub const DEFAULT_UDP_RELAY_ADDR: &str = non_empty_or(
 );
 pub const DEFAULT_RELAY_TOKEN: &str = non_empty_or(
     option_env!("LUMA_DEFAULT_RELAY_TOKEN"),
-    "6fee7ba8e591cb099feb2747d6b532364d2f4b6487415276c0608ced0d103a31",
+    "",
 );
 pub const DEFAULT_RELAY_CA_PEM: &str = non_empty_or(
     option_env!("LUMA_DEFAULT_RELAY_CA_PEM"),
@@ -409,7 +410,17 @@ mod tests {
         assert!(DEFAULT_IROH_RELAY_URL.parse::<iroh::RelayUrl>().is_ok());
         assert!(!DEFAULT_UDP_RELAY_ADDR.is_empty());
         assert!(DEFAULT_UDP_RELAY_ADDR.parse::<std::net::SocketAddr>().is_ok());
-        assert!(!DEFAULT_RELAY_TOKEN.is_empty());
+        assert!(!DEFAULT_RELAY_TOKEN.contains(['\r', '\n']));
+        if option_env!("LUMA_DEFAULT_RELAY_TOKEN").is_some()
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../state/relay_token")
+                .is_file()
+        {
+            assert!(
+                DEFAULT_RELAY_TOKEN.len() >= 32,
+                "build.rs must inject configured LUMA_DEFAULT_RELAY_TOKEN"
+            );
+        }
         let certs = CertificateDer::pem_slice_iter(DEFAULT_RELAY_CA_PEM.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .expect("valid DEFAULT_RELAY_CA_PEM");

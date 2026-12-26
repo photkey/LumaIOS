@@ -27,8 +27,8 @@ pub const REGISTRY_STATUS_FULL: u8 = 0x02;
 pub const REGISTRY_STATUS_INTERNAL_ERR: u8 = 0x03;
 pub const REGISTRY_STATUS_INVALID_CODE: u8 = 0x04;
 
-// shortcut: 10_000 devices in JSON registry, migrate to append-only log if fleet exceeds 10k
-pub const MAX_REGISTERED_DEVICES: usize = 10_000;
+// shortcut: 100_000 permanent device codes in JSON registry, migrate to append-only log if fleet exceeds 100k
+pub const MAX_REGISTERED_DEVICES: usize = 100_000;
 
 const RPC_ATTEMPTS: usize = 3;
 const RPC_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(800);

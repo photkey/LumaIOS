@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -12,6 +12,7 @@ use iroh::endpoint::transports::CustomTransport;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr};
+use serde::Deserialize;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinSet;
@@ -20,20 +21,20 @@ use tracing::{debug, warn};
 
 use crate::clock::{CLOCK_PING_LEN, ClockPing, ClockPong, clock_mono_us, host_timeline_us};
 use crate::crypto::{
-    default_iroh_relay_url, default_relay_token, default_udp_relay_addr, write_file_atomic,
+    default_iroh_relay_url, default_relay_token, default_udp_relay_addr,
+    is_transient_fs_lock_error, rename_file_with_retry, write_file_atomic,
 };
 use crate::protocol::{
     ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, CtrlStreamStatus,
     EpochSpoolSummary, FLAG_KEYFRAME, HostMsg, IrohRelayMode, LTP_FRAME_HEADER_LEN,
     LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader,
     LumaRoutingMode, MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection, NetHostEvent,
-    PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PeerMetadataUpdate, PersistedPairedDevice,
-    PersistedPairedStore, TrackDrainProgress, TrackSpec, TrackStopReason, TransportPolicy,
-    UNI_STREAM_BACKFILL, UNI_STREAM_LIVE_FRAME, VideoPostParams, accept_ctrl_uni,
-    encode_endpoint_id,
-    format_device_display_name, format_protocol_version_mismatch, next_conn_gen,
-    normalize_device_code, open_ctrl_uni, parse_endpoint_id, read_ctrl_msg, reject_ctrl_uni,
-    write_ctrl_msg,
+    PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PairedStoreAlert, PeerMetadataUpdate,
+    PersistedPairedDevice, PersistedPairedStore, TrackDrainProgress, TrackSpec, TrackStopReason,
+    TransportPolicy, UNI_STREAM_BACKFILL, UNI_STREAM_LIVE_FRAME, VideoPostParams, accept_ctrl_uni,
+    accept_host_ctrl_uni, drain_uni_to_fin_bounded, encode_endpoint_id, format_device_display_name,
+    format_protocol_version_mismatch, next_conn_gen, normalize_device_code, open_ctrl_uni,
+    parse_endpoint_id, read_ctrl_msg, reject_ctrl_uni, write_ctrl_msg,
 };
 use crate::registry::resolve_device_code_udp;
 use crate::transport_iroh::{
@@ -53,9 +54,64 @@ const ARCHIVE_WATERMARK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_MEDIA_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_PENDING_LIVE_UNI_STREAMS: usize = 256;
+const MAX_DRAINING_LIVE_UNI_STREAMS: usize = 256;
+const MAX_PRELUDE_INFLIGHT: usize = 128;
+const UNI_PRELUDE_TIMEOUT: Duration = Duration::from_secs(4);
 const HOST_INGEST_QUEUE_CAPACITY: usize = 4096;
 const UNPAIR_FORCE_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 const STALE_BACKFILL_DRAINED_COOLDOWN: Duration = Duration::from_millis(500);
+
+/// Single authoritative startup outcome of loading `state/paired_devices.json`,
+/// shared by `DeviceStore` and `LumaHost` to prevent split-brain reads or destructive overwrites.
+#[derive(Debug, Clone)]
+pub enum PairedStoreLoadOutcome {
+    Loaded(HashMap<String, PersistedPairedDevice>),
+    LegacySchemaReset {
+        found_version: u32,
+    },
+    CorruptBackedUp {
+        backup_path: PathBuf,
+        reason: String,
+    },
+    ReadLocked {
+        reason: String,
+    },
+}
+
+impl PairedStoreLoadOutcome {
+    #[must_use]
+    pub fn devices(&self) -> Option<&HashMap<String, PersistedPairedDevice>> {
+        match self {
+            Self::Loaded(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_readonly(&self) -> bool {
+        matches!(self, Self::ReadLocked { .. })
+    }
+
+    #[must_use]
+    pub fn to_alert(&self) -> Option<PairedStoreAlert> {
+        match self {
+            Self::Loaded(_) => None,
+            Self::LegacySchemaReset { found_version } => Some(PairedStoreAlert::LegacySchemaReset {
+                found_version: *found_version,
+            }),
+            Self::CorruptBackedUp {
+                backup_path,
+                reason,
+            } => Some(PairedStoreAlert::CorruptBackedUp {
+                backup_path: backup_path.display().to_string(),
+                reason: reason.clone(),
+            }),
+            Self::ReadLocked { reason } => Some(PairedStoreAlert::ReadLocked {
+                reason: reason.clone(),
+            }),
+        }
+    }
+}
 
 struct HostIngestJob {
     store: Arc<UnifiedSessionStore>,
@@ -116,6 +172,7 @@ pub struct LumaHostConfig {
     pub enable_mdns: bool,
     pub secret_key: Option<SecretKey>,
     pub paired_db_path: Option<PathBuf>,
+    pub initial_paired_store: Option<PairedStoreLoadOutcome>,
     pub custom_transports: Vec<Arc<dyn CustomTransport>>,
     pub clear_ip_transports: bool,
 }
@@ -152,6 +209,7 @@ impl Default for LumaHostConfig {
             enable_mdns: true,
             secret_key: None,
             paired_db_path: None,
+            initial_paired_store: None,
             custom_transports: Vec::new(),
             clear_ip_transports: false,
         }
@@ -210,6 +268,7 @@ struct HostShared {
     store: RwLock<Arc<UnifiedSessionStore>>,
     draining_record_store: RwLock<Option<(u32, Arc<UnifiedSessionStore>)>>,
     paired_devices: RwLock<HashMap<String, PersistedPairedDevice>>,
+    paired_db_readonly: AtomicBool,
     paired_io_lock: Mutex<()>,
     paired_persist: Mutex<PairedPersistState>,
     paired_persist_done: Notify,
@@ -495,6 +554,10 @@ impl HostShared {
     }
 
     fn persist_paired_devices(&self) {
+        if self.paired_db_readonly.load(Ordering::Acquire) {
+            warn!("skipping paired_devices.json write: store is in read-only protection mode");
+            return;
+        }
         let _io_guard = self
             .paired_io_lock
             .lock()
@@ -527,6 +590,10 @@ impl HostShared {
     }
 
     fn schedule_persist_paired_devices(self: &Arc<Self>) {
+        if self.paired_db_readonly.load(Ordering::Acquire) {
+            warn!("skipping paired_devices.json persist: store is in read-only protection mode");
+            return;
+        }
         let should_spawn = {
             let mut st = self
                 .paired_persist
@@ -690,7 +757,7 @@ impl Drop for LumaHost {
 
 impl LumaHost {
     pub async fn bind(
-        config: LumaHostConfig,
+        mut config: LumaHostConfig,
         extra_event_tx: Option<mpsc::Sender<NetHostEvent>>,
     ) -> Result<Self, ClientError> {
         let init_relay_map = resolve_relay_map(
@@ -754,8 +821,19 @@ impl LumaHost {
         let store = Arc::new(UnifiedSessionStore::new(&config.session_id, 1));
         let shutdown = CancellationToken::new();
 
-        let (initial_paired, paired_reset_reason) =
-            load_paired_store_file(config.paired_db_path.as_deref());
+        let paired_outcome = if let Some(preloaded) = config.initial_paired_store.take() {
+            preloaded
+        } else if let Some(ref p) = config.paired_db_path {
+            load_paired_store_authoritative(p)
+        } else {
+            PairedStoreLoadOutcome::Loaded(HashMap::new())
+        };
+        let paired_readonly = paired_outcome.is_readonly();
+        let paired_alert = paired_outcome.to_alert();
+        let initial_paired = match paired_outcome {
+            PairedStoreLoadOutcome::Loaded(map) => map,
+            _ => HashMap::new(),
+        };
 
         let shared = Arc::new(HostShared {
             config: RwLock::new(config),
@@ -771,6 +849,7 @@ impl LumaHost {
             store: RwLock::new(store),
             draining_record_store: RwLock::new(None),
             paired_devices: RwLock::new(initial_paired),
+            paired_db_readonly: AtomicBool::new(paired_readonly),
             paired_io_lock: Mutex::new(()),
             paired_persist: Mutex::new(PairedPersistState::default()),
             paired_persist_done: Notify::new(),
@@ -786,8 +865,8 @@ impl LumaHost {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown: shutdown.clone(),
         });
-        if let Some(reason) = paired_reset_reason {
-            shared.emit(NetHostEvent::PairedStoreReset { reason });
+        if let Some(alert) = paired_alert {
+            shared.emit(NetHostEvent::PairedStoreAlert(alert));
         }
 
         let ingest_weak = Arc::downgrade(&shared);
@@ -833,6 +912,10 @@ impl LumaHost {
 
     pub fn active_mode(&self) -> u8 {
         self.shared.active_mode.load(Ordering::Acquire)
+    }
+
+    pub fn is_paired_db_readonly(&self) -> bool {
+        self.shared.paired_db_readonly.load(Ordering::Acquire)
     }
 
     /// Attaches a direct zero-hop live video frame sink bypassing `extra_event_tx` completely.
@@ -1552,10 +1635,13 @@ async fn accept_and_read_bind_resp(
 async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Result<(), String> {
     let remote_id = conn.remote_id();
 
-    let (mut ctrl_recv, status, peer_ver) =
-        tokio::time::timeout(Duration::from_secs(6), accept_ctrl_uni(&conn))
+    let (mut ctrl_recv, status, peer_ver, early_media) =
+        tokio::time::timeout(Duration::from_secs(6), accept_host_ctrl_uni(&conn))
             .await
-            .map_err(|_| "host control stream timeout".to_string())??;
+            .map_err(|_| {
+                conn.close(1u32.into(), b"ctrl_accept_timeout");
+                "host control stream timeout".to_string()
+            })??;
 
     if status != CtrlStreamStatus::Ok {
         conn.close(1u32.into(), b"unexpected_ctrl_status");
@@ -1579,9 +1665,16 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
         read_ctrl_msg::<_, ClientMsg>(&mut ctrl_recv),
     )
     .await
-    .map_err(|_| "host read first ClientMsg timeout".to_string())?
-    .map_err(|e| e.to_string())?
+    .map_err(|_| {
+        conn.close(1u32.into(), b"first_ctrl_timeout");
+        "host read first ClientMsg timeout".to_string()
+    })?
+    .map_err(|e| {
+        conn.close(1u32.into(), b"first_ctrl_decode_err");
+        e.to_string()
+    })?
     else {
+        conn.close(0u32.into(), b"ctrl_eof_before_hello");
         return Ok(());
     };
 
@@ -1621,6 +1714,7 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
                 device_id,
                 alias,
                 spooled_epochs,
+                early_media,
             )
             .await
         }
@@ -1632,6 +1726,7 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_active_peer_session(
     shared: Arc<HostShared>,
     conn: Connection,
@@ -1640,6 +1735,7 @@ async fn run_active_peer_session(
     device_id: String,
     alias: String,
     spooled_epochs: Vec<EpochSpoolSummary>,
+    early_media: Vec<(u8, RecvStream)>,
 ) -> Result<(), String> {
     let conn_gen = next_conn_gen();
     let alive = Arc::new(AtomicBool::new(true));
@@ -1705,8 +1801,10 @@ async fn run_active_peer_session(
         old.alive.store(false, Ordering::Release);
         tokio::spawn(async move {
             tokio::time::sleep(MBB_OLD_DRAIN_TIMEOUT).await;
-            old.shutdown.cancel();
+            // Close the QUIC connection before cancelling reader tasks so dropping in-flight
+            // RecvStreams never emits STOP_SENDING on an active connection.
             old.conn.close(0u32.into(), b"mbb_superseded");
+            old.shutdown.cancel();
         });
     }
 
@@ -1836,7 +1934,11 @@ async fn run_active_peer_session(
         })
     };
 
-    // Task C: Ordered Single-Task Live Uni-Stream Receiver (`0x02`) + Bounded Backfill Set (`0x03`)
+    // Task C: Zero-Spawn Strictly-FIFO Two-Stage Uni-Stream Demuxer
+    // Stage 1 (`unclassified`) reads 1B preludes in strict arrival order with a 4s timeout and
+    // zero per-frame task spawning: 0x03 backfill goes directly to isolated `backfill_set`
+    // (immune to live congestion), while 0x02 live enters bounded FIFO `live_streams` whose
+    // overflow evictions drain to FIN via `drain_uni_to_fin_bounded` (strictly zero STOP_SENDING).
     let media_handle = {
         let s = Arc::clone(&shared);
         let tok = session_cancel.clone();
@@ -1846,16 +1948,54 @@ async fn run_active_peer_session(
         let alive_m = Arc::clone(&alive);
         let inbound_ms = Arc::clone(&last_inbound_mono_ms);
         tokio::spawn(async move {
-            let mut pending_uni: Vec<PendingUniStream> = Vec::with_capacity(16);
+            let mut unclassified: VecDeque<UnclassifiedUni> = VecDeque::with_capacity(16);
+            let mut live_streams: VecDeque<LiveUniReader> = VecDeque::with_capacity(16);
+            let mut drain_set: JoinSet<()> = JoinSet::new();
             let mut backfill_set: JoinSet<()> = JoinSet::new();
+            let mut prelude_check = tokio::time::interval(Duration::from_secs(1));
+
+            for (kind, mut uni) in early_media {
+                match kind {
+                    UNI_STREAM_LIVE_FRAME => {
+                        live_streams.push_back(LiveUniReader {
+                            stream: uni,
+                            buf: Vec::with_capacity(4096),
+                        });
+                    }
+                    UNI_STREAM_BACKFILL => {
+                        let s2 = Arc::clone(&s);
+                        let c2 = c.clone();
+                        let dev2 = dev.clone();
+                        let tx2 = tx.clone();
+                        let alive2 = Arc::clone(&alive_m);
+                        let tok2 = tok.clone();
+                        let inbound2 = Arc::clone(&inbound_ms);
+                        backfill_set.spawn(async move {
+                            handle_backfill_stream(
+                                &s2,
+                                &c2,
+                                &dev2,
+                                &tx2,
+                                &alive2,
+                                &tok2,
+                                &mut uni,
+                                inbound2,
+                            )
+                            .await;
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
             loop {
                 tokio::select! {
                     biased;
                     _ = tok.cancelled() => break,
-                    ready = poll_next_ready_uni(&mut pending_uni) => {
+                    ev = poll_uni_demux(&mut unclassified, &mut live_streams) => {
                         inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
-                        match ready {
-                            ReadyUni::Live(raw_frame) => {
+                        match ev {
+                            UniDemuxEvent::LiveFrame(raw_frame) => {
                                 if alive_m.load(Ordering::Acquire) {
                                     dispatch_live_frame_bytes(
                                         &s,
@@ -1867,8 +2007,37 @@ async fn run_active_peer_session(
                                     .await;
                                 }
                             }
-                            ReadyUni::Backfill(mut uni) => {
+                            UniDemuxEvent::LiveClassified(uni) => {
+                                while drain_set.try_join_next().is_some() {}
+                                if live_streams.len() >= MAX_PENDING_LIVE_UNI_STREAMS {
+                                    if drain_set.len() >= MAX_DRAINING_LIVE_UNI_STREAMS {
+                                        warn!(%dev, "closing peer connection: live uni drain queue saturated");
+                                        c.close(2u32.into(), b"live_uni_drain_overflow");
+                                        drop(uni);
+                                        break;
+                                    }
+                                    if let Some(evicted) = live_streams.pop_front() {
+                                        let c_drain = c.clone();
+                                        let remaining_budget = (LTP_FRAME_HEADER_LEN + MAX_MEDIA_FRAME_BYTES)
+                                            .saturating_sub(evicted.buf.len());
+                                        drain_set.spawn(async move {
+                                            drain_uni_to_fin_bounded(
+                                                evicted.stream,
+                                                &c_drain,
+                                                remaining_budget,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                                live_streams.push_back(LiveUniReader {
+                                    stream: uni,
+                                    buf: Vec::with_capacity(4096),
+                                });
+                            }
+                            UniDemuxEvent::Backfill(mut uni) => {
                                 let s2 = Arc::clone(&s);
+                                let c2 = c.clone();
                                 let dev2 = dev.clone();
                                 let tx2 = tx.clone();
                                 let alive2 = Arc::clone(&alive_m);
@@ -1877,6 +2046,7 @@ async fn run_active_peer_session(
                                 backfill_set.spawn(async move {
                                     handle_backfill_stream(
                                         &s2,
+                                        &c2,
                                         &dev2,
                                         &tx2,
                                         &alive2,
@@ -1887,24 +2057,41 @@ async fn run_active_peer_session(
                                     .await;
                                 });
                             }
+                            UniDemuxEvent::ProtocolViolation { reason, stream } => {
+                                warn!(%dev, reason = %String::from_utf8_lossy(reason), "closing peer connection on uni protocol violation");
+                                c.close(2u32.into(), reason);
+                                drop(stream);
+                                break;
+                            }
                         }
                     }
-                    res = c.accept_uni() => match res {
+                    Some(_) = drain_set.join_next(), if !drain_set.is_empty() => {}
+                    res = c.accept_uni(), if unclassified.len() < MAX_PRELUDE_INFLIGHT => match res {
                         Ok(uni) => {
-                            if pending_uni.len() >= MAX_PENDING_LIVE_UNI_STREAMS {
-                                pending_uni.remove(0);
-                            }
-                            pending_uni.push(PendingUniStream {
+                            unclassified.push_back(UnclassifiedUni {
                                 stream: uni,
-                                kind_read: false,
-                                buf: Vec::new(),
+                                accepted_at: Instant::now(),
                             });
                         }
                         Err(_) => break,
                     },
+                    _ = prelude_check.tick(), if !unclassified.is_empty() => {
+                        if unclassified
+                            .front()
+                            .is_some_and(|u| u.accepted_at.elapsed() >= UNI_PRELUDE_TIMEOUT)
+                        {
+                            warn!(%dev, "closing peer connection on uni prelude timeout");
+                            c.close(2u32.into(), b"uni_prelude_timeout");
+                            break;
+                        }
+                    }
                     Some(_) = backfill_set.join_next(), if !backfill_set.is_empty() => {}
                 }
             }
+            // Ensure connection is closed before dropping any unclassified or live RecvStreams.
+            drop(unclassified);
+            drop(live_streams);
+            drain_set.abort_all();
             backfill_set.abort_all();
         })
     };
@@ -1940,12 +2127,14 @@ async fn run_active_peer_session(
         }
     }
 
+    // Close the connection BEFORE aborting media tasks so dropping any live/backfill RecvStream
+    // never emits STOP_SENDING frames on an open QUIC connection.
+    conn.close(0u32.into(), b"host_session_ended");
     alive.store(false, Ordering::Release);
     session_cancel.cancel();
     writer_handle.abort();
     dgram_handle.abort();
     media_handle.abort();
-    conn.close(0u32.into(), b"host_session_ended");
 
     let removed_current = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1965,63 +2154,78 @@ async fn run_active_peer_session(
     Ok(())
 }
 
-struct PendingUniStream {
+struct UnclassifiedUni {
     stream: RecvStream,
-    kind_read: bool,
+    accepted_at: Instant,
+}
+
+struct LiveUniReader {
+    stream: RecvStream,
     buf: Vec<u8>,
 }
 
-enum ReadyUni {
-    Live(Vec<u8>),
+enum UniDemuxEvent {
+    LiveClassified(RecvStream),
+    LiveFrame(Vec<u8>),
     Backfill(RecvStream),
+    ProtocolViolation {
+        reason: &'static [u8],
+        stream: RecvStream,
+    },
 }
 
-async fn poll_next_ready_uni(pending: &mut Vec<PendingUniStream>) -> ReadyUni {
-    if pending.is_empty() {
+async fn poll_uni_demux(
+    unclassified: &mut VecDeque<UnclassifiedUni>,
+    live_streams: &mut VecDeque<LiveUniReader>,
+) -> UniDemuxEvent {
+    if unclassified.is_empty() && live_streams.is_empty() {
         return std::future::pending().await;
     }
     std::future::poll_fn(|cx| {
-        let mut idx = 0usize;
-        let mut tmp = [0u8; 16 * 1024];
-        while idx < pending.len() {
-            let item = &mut pending[idx];
-            if !item.kind_read {
-                let mut kind_byte = [0u8; 1];
-                let mut rbuf = ReadBuf::new(&mut kind_byte);
-                match Pin::new(&mut item.stream).poll_read(cx, &mut rbuf) {
-                    Poll::Pending => {
-                        idx += 1;
+        // 1. Classify newly accepted streams in strict FIFO arrival order (0x03 immediately
+        //    routes to isolated backfill_set; 0x02 enters live_streams preserving frame order).
+        let mut uidx = 0usize;
+        while uidx < unclassified.len() {
+            let mut kind_byte = [0u8; 1];
+            let mut rbuf = ReadBuf::new(&mut kind_byte);
+            match Pin::new(&mut unclassified[uidx].stream).poll_read(cx, &mut rbuf) {
+                Poll::Pending => {
+                    uidx += 1;
+                }
+                Poll::Ready(Ok(())) => {
+                    let item = unclassified.remove(uidx).expect("uidx in bounds");
+                    if rbuf.filled().is_empty() {
                         continue;
                     }
-                    Poll::Ready(Ok(())) => {
-                        if rbuf.filled().is_empty() {
-                            pending.remove(idx);
-                            continue;
+                    match kind_byte[0] {
+                        UNI_STREAM_BACKFILL => {
+                            return Poll::Ready(UniDemuxEvent::Backfill(item.stream));
                         }
-                        match kind_byte[0] {
-                            UNI_STREAM_BACKFILL => {
-                                let ready = pending.remove(idx);
-                                return Poll::Ready(ReadyUni::Backfill(ready.stream));
-                            }
-                            UNI_STREAM_LIVE_FRAME => {
-                                item.kind_read = true;
-                                item.buf.reserve(4096);
-                            }
-                            _ => {
-                                pending.remove(idx);
-                                continue;
-                            }
+                        UNI_STREAM_LIVE_FRAME => {
+                            return Poll::Ready(UniDemuxEvent::LiveClassified(item.stream));
                         }
-                    }
-                    Poll::Ready(Err(_)) => {
-                        pending.remove(idx);
-                        continue;
+                        _ => {
+                            return Poll::Ready(UniDemuxEvent::ProtocolViolation {
+                                reason: b"invalid_uni_prelude",
+                                stream: item.stream,
+                            });
+                        }
                     }
                 }
+                Poll::Ready(Err(_)) => {
+                    unclassified.remove(uidx);
+                }
             }
+        }
 
-            let mut drop_stream = false;
+        // 2. Poll classified 0x02 live streams in strict FIFO arrival order until FIN or oversize.
+        let mut idx = 0usize;
+        let mut tmp = [0u8; 16 * 1024];
+        while idx < live_streams.len() {
+            let item = &mut live_streams[idx];
             let mut finished = false;
+            let mut oversize = false;
+            let mut errored = false;
             loop {
                 let mut rbuf = ReadBuf::new(&mut tmp);
                 match Pin::new(&mut item.stream).poll_read(cx, &mut rbuf) {
@@ -2035,23 +2239,30 @@ async fn poll_next_ready_uni(pending: &mut Vec<PendingUniStream>) -> ReadyUni {
                         if item.buf.len().saturating_add(filled.len())
                             > LTP_FRAME_HEADER_LEN + MAX_MEDIA_FRAME_BYTES
                         {
-                            drop_stream = true;
+                            oversize = true;
                             break;
                         }
                         item.buf.extend_from_slice(filled);
                     }
                     Poll::Ready(Err(_)) => {
-                        drop_stream = true;
+                        errored = true;
                         break;
                     }
                 }
             }
             if finished {
-                let ready = pending.remove(idx);
-                return Poll::Ready(ReadyUni::Live(ready.buf));
+                let ready = live_streams.remove(idx).expect("idx in bounds");
+                return Poll::Ready(UniDemuxEvent::LiveFrame(ready.buf));
             }
-            if drop_stream {
-                pending.remove(idx);
+            if oversize {
+                let bad = live_streams.remove(idx).expect("idx in bounds");
+                return Poll::Ready(UniDemuxEvent::ProtocolViolation {
+                    reason: b"live_frame_oversize",
+                    stream: bad.stream,
+                });
+            }
+            if errored {
+                live_streams.remove(idx);
                 continue;
             }
             idx += 1;
@@ -2202,8 +2413,10 @@ async fn dispatch_live_frame_bytes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_backfill_stream(
     shared: &Arc<HostShared>,
+    conn: &Connection,
     device_id: &str,
     ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
     alive: &Arc<AtomicBool>,
@@ -2217,6 +2430,9 @@ async fn handle_backfill_stream(
 
     loop {
         if !alive.load(Ordering::Acquire) {
+            // Keep RecvStream alive until MBB drain closes the superseded connection so dropping
+            // this stream never emits STOP_SENDING on an active connection.
+            session_cancel.cancelled().await;
             break;
         }
         let read_len = tokio::select! {
@@ -2228,6 +2444,8 @@ async fn handle_backfill_stream(
         }
         let payload_len = u32::from_le_bytes(len_buf) as usize;
         if payload_len == 0 || payload_len > MAX_MEDIA_FRAME_BYTES {
+            warn!(%device_id, payload_len, "closing peer connection on invalid backfill frame length");
+            conn.close(2u32.into(), b"invalid_backfill_frame_len");
             break;
         }
         let read_hdr = tokio::select! {
@@ -2247,6 +2465,7 @@ async fn handle_backfill_stream(
         }
         inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
         if !alive.load(Ordering::Acquire) {
+            session_cancel.cancelled().await;
             break;
         }
 
@@ -2525,21 +2744,98 @@ pub fn save_paired_store_file(path: &Path, store: &PersistedPairedStore) -> Resu
     write_file_atomic(path, &json)
 }
 
-fn load_paired_store_file(
-    path: Option<&Path>,
-) -> (HashMap<String, PersistedPairedDevice>, Option<String>) {
-    let Some(p) = path else {
-        return (HashMap::new(), None);
+/// Single authoritative loader for `state/paired_devices.json`:
+/// - Retries transient Windows sharing/AV locks before entering `ReadLocked` protection mode.
+/// - Cleanly deletes only valid legacy `schema_version != v5` files (`LegacySchemaReset`).
+/// - Backs up corrupt JSON/schema files to `paired_devices.json.corrupt.<unix_ms>` (`CorruptBackedUp`)
+///   or degrades to `ReadLocked` if even backup creation fails, ensuring zero silent data loss.
+pub fn load_paired_store_authoritative(path: &Path) -> PairedStoreLoadOutcome {
+    #[derive(Deserialize)]
+    struct SchemaVersionProbe {
+        schema_version: u32,
+    }
+
+    let mut last_err = None;
+    let mut raw_bytes = None;
+    for attempt in 0..6u64 {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                raw_bytes = Some(bytes);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return PairedStoreLoadOutcome::Loaded(HashMap::new());
+            }
+            Err(e) if is_transient_fs_lock_error(&e) && attempt < 5 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let Some(bytes) = raw_bytes else {
+        let reason = format!(
+            "无法读取配对文件 '{}': {}",
+            path.display(),
+            last_err.expect("read loop sets error on failure")
+        );
+        warn!("{reason}; entering read-only protection mode");
+        return PairedStoreLoadOutcome::ReadLocked { reason };
     };
-    let Ok(bytes) = std::fs::read(p) else {
-        return (HashMap::new(), None);
-    };
+
+    if let Ok(probe) = serde_json::from_slice::<SchemaVersionProbe>(&bytes)
+        && probe.schema_version != PAIRED_STORE_SCHEMA_VERSION
+    {
+        warn!(
+            path = %path.display(),
+            found_version = probe.schema_version,
+            expected_version = PAIRED_STORE_SCHEMA_VERSION,
+            "legacy paired_devices.json schema detected; removing old file"
+        );
+        let _ = std::fs::remove_file(path);
+        return PairedStoreLoadOutcome::LegacySchemaReset {
+            found_version: probe.schema_version,
+        };
+    }
+
     match parse_paired_store_bytes(&bytes) {
-        Ok(map) => (map, None),
+        Ok(map) => PairedStoreLoadOutcome::Loaded(map),
         Err(reason) => {
-            warn!(path = %p.display(), %reason, "incompatible paired_devices.json; resetting store");
-            let _ = std::fs::remove_file(p);
-            (HashMap::new(), Some(reason))
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let orig_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("paired_devices.json");
+            let backup_path = path.with_file_name(format!("{orig_name}.corrupt.{ts_ms}"));
+            if let Err(rename_err) = rename_file_with_retry(path, &backup_path) {
+                if write_file_atomic(&backup_path, &bytes).is_err() {
+                    let lock_reason = format!(
+                        "配对文件 '{}' 损坏且无法创建备份（{rename_err}），已进入只读保护模式: {reason}",
+                        path.display()
+                    );
+                    warn!("{lock_reason}");
+                    return PairedStoreLoadOutcome::ReadLocked {
+                        reason: lock_reason,
+                    };
+                }
+                let _ = std::fs::remove_file(path);
+            }
+            warn!(
+                path = %path.display(),
+                backup = %backup_path.display(),
+                %reason,
+                "corrupt paired_devices.json backed up; starting with empty paired list"
+            );
+            PairedStoreLoadOutcome::CorruptBackedUp {
+                backup_path,
+                reason,
+            }
         }
     }
 }
@@ -2576,10 +2872,238 @@ mod tests {
         let path = dir.path().join("paired_devices.json");
         let v4_json = r#"{"schema_version":4,"next_cam_seq":2,"devices":[]}"#;
         std::fs::write(&path, v4_json).expect("write v4");
-        let (map, reset_reason) = load_paired_store_file(Some(&path));
-        assert!(map.is_empty());
-        assert!(reset_reason.is_some());
+        let outcome = load_paired_store_authoritative(&path);
+        assert!(matches!(
+            outcome,
+            PairedStoreLoadOutcome::LegacySchemaReset { found_version: 4 }
+        ));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn corrupt_paired_store_is_backed_up_and_preserves_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("paired_devices.json");
+        let raw_corrupt = b"{corrupt_json_payload_should_be_backed_up";
+        std::fs::write(&path, raw_corrupt).expect("write corrupt");
+        let outcome = load_paired_store_authoritative(&path);
+        match outcome {
+            PairedStoreLoadOutcome::CorruptBackedUp { backup_path, .. } => {
+                assert!(!path.exists());
+                assert!(backup_path.exists());
+                assert_eq!(std::fs::read(&backup_path).expect("read backup"), raw_corrupt);
+            }
+            other => panic!("expected CorruptBackedUp, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_locked_paired_store_enters_readonly_mode_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Pointing at a directory causes a non-NotFound OS read failure across platforms.
+        let locked_path = dir.path().join("paired_devices.json");
+        std::fs::create_dir(&locked_path).expect("create dir sentinel");
+
+        let outcome = load_paired_store_authoritative(&locked_path);
+        assert!(outcome.is_readonly());
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(locked_path.clone()),
+                initial_paired_store: Some(outcome),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind readonly host");
+        assert!(host.is_paired_db_readonly());
+        // Mutating in-memory paired state must never clobber the locked path on disk.
+        let _ = host.unpair_peer("582910473621");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(locked_path.is_dir(), "readonly guard must not touch disk path");
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_uni_congestion_drains_without_stop_sending_and_never_evicts_backfill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("paired_devices.json");
+        let mob_sk = iroh::SecretKey::generate();
+        let device_id = "582910473621";
+        let initial = PersistedPairedStore {
+            schema_version: PAIRED_STORE_SCHEMA_VERSION,
+            devices: vec![PersistedPairedDevice {
+                device_id: device_id.to_string(),
+                peer_endpoint_id: encode_endpoint_id(&mob_sk.public()),
+                alias: "压测机位".to_string(),
+                saved_selection: None,
+                mirror_vertical: false,
+                active_preset: PRESET_NATIVE_CLEAR.to_string(),
+                saved_post: VideoPostParams::native_clear(),
+            }],
+        };
+        save_paired_store_file(&path, &initial).expect("seed paired db");
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        host.advance_epoch("sess-uni-isolation", 2, MODE_RECORD);
+        let store = host.store();
+        let epoch = host.active_epoch();
+
+        let (mob_ep, _mdns) = bind_endpoint_with_opts(
+            Some(mob_sk),
+            vec![ALPN_LTP_V2.to_vec()],
+            RelayMode::Disabled,
+            None,
+            true,
+            EndpointBindOptions::default(),
+            None,
+        )
+        .await
+        .expect("bind mobile ep");
+        let conn = mob_ep
+            .connect(host.endpoint().addr(), ALPN_LTP_V2)
+            .await
+            .expect("connect host");
+
+        let mut ctrl_tx = open_ctrl_uni(&conn, CtrlStreamStatus::Ok)
+            .await
+            .expect("open ctrl");
+        write_ctrl_msg(
+            &mut ctrl_tx,
+            &ClientMsg::Hello {
+                device_code: device_id.to_string(),
+                spooled_epochs: Vec::new(),
+            },
+        )
+        .await
+        .expect("write Hello");
+        let (mut ctrl_rx, status, _) = accept_ctrl_uni(&conn).await.expect("accept HelloAck");
+        assert_eq!(status, CtrlStreamStatus::Ok);
+        let ack = read_ctrl_msg::<_, HostMsg>(&mut ctrl_rx)
+            .await
+            .expect("read HelloAck");
+        assert!(matches!(ack, Some(HostMsg::HelloAck { .. })));
+
+        // Open 1 concurrent 0x03 backfill stream FIRST, holding it open before flooding 0x02 live.
+        let mut bf_tx = conn.open_uni().await.expect("open backfill uni");
+        bf_tx.write_all(&[UNI_STREAM_BACKFILL]).await.expect("write backfill prelude");
+
+        // Open > MAX_PENDING_LIVE_UNI_STREAMS (270 > 256) unfinished 0x02 live streams so at
+        // least 14 oldest streams are evicted into bounded drain-to-FIN.
+        let flood_count = MAX_PENDING_LIVE_UNI_STREAMS + 14;
+        let mut live_txs = Vec::with_capacity(flood_count);
+        for _ in 0..flood_count {
+            let mut tx = conn.open_uni().await.expect("open live uni");
+            tx.write_all(&[UNI_STREAM_LIVE_FRAME])
+                .await
+                .expect("write live prelude");
+            live_txs.push(tx);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Every single evicted & active 0x02 stream must finish cleanly with ZERO STOP_SENDING.
+        let color_spec = crate::protocol::ColorSpec::default().to_u8();
+        for (i, mut tx) in live_txs.into_iter().enumerate() {
+            let hdr = LtpFrameHeader {
+                epoch,
+                frame_id: i as u32,
+                gop_idr_frame_id: 0,
+                base_seq: i as u32,
+                capture_utc_us: 1_000_000 + i as i64 * 16_666,
+                width: 1440,
+                height: 1080,
+                nominal_fps: 60,
+                flags: 0,
+                color_spec,
+                reserved: 0,
+            };
+            tx.write_all(&hdr.encode())
+                .await
+                .expect("evicted live stream must not receive STOP_SENDING on header");
+            tx.write_all(&[0, 0, 0, 1, 0x02, 0x01, (i & 0xff) as u8])
+                .await
+                .expect("evicted live stream must not receive STOP_SENDING on payload");
+            tx.finish().expect("finish live stream");
+            let stopped_res = tokio::time::timeout(Duration::from_secs(3), tx.stopped())
+                .await
+                .expect("live stream fin ack timeout")
+                .expect("live stream stopped query");
+            assert!(
+                stopped_res.is_none(),
+                "receiver must NEVER send STOP_SENDING on live stream {i}, got {stopped_res:?}"
+            );
+        }
+
+        // Now send a real record frame over the backfill stream opened before the flood; it must
+        // never have been evicted or killed by live congestion.
+        let bf_payload = [0u8, 0, 0, 1, 0x26, 0x01, 0xAF, 0x22];
+        let bf_hdr = LtpFrameHeader {
+            epoch,
+            frame_id: 0,
+            gop_idr_frame_id: 0,
+            base_seq: 0,
+            capture_utc_us: 2_000_000,
+            width: 1440,
+            height: 1080,
+            nominal_fps: 60,
+            flags: crate::protocol::LTP_FLAG_IRAP | crate::protocol::LTP_FLAG_MODE_RECORD,
+            color_spec,
+            reserved: 0,
+        };
+        bf_tx
+            .write_all(&(bf_payload.len() as u32).to_le_bytes())
+            .await
+            .expect("write backfill len");
+        bf_tx
+            .write_all(&bf_hdr.encode())
+            .await
+            .expect("write backfill hdr");
+        bf_tx
+            .write_all(&bf_payload)
+            .await
+            .expect("write backfill payload");
+        bf_tx.finish().expect("finish backfill");
+        let bf_stopped = tokio::time::timeout(Duration::from_secs(3), bf_tx.stopped())
+            .await
+            .expect("backfill fin timeout")
+            .expect("backfill stopped query");
+        assert!(
+            bf_stopped.is_none(),
+            "backfill stream must NEVER receive STOP_SENDING, got {bf_stopped:?}"
+        );
+
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if store.frame_count(device_id) >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "backfill frame never arrived in UnifiedSessionStore"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        conn.close(0u32.into(), b"test_done");
+        mob_ep.close().await;
+        host.shutdown().await;
     }
 
     #[test]
@@ -2604,8 +3128,11 @@ mod tests {
         )
         .expect("write v5");
 
-        let (map, reset_reason) = load_paired_store_file(Some(&path));
-        assert!(reset_reason.is_none());
+        let outcome = load_paired_store_authoritative(&path);
+        let map = match outcome {
+            PairedStoreLoadOutcome::Loaded(m) => m,
+            other => panic!("expected Loaded, got {other:?}"),
+        };
         assert!(path.exists());
         let dev = map.get("582910473621").expect("loaded device");
         assert!(!dev.mirror_vertical);
@@ -2635,8 +3162,10 @@ mod tests {
         save_paired_store_file(&path, &store_true).expect("save true");
         let text_true = std::fs::read_to_string(&path).expect("read true");
         assert!(text_true.contains("\"mirror_vertical\": true"));
-        let (reloaded, reason2) = load_paired_store_file(Some(&path));
-        assert!(reason2.is_none());
+        let reloaded = match load_paired_store_authoritative(&path) {
+            PairedStoreLoadOutcome::Loaded(m) => m,
+            other => panic!("expected Loaded, got {other:?}"),
+        };
         assert_eq!(reloaded.get("582910473621"), Some(&dev_true));
     }
 
@@ -2688,8 +3217,9 @@ mod tests {
 
         let dl = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let (map, _) = load_paired_store_file(Some(&path));
-            if map.get("582910473621").is_some_and(|d| d.mirror_vertical) {
+            if let PairedStoreLoadOutcome::Loaded(map) = load_paired_store_authoritative(&path)
+                && map.get("582910473621").is_some_and(|d| d.mirror_vertical)
+            {
                 break;
             }
             assert!(

@@ -130,8 +130,33 @@ pub async fn reject_ctrl_uni(
     conn.close(close_code.into(), close_reason);
 }
 
-/// Accepts the next `UNI_STREAM_CONTROL` unidirectional QUIC stream on `conn` (skipping any
-/// media streams) and parses its fixed 4-byte `(CtrlStreamStatus, peer_protocol_version)` header.
+/// Drains a unidirectional QUIC receive stream to its natural `FIN` without sending
+/// `STOP_SENDING`. Closes the connection on protocol-violating streams exceeding `max_bytes`.
+pub async fn drain_uni_to_fin_bounded(
+    mut uni: iroh::endpoint::RecvStream,
+    conn: &iroh::endpoint::Connection,
+    max_bytes: usize,
+) {
+    let mut drained = 0usize;
+    let mut scratch = [0u8; 16 * 1024];
+    loop {
+        match uni.read(&mut scratch).await {
+            Ok(Some(0)) => continue,
+            Ok(Some(n)) => {
+                drained = drained.saturating_add(n);
+                if drained > max_bytes {
+                    conn.close(2u32.into(), b"uni_frame_oversize");
+                    return;
+                }
+            }
+            Ok(None) | Err(_) => return,
+        }
+    }
+}
+
+/// Accepts the `UNI_STREAM_CONTROL` unidirectional QUIC stream on `conn` where no media uni
+/// streams are permitted (mobile side and unpaired bind handshake). Closes the connection on
+/// unexpected stream kinds without emitting `STOP_SENDING`.
 pub async fn accept_ctrl_uni(
     conn: &iroh::endpoint::Connection,
 ) -> Result<(iroh::endpoint::RecvStream, CtrlStreamStatus, u16), String> {
@@ -151,8 +176,75 @@ pub async fn accept_ctrl_uni(
                 let (status, peer_ver) = decode_ctrl_stream_header(&hdr)?;
                 return Ok((uni, status, peer_ver));
             }
-            Ok(()) | Err(iroh::endpoint::ReadExactError::FinishedEarly(_)) => continue,
+            Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => continue,
+            Ok(()) => {
+                let bad_kind = kind[0];
+                conn.close(2u32.into(), b"unexpected_uni_kind");
+                drop(uni);
+                return Err(format!(
+                    "unexpected uni stream kind {bad_kind:#04x} while awaiting control stream"
+                ));
+            }
             Err(e) => return Err(format!("read uni prelude: {e}")),
+        }
+    }
+}
+
+/// Host-side control stream acceptor preserving any valid early `0x02`/`0x03` media streams
+/// arriving concurrently with the control handshake (zero `STOP_SENDING`, zero early-stream loss).
+#[cfg(feature = "host")]
+pub async fn accept_host_ctrl_uni(
+    conn: &iroh::endpoint::Connection,
+) -> Result<
+    (
+        iroh::endpoint::RecvStream,
+        CtrlStreamStatus,
+        u16,
+        Vec<(u8, iroh::endpoint::RecvStream)>,
+    ),
+    String,
+> {
+    const MAX_EARLY_HOST_MEDIA_UNI: usize = 32;
+    let mut early_media = Vec::new();
+    loop {
+        let mut uni = conn
+            .accept_uni()
+            .await
+            .map_err(|e| format!("accept_uni host ctrl: {e}"))?;
+        let mut kind = [0u8; 1];
+        match uni.read_exact(&mut kind).await {
+            Ok(()) if kind[0] == UNI_STREAM_CONTROL => {
+                let mut tail = [0u8; CTRL_STREAM_HEADER_LEN - 1];
+                uni.read_exact(&mut tail)
+                    .await
+                    .map_err(|e| format!("read host ctrl stream header: {e}"))?;
+                let hdr = [UNI_STREAM_CONTROL, tail[0], tail[1], tail[2]];
+                let (status, peer_ver) = decode_ctrl_stream_header(&hdr)?;
+                return Ok((uni, status, peer_ver, early_media));
+            }
+            Ok(()) if kind[0] == UNI_STREAM_LIVE_FRAME || kind[0] == UNI_STREAM_BACKFILL => {
+                if early_media.len() >= MAX_EARLY_HOST_MEDIA_UNI {
+                    conn.close(2u32.into(), b"too_many_early_uni_streams");
+                    drop(uni);
+                    drop(early_media);
+                    return Err("too many early media streams before control header".to_string());
+                }
+                early_media.push((kind[0], uni));
+            }
+            Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => continue,
+            Ok(()) => {
+                let bad_kind = kind[0];
+                conn.close(2u32.into(), b"invalid_uni_prelude");
+                drop(uni);
+                drop(early_media);
+                return Err(format!("invalid host uni prelude {bad_kind:#04x}"));
+            }
+            Err(e) => {
+                conn.close(2u32.into(), b"host_ctrl_prelude_err");
+                drop(uni);
+                drop(early_media);
+                return Err(format!("read host uni prelude: {e}"));
+            }
         }
     }
 }
@@ -1514,6 +1606,21 @@ impl Default for PersistedPairedStore {
     }
 }
 
+/// Startup/recovery status reported by the single authoritative `paired_devices.json` loader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairedStoreAlert {
+    LegacySchemaReset {
+        found_version: u32,
+    },
+    CorruptBackedUp {
+        backup_path: String,
+        reason: String,
+    },
+    ReadLocked {
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum NetHostEvent {
     BindSucceeded {
@@ -1564,9 +1671,7 @@ pub enum NetHostEvent {
         epoch: u32,
         reason: String,
     },
-    PairedStoreReset {
-        reason: String,
-    },
+    PairedStoreAlert(PairedStoreAlert),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
