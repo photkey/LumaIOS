@@ -56,6 +56,7 @@ const WATCHDOG_TICK_INTERVAL: Duration = Duration::from_secs(2);
 const WATCHDOG_FREEZE_GAP_MS: u64 = 4_500;
 const WATCHDOG_FREEZE_GRACE_MS: u64 = 4_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(300);
 const RECONNECT_STAGE1_WINDOW: Duration = Duration::from_secs(60);
 const RECONNECT_STAGE1_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const RECONNECT_STAGE1_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
@@ -63,7 +64,7 @@ const RECONNECT_STAGE2_CADENCE: Duration = Duration::from_secs(24);
 const RECONNECT_STAGE2_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const FREEZE_DIAL_OVERSHOOT_MARGIN: Duration = Duration::from_millis(1500);
 const FREEZE_SLEEP_OVERSHOOT_MARGIN: Duration = Duration::from_secs(2);
-const WAKE_KNOCK_CLIENT_COOLDOWN_US: u64 = 500_000;
+const WAKE_KNOCK_CLIENT_COOLDOWN_US: u64 = 2_000_000;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const LIVE_SEND_STALL_TIMEOUT: Duration = Duration::from_millis(250);
 const LIVE_IRAP_HARD_STALL_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -125,17 +126,8 @@ fn next_reconnect_sleep(
     current_backoff: Duration,
 ) -> (Duration, Duration) {
     if disconnected_for < stage1_window {
-        let base = if current_backoff.is_zero() {
-            Duration::from_millis(150)
-        } else {
-            current_backoff
-        };
-        let next = if current_backoff.is_zero() {
-            Duration::from_millis(300)
-        } else {
-            (current_backoff * 2).min(RECONNECT_STAGE1_MAX_BACKOFF)
-        };
-        (base, next)
+        let next = (current_backoff * 2).min(RECONNECT_STAGE1_MAX_BACKOFF);
+        (current_backoff, next)
     } else {
         (stage2_cadence, RECONNECT_STAGE1_MAX_BACKOFF)
     }
@@ -979,8 +971,7 @@ struct SessionShared {
     mbb_requested: AtomicBool,
     prefer_udp_relay_once: AtomicBool,
     last_cellular_failover_mono_us: AtomicU64,
-    wake_knock_received: AtomicBool,
-    reset_reconnect_stage: AtomicBool,
+    reconnect_trigger_gen: AtomicU64,
     last_wake_knock_mono_us: AtomicU64,
     rt_handle: tokio::runtime::Handle,
 }
@@ -1557,6 +1548,17 @@ impl SessionShared {
     /// Fast-switches off a stalled or lost non-`UdpRelay` connection onto the pre-warmed 5G
     /// `LUMAUDP2` transport. Closes the dead connection first so `iroh 1.7.0`'s `RemoteStateActor`
     /// clears `selected_path = None` and routes the replacement QUIC Initial directly over 5G.
+    fn signal_reconnect_trigger(self: &Arc<Self>, clear_penalty: bool, spawn_if_idle: bool) {
+        if clear_penalty {
+            self.short_session_backoff_ms.store(0, Ordering::Release);
+        }
+        self.reconnect_trigger_gen.fetch_add(1, Ordering::AcqRel);
+        if spawn_if_idle {
+            spawn_reconnect_supervisor(Arc::clone(self));
+        }
+        self.lan_notify.notify_waiters();
+    }
+
     fn maybe_trigger_cellular_fast_failover(self: &Arc<Self>, reason: &'static str) -> bool {
         if !self.can_cellular_fast_failover() {
             return false;
@@ -1587,8 +1589,7 @@ impl SessionShared {
         self.rt_handle.spawn(async move {
             // Brief yield lets iroh RemoteStateActor observe OnClosed and clear selected_path.
             tokio::time::sleep(Duration::from_millis(10)).await;
-            spawn_reconnect_supervisor_with_backoff(Arc::clone(&s), Duration::ZERO);
-            s.lan_notify.notify_waiters();
+            s.signal_reconnect_trigger(true, true);
         });
         true
     }
@@ -1865,20 +1866,13 @@ impl LumaMobileClient {
         self.shared
             .version_mismatch_paused
             .store(false, Ordering::Release);
-        self.shared
-            .short_session_backoff_ms
-            .store(0, Ordering::Release);
-        self.shared
-            .reset_reconnect_stage
-            .store(true, Ordering::Release);
         spawn_device_code_acquire_supervisor(Arc::clone(&self.shared));
         if !self.shared.connected.load(Ordering::Acquire) {
             let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
             self.shared
                 .emit_connection_changed(MobileConnState::Connecting, &bound_host_id);
         }
-        spawn_reconnect_supervisor(Arc::clone(&self.shared));
-        self.shared.lan_notify.notify_waiters();
+        self.shared.signal_reconnect_trigger(true, true);
         Ok(())
     }
 
@@ -2010,19 +2004,15 @@ impl LumaMobileClient {
                 })
             };
             if should_upgrade_mbb && !self.shared.version_mismatch_paused.load(Ordering::Acquire) {
-                self.shared
-                    .short_session_backoff_ms
-                    .store(0, Ordering::Release);
-                self.shared
-                    .reset_reconnect_stage
-                    .store(true, Ordering::Release);
                 let cur_pk = LinkPathKind::from_u8(self.shared.path_kind.load(Ordering::Acquire));
-                if cur_pk != LinkPathKind::Lan {
+                let need_mbb = cur_pk != LinkPathKind::Lan;
+                if need_mbb {
                     self.shared.mbb_requested.store(true, Ordering::Release);
-                    spawn_reconnect_supervisor(Arc::clone(&self.shared));
                 }
+                self.shared.signal_reconnect_trigger(true, need_mbb);
+            } else {
+                self.shared.lan_notify.notify_waiters();
             }
-            self.shared.lan_notify.notify_waiters();
         }
     }
 
@@ -2045,8 +2035,7 @@ impl LumaMobileClient {
             if clear_lan_addrs {
                 let _ = shared.maybe_trigger_cellular_fast_failover("lan_lost");
             }
-            shared.reset_reconnect_stage.store(true, Ordering::Release);
-            shared.lan_notify.notify_waiters();
+            shared.signal_reconnect_trigger(false, false);
         });
     }
 
@@ -2214,8 +2203,7 @@ impl LumaMobileClient {
             mbb_requested: AtomicBool::new(false),
             prefer_udp_relay_once: AtomicBool::new(false),
             last_cellular_failover_mono_us: AtomicU64::new(0),
-            wake_knock_received: AtomicBool::new(false),
-            reset_reconnect_stage: AtomicBool::new(false),
+            reconnect_trigger_gen: AtomicU64::new(0),
             last_wake_knock_mono_us: AtomicU64::new(0),
             rt_handle,
         });
@@ -2687,11 +2675,16 @@ fn spawn_unpaired_presence_supervisor(shared: Arc<SessionShared>) {
 }
 
 fn handle_wake_knock(s: &Arc<SessionShared>, host_id: EndpointId) {
+    let now_us = (clock_mono_us().max(0) as u64).max(1);
+    let _ = handle_wake_knock_at(s, host_id, now_us);
+}
+
+fn handle_wake_knock_at(s: &Arc<SessionShared>, host_id: EndpointId, now_us: u64) -> bool {
     if s.manual_disconnect.load(Ordering::Acquire)
         || s.version_mismatch_paused.load(Ordering::Acquire)
         || s.connected.load(Ordering::Acquire)
     {
-        return;
+        return false;
     }
     let matches_saved = s
         .saved_record
@@ -2700,35 +2693,27 @@ fn handle_wake_knock(s: &Arc<SessionShared>, host_id: EndpointId) {
         .as_ref()
         .is_some_and(|rec| rec.host_endpoint_id == host_id);
     if !matches_saved {
-        return;
+        return false;
     }
-    let now_us = (clock_mono_us().max(0) as u64).max(1);
     let prev = s.last_wake_knock_mono_us.load(Ordering::Acquire);
     if prev != 0 && now_us.saturating_sub(prev) < WAKE_KNOCK_CLIENT_COOLDOWN_US {
-        return;
+        return false;
     }
     if s.last_wake_knock_mono_us
         .compare_exchange(prev, now_us, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return;
+        return false;
     }
     info!(
         host_id = %encode_endpoint_id(&host_id),
         "received authenticated LUMAUDP2 wake knock; dialing host immediately"
     );
-    s.short_session_backoff_ms.store(0, Ordering::Release);
-    s.wake_knock_received.store(true, Ordering::Release);
-    s.reset_reconnect_stage.store(true, Ordering::Release);
-    spawn_reconnect_supervisor_with_backoff(Arc::clone(s), Duration::ZERO);
-    s.lan_notify.notify_waiters();
+    s.signal_reconnect_trigger(true, true);
+    true
 }
 
 fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
-    spawn_reconnect_supervisor_with_backoff(shared, Duration::from_millis(300));
-}
-
-fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_backoff: Duration) {
     if shared.version_mismatch_paused.load(Ordering::Acquire) {
         return;
     }
@@ -2750,12 +2735,13 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
             .test_opts
             .reconnect_stage2_cadence
             .unwrap_or(RECONNECT_STAGE2_CADENCE);
-        let mut backoff = initial_backoff;
+        let mut backoff = RECONNECT_INITIAL_BACKOFF;
         let mut reconnecting_emitted = false;
         let mut disconnected_since_us = clock_mono_us().max(0) as u64;
         let mut stage2_tick = 0u64;
         let mut consecutive_freeze_retries = 0u8;
-        let mut force_dial_once = false;
+        let mut seen_trigger_gen = s.reconnect_trigger_gen.load(Ordering::Acquire);
+        let mut force_dial_once = true;
         loop {
             if s.manual_disconnect.load(Ordering::Acquire)
                 || s.version_mismatch_paused.load(Ordering::Acquire)
@@ -2775,13 +2761,6 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
             let mbb_wanted = s.mbb_requested.swap(false, Ordering::AcqRel);
             if is_connected && !mbb_wanted {
                 break;
-            }
-
-            if s.reset_reconnect_stage.swap(false, Ordering::AcqRel) {
-                disconnected_since_us = clock_mono_us().max(0) as u64;
-                stage2_tick = 0;
-                consecutive_freeze_retries = 0;
-                backoff = Duration::from_millis(300);
             }
 
             if !is_connected {
@@ -2818,13 +2797,24 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 }
             }
 
+            // Consume external reconnect triggers at a single point after any penalty wait so
+            // stage reset and forced immediate dial stay strictly atomic.
+            let cur_trigger_gen = s.reconnect_trigger_gen.load(Ordering::Acquire);
+            let trigger_reset = cur_trigger_gen != seen_trigger_gen;
+            if trigger_reset {
+                seen_trigger_gen = cur_trigger_gen;
+                disconnected_since_us = clock_mono_us().max(0) as u64;
+                stage2_tick = 0;
+                consecutive_freeze_retries = 0;
+                backoff = RECONNECT_INITIAL_BACKOFF;
+            }
+
             let Ok(ep) = s.ensure_persistent_endpoint().await else {
                 break;
             };
             s.udp_relay_transport.refresh_registration();
 
-            let wake_triggered = s.wake_knock_received.swap(false, Ordering::AcqRel);
-            let forced_dial = mbb_wanted || wake_triggered || std::mem::take(&mut force_dial_once);
+            let forced_dial = mbb_wanted || trigger_reset || std::mem::take(&mut force_dial_once);
             let now_us = clock_mono_us().max(0) as u64;
             let disconnected_for = Duration::from_micros(now_us.saturating_sub(disconnected_since_us));
             if !forced_dial && disconnected_for >= stage1_window {
@@ -2866,7 +2856,9 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                                 .await
                                 {
                                     Ok(()) => {
-                                        backoff = Duration::from_millis(300);
+                                        seen_trigger_gen =
+                                            s.reconnect_trigger_gen.load(Ordering::Acquire);
+                                        backoff = RECONNECT_INITIAL_BACKOFF;
                                         reconnecting_emitted = false;
                                         disconnected_since_us = clock_mono_us().max(0) as u64;
                                         stage2_tick = 0;
@@ -2929,10 +2921,7 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 s.emit_connection_changed(MobileConnState::Reconnecting, &bound_host_id);
             }
 
-            if s.wake_knock_received.load(Ordering::Acquire)
-                || s.reset_reconnect_stage.load(Ordering::Acquire)
-            {
-                backoff = Duration::from_millis(300);
+            if s.reconnect_trigger_gen.load(Ordering::Acquire) != seen_trigger_gen {
                 continue;
             }
 
@@ -2941,11 +2930,7 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 Duration::from_micros(now_after_us.saturating_sub(disconnected_since_us));
             let (base_wait, next_backoff) =
                 next_reconnect_sleep(disconnected_after, stage1_window, stage2_cadence, backoff);
-            let wait = if backoff.is_zero() && disconnected_after < stage1_window {
-                base_wait
-            } else {
-                jitter_duration(base_wait)
-            };
+            let wait = jitter_duration(base_wait);
             backoff = next_backoff;
 
             let sleep_started_us = clock_mono_us().max(0) as u64;
@@ -2954,7 +2939,7 @@ fn spawn_reconnect_supervisor_with_backoff(shared: Arc<SessionShared>, initial_b
                 _ = tokio::time::sleep(wait) => false,
             };
             if woke_by_notify {
-                backoff = Duration::from_millis(300);
+                backoff = RECONNECT_INITIAL_BACKOFF;
                 consecutive_freeze_retries = 0;
             } else {
                 let slept = Duration::from_micros(
@@ -3522,8 +3507,7 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                                     tokio::time::sleep(Duration::from_millis(10)).await;
                                 }
                             }
-                            spawn_reconnect_supervisor_with_backoff(Arc::clone(&s), Duration::ZERO);
-                            s.lan_notify.notify_waiters();
+                            s.signal_reconnect_trigger(true, true);
                         });
                     } else if routing_mode == LumaRoutingMode::Auto
                         && prev_routing_mode == LumaRoutingMode::ForceRelay
@@ -3533,10 +3517,8 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                             prev_path = ?cur_pk,
                             "switching active session from ForceRelay to Auto via MBB upgrade"
                         );
-                        shared.short_session_backoff_ms.store(0, Ordering::Release);
                         shared.mbb_requested.store(true, Ordering::Release);
-                        spawn_reconnect_supervisor_with_backoff(Arc::clone(shared), Duration::ZERO);
-                        shared.lan_notify.notify_waiters();
+                        shared.signal_reconnect_trigger(true, true);
                     }
                 }
             }
@@ -4478,10 +4460,7 @@ mod tests {
             .shared
             .short_session_backoff_ms
             .store(300, Ordering::Release);
-        spawn_reconnect_supervisor_with_backoff(
-            Arc::clone(&client.shared),
-            Duration::from_millis(300),
-        );
+        spawn_reconnect_supervisor(Arc::clone(&client.shared));
         std::thread::sleep(Duration::from_millis(40));
         assert!(
             client
@@ -4844,5 +4823,78 @@ mod tests {
             evaluate_inbound_watchdog(45_000, 25_000, 17_000, true),
             WatchdogDecision::TimedOut
         );
+    }
+
+    #[test]
+    fn handle_wake_knock_gates_state_host_and_2s_cooldown() {
+        struct NoopListener;
+        impl MobileEventListener for NoopListener {
+            fn on_event(&self, _event: MobileEvent) {}
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = ClientConfig {
+            device_seed: String::new(),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+        };
+        let client = LumaMobileClient::new_with_test_opts(
+            cfg,
+            MobileTestOptions::loopback(),
+            Box::new(NoopListener),
+        )
+        .expect("mobile client");
+
+        let saved_host = SecretKey::from_bytes(&[0xA1; 32]).public();
+        let wrong_host = SecretKey::from_bytes(&[0xB2; 32]).public();
+
+        // 1. Unpaired client rejects any knock without mutating cooldown or trigger gen.
+        assert!(!handle_wake_knock_at(&client.shared, saved_host, 10_000_000));
+        assert_eq!(client.shared.last_wake_knock_mono_us.load(Ordering::Acquire), 0);
+        assert_eq!(client.shared.reconnect_trigger_gen.load(Ordering::Acquire), 0);
+
+        // Install saved pairing record.
+        *client.shared.saved_record.write().unwrap() = Some(SavedPairingRecord {
+            device_code: "123456789012".into(),
+            host_name: "PC".into(),
+            host_endpoint_id: saved_host,
+            host_addrs: Vec::new(),
+            policy: TransportPolicy::default(),
+        });
+        client.shared.short_session_backoff_ms.store(9_000, Ordering::Release);
+
+        // 2. Wrong host rejected without consuming cooldown or clearing penalty.
+        assert!(!handle_wake_knock_at(&client.shared, wrong_host, 10_000_000));
+        assert_eq!(client.shared.short_session_backoff_ms.load(Ordering::Acquire), 9_000);
+        assert_eq!(client.shared.reconnect_trigger_gen.load(Ordering::Acquire), 0);
+
+        // 3. State gates (manual_disconnect, version_mismatch_paused, connected) all reject cleanly.
+        client.shared.manual_disconnect.store(true, Ordering::Release);
+        assert!(!handle_wake_knock_at(&client.shared, saved_host, 10_000_000));
+        client.shared.manual_disconnect.store(false, Ordering::Release);
+
+        client.shared.version_mismatch_paused.store(true, Ordering::Release);
+        assert!(!handle_wake_knock_at(&client.shared, saved_host, 10_000_000));
+        client.shared.version_mismatch_paused.store(false, Ordering::Release);
+
+        client.shared.connected.store(true, Ordering::Release);
+        assert!(!handle_wake_knock_at(&client.shared, saved_host, 10_000_000));
+        client.shared.connected.store(false, Ordering::Release);
+        assert_eq!(client.shared.reconnect_trigger_gen.load(Ordering::Acquire), 0);
+
+        // 4. Authentic knock accepted: clears penalty and increments reconnect_trigger_gen.
+        assert!(handle_wake_knock_at(&client.shared, saved_host, 10_000_000));
+        assert_eq!(client.shared.short_session_backoff_ms.load(Ordering::Acquire), 0);
+        assert_eq!(client.shared.reconnect_trigger_gen.load(Ordering::Acquire), 1);
+
+        // 5. Host +600ms burst #2 and +1999ms burst are suppressed by 2s cooldown.
+        assert!(!handle_wake_knock_at(&client.shared, saved_host, 10_600_000));
+        assert!(!handle_wake_knock_at(&client.shared, saved_host, 11_999_999));
+        assert_eq!(client.shared.reconnect_trigger_gen.load(Ordering::Acquire), 1);
+
+        // 6. Knock at >= +2000ms passes cooldown and triggers a fresh reconnect generation.
+        assert!(handle_wake_knock_at(&client.shared, saved_host, 12_000_000));
+        assert_eq!(client.shared.reconnect_trigger_gen.load(Ordering::Acquire), 2);
+
+        client.disconnect();
     }
 }

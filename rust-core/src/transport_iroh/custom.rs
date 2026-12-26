@@ -40,6 +40,7 @@ pub const LUMAUDP2_REBIND_LEN: usize = 2;
 /// First byte `0x00` violates RFC 9000 QUIC Fixed Bit (=1), so older clients silently drop it.
 pub const LUMAUDP2_WAKE_KNOCK_MAGIC: [u8; 8] = *b"\x00LUMAWK1";
 pub const LUMAUDP2_WAKE_KNOCK_LEN: usize = 64;
+const WAKE_KNOCK_REPLAY_WINDOW: usize = 32;
 const REBIND_CLIENT_COOLDOWN_US: u64 = 200_000; // 200ms
 const REG_INFLIGHT_COOLDOWN_US: u64 = 250_000; // 250ms (> 100ms relay CHALLENGE_RATE_LIMIT)
 const UDP_RELAY_LEASE_US: u64 = 60_000_000; // 60s registration lease
@@ -766,6 +767,9 @@ pub fn decode_lumaudp2_wake_knock_with_key(
         return None;
     }
     let nonce = u64::from_le_bytes(payload[8..16].try_into().ok()?);
+    if nonce == 0 {
+        return None;
+    }
     let pk_bytes: [u8; 32] = payload[16..48].try_into().ok()?;
     let host_id = EndpointId::from_bytes(&pk_bytes).ok()?;
     if peer_short_id(&host_id) != src_short_id {
@@ -1304,7 +1308,40 @@ impl CustomTransport for LumaUdpRelayTransport {
         Ok(Box::new(LumaUdpRelayEndpoint {
             inner: Arc::clone(&self.inner),
             scratch: vec![0u8; 4096],
+            wake_knock_replay: WakeKnockReplayCache::default(),
         }))
+    }
+}
+
+/// Fixed-capacity lock-free ring buffer rejecting replayed `(src_short_id, nonce)` wake knocks
+/// without relying on OS wall-clock time.
+#[derive(Debug, Clone)]
+struct WakeKnockReplayCache {
+    entries: [(u64, u64); WAKE_KNOCK_REPLAY_WINDOW],
+    next_slot: usize,
+}
+
+impl Default for WakeKnockReplayCache {
+    fn default() -> Self {
+        Self {
+            entries: [(0, 0); WAKE_KNOCK_REPLAY_WINDOW],
+            next_slot: 0,
+        }
+    }
+}
+
+impl WakeKnockReplayCache {
+    fn accept(&mut self, src_short_id: u64, nonce: u64) -> bool {
+        if nonce == 0 {
+            return false;
+        }
+        let key = (src_short_id, nonce);
+        if self.entries.contains(&key) {
+            return false;
+        }
+        self.entries[self.next_slot] = key;
+        self.next_slot = (self.next_slot + 1) % WAKE_KNOCK_REPLAY_WINDOW;
+        true
     }
 }
 
@@ -1312,6 +1349,7 @@ impl CustomTransport for LumaUdpRelayTransport {
 struct LumaUdpRelayEndpoint {
     inner: Arc<UdpRelayInner>,
     scratch: Vec<u8>,
+    wake_knock_replay: WakeKnockReplayCache,
 }
 
 impl CustomEndpoint for LumaUdpRelayEndpoint {
@@ -1439,12 +1477,13 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                 if payload.len() == LUMAUDP2_WAKE_KNOCK_LEN
                                     && payload[0..8] == LUMAUDP2_WAKE_KNOCK_MAGIC
                                 {
-                                    if let Some((host_id, _nonce)) =
+                                    if let Some((host_id, nonce)) =
                                         decode_lumaudp2_wake_knock_with_key(
                                             payload,
                                             src_short_id,
                                             &derived_key,
                                         )
+                                        && self.wake_knock_replay.accept(src_short_id, nonce)
                                     {
                                         let handler = self
                                             .inner
@@ -2586,6 +2625,189 @@ mod tests {
             decode_lumaudp2_wake_knock(&payload[..63], short_id, "wake-secret").is_none(),
             "truncated payload must be rejected"
         );
+        let zero_nonce = encode_lumaudp2_wake_knock(&host_id, 0, "wake-secret");
+        assert!(
+            decode_lumaudp2_wake_knock(&zero_nonce, short_id, "wake-secret").is_none(),
+            "zero nonce must be rejected"
+        );
+    }
+
+    #[test]
+    fn wake_knock_replay_cache_rejects_duplicates_and_evicts_oldest_after_window() {
+        let mut cache = WakeKnockReplayCache::default();
+        assert!(!cache.accept(10, 0), "zero nonce must always be rejected");
+        assert!(cache.accept(10, 1));
+        assert!(!cache.accept(10, 1), "exact duplicate must be rejected");
+        assert!(
+            cache.accept(20, 1),
+            "distinct src_short_id with same nonce must be accepted independently"
+        );
+        for n in 2..=(WAKE_KNOCK_REPLAY_WINDOW as u64) {
+            assert!(cache.accept(10, n));
+        }
+        // Entry (10, 1) was evicted after WAKE_KNOCK_REPLAY_WINDOW newer inserts, while (10, 2) remains.
+        assert!(!cache.accept(10, 2), "recent nonce still in window must be rejected");
+        assert!(cache.accept(10, 1), "evicted oldest nonce may be reused once outside window");
+    }
+
+    #[tokio::test]
+    async fn lumaudp2_connected_epoch_advances_only_on_offline_to_online_transitions() {
+        const TOK_A: &str = "epoch-token-a";
+        const TOK_B: &str = "epoch-token-b";
+        let relay_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_a_sa = relay_a.local_addr().unwrap();
+        let relay_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_b_sa = relay_b.local_addr().unwrap();
+
+        let client_sk = SecretKey::from_bytes(&[0x33u8; 32]);
+        let tr = LumaUdpRelayTransport::new(client_sk, Some(relay_a_sa), TOK_A.into(), true);
+        let mut ep = tr.bind().unwrap();
+
+        let relay_a_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            // Serve 3 RegReqs: initial connect, healthy refresh, and post-invalidate reconnect.
+            for _ in 0..3 {
+                let (n, peer) = relay_a.recv_from(&mut buf).await.unwrap();
+                let req = decode_lumaudp2_reg_req(&buf[..n], TOK_A).unwrap();
+                let ack = encode_lumaudp2_reg_ack(req.req_id, TOK_A);
+                relay_a.send_to(&ack, peer).await.unwrap();
+            }
+        });
+        let relay_b_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = relay_b.recv_from(&mut buf).await.unwrap();
+            let req = decode_lumaudp2_reg_req(&buf[..n], TOK_B).unwrap();
+            let ack = encode_lumaudp2_reg_ack(req.req_id, TOK_B);
+            relay_b.send_to(&ack, peer).await.unwrap();
+        });
+
+        async fn drive_until_ack(
+            ep: &mut Box<dyn CustomEndpoint>,
+            tr: &LumaUdpRelayTransport,
+            relay_sa: SocketAddr,
+        ) {
+            let mut st = [0u8; 512];
+            let mut mt = [noq_udp::RecvMeta::default()];
+            let mut inf = [RecvInfo::new(encode_lumaudp2_addr(relay_sa, 0), None)];
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let _ = std::future::poll_fn(|cx| {
+                        let mut sl = [IoSliceMut::new(&mut st)];
+                        let _ = ep.poll_recv(cx, &mut sl, &mut mt, &mut inf);
+                        Poll::Ready(())
+                    })
+                    .await;
+                    let pending = tr.inner.reg_state.lock().unwrap().pending_req_id;
+                    if tr.is_connected() && pending == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("expected RegAck");
+        }
+
+        // 1. Cold start offline -> online transitions connected_epoch 0 -> 1.
+        drive_until_ack(&mut ep, &tr, relay_a_sa).await;
+        assert_eq!(tr.connected_epoch(), 1);
+
+        // 2. Refresh while still connected must NOT advance connected_epoch.
+        tr.refresh_registration();
+        drive_until_ack(&mut ep, &tr, relay_a_sa).await;
+        assert_eq!(tr.connected_epoch(), 1);
+
+        // 3. Explicit lease invalidation + re-register advances connected_epoch 1 -> 2.
+        tr.inner.invalidate_lease();
+        assert!(!tr.is_connected());
+        tr.refresh_registration();
+        drive_until_ack(&mut ep, &tr, relay_a_sa).await;
+        assert_eq!(tr.connected_epoch(), 2);
+
+        // 4. Switching relay config invalidates lease and advances connected_epoch 2 -> 3.
+        tr.set_relay_config(Some(relay_b_sa), TOK_B.into());
+        assert!(!tr.is_connected());
+        drive_until_ack(&mut ep, &tr, relay_b_sa).await;
+        assert_eq!(tr.connected_epoch(), 3);
+
+        relay_a_task.await.unwrap();
+        relay_b_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lumaudp2_wake_knock_replay_is_dropped_while_fresh_nonce_triggers() {
+        const TEST_TOK: &str = "wake-knock-replay-token";
+        let mock_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_sa = mock_relay.local_addr().unwrap();
+
+        let host_sk = SecretKey::from_bytes(&[0x55u8; 32]);
+        let host_id = host_sk.public();
+        let mobile_sk = SecretKey::from_bytes(&[0x66u8; 32]);
+        let mobile_tr =
+            LumaUdpRelayTransport::new(mobile_sk, Some(relay_sa), TEST_TOK.into(), true);
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        mobile_tr.set_wake_knock_handler(move |id| {
+            assert_eq!(id, host_id);
+            hits_c.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let mut mobile_ep = mobile_tr.bind().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
+            let req = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
+            let ack = encode_lumaudp2_reg_ack(req.req_id, TEST_TOK);
+            mock_relay.send_to(&ack, peer).await.unwrap();
+
+            let build_fwd = |nonce: u64| {
+                let payload = encode_lumaudp2_wake_knock(&host_id, nonce, TEST_TOK);
+                let mut pkt = [0u8; LUMAUDP2_FWD_HDR_LEN + LUMAUDP2_WAKE_KNOCK_LEN];
+                pkt[0] = LUMAUDP2_MAGIC;
+                pkt[1] = LUMAUDP2_MSG_FWD_DATA;
+                pkt[2..10].copy_from_slice(&peer_short_id(&host_id).to_le_bytes());
+                pkt[10..].copy_from_slice(&payload);
+                pkt
+            };
+
+            // Send knock #1 twice (replayed exact bytes), then knock #2 with fresh nonce, then QUIC marker.
+            let knock1 = build_fwd(0x1111_2222_3333_4444);
+            let knock2 = build_fwd(0x5555_6666_7777_8888);
+            mock_relay.send_to(&knock1, peer).await.unwrap();
+            mock_relay.send_to(&knock1, peer).await.unwrap();
+            mock_relay.send_to(&knock2, peer).await.unwrap();
+
+            let mut marker = [0u8; LUMAUDP2_FWD_HDR_LEN + 8];
+            marker[0] = LUMAUDP2_MAGIC;
+            marker[1] = LUMAUDP2_MSG_FWD_DATA;
+            marker[2..10].copy_from_slice(&peer_short_id(&host_id).to_le_bytes());
+            marker[10..].copy_from_slice(b"\xC0donepkt");
+            mock_relay.send_to(&marker, peer).await.unwrap();
+        });
+
+        let mut storage = [0u8; 512];
+        let mut metas = [noq_udp::RecvMeta::default()];
+        let mut infos = [RecvInfo::new(encode_lumaudp2_addr(relay_sa, 0), None)];
+        let count = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut sl = [IoSliceMut::new(&mut storage)];
+                mobile_ep.poll_recv(cx, &mut sl, &mut metas, &mut infos)
+            }),
+        )
+        .await
+        .expect("recv marker")
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(&storage[..metas[0].len], b"\xC0donepkt");
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            2,
+            "duplicate nonce must be suppressed while fresh nonce still triggers handler"
+        );
+        relay_task.await.unwrap();
     }
 
     #[tokio::test]
