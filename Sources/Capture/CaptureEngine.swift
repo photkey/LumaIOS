@@ -223,36 +223,6 @@ final class CaptureEngine: NSObject,
         }
     }
 
-    func requestAccessIfNeeded() {
-        configQueue.async { [weak self] in
-            guard let self else { return }
-            switch AVCaptureDevice.authorizationStatus(for: .video) {
-            case .authorized:
-                if self.readCapabilitiesSnapshot().lenses.isEmpty {
-                    self.refreshDiscoveredCapabilitiesLocked()
-                }
-                self.setHealthCode("ok")
-            case .notDetermined:
-                AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                    guard let self else { return }
-                    self.configQueue.async {
-                        if granted {
-                            self.refreshDiscoveredCapabilitiesLocked()
-                            self.setHealthCode("ok")
-                            if self.desiredMode != .standby {
-                                self.applyCapturePipelineLocked()
-                            }
-                        } else {
-                            self.setHealthCode("camera_permission_denied")
-                        }
-                    }
-                }
-            default:
-                self.setHealthCode("camera_permission_denied")
-            }
-        }
-    }
-
     func applyTarget(mode: CaptureMode, epoch: UInt32, emitTrackToHost: Bool) {
         configQueue.async { [weak self] in
             guard let self else { return }
@@ -543,12 +513,12 @@ final class CaptureEngine: NSObject,
         }
     }
 
-    func recoverIfNeeded() {
+    func recoverIfNeeded(forceCapabilityRefresh: Bool = false) {
         configQueue.async { [weak self] in
             guard let self else { return }
             switch AVCaptureDevice.authorizationStatus(for: .video) {
             case .authorized:
-                if self.readCapabilitiesSnapshot().lenses.isEmpty {
+                if forceCapabilityRefresh || self.readCapabilitiesSnapshot().lenses.isEmpty {
                     self.refreshDiscoveredCapabilitiesLocked()
                 }
                 if self.currentHealthCode == "camera_permission_denied" {

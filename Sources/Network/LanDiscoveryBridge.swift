@@ -15,7 +15,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     private let client: LumaMobileClient
-    private let onNetworkKindChanged: (@Sendable (MobileNetworkKind) -> Void)?
+    private let onLocalNetworkPermissionChanged: (@Sendable (IosLocalNetworkPermissionState) -> Void)?
     private let queue = DispatchQueue(label: "com.luma.network.discovery", qos: .utility)
 
     private var pathMonitor: NWPathMonitor?
@@ -44,6 +44,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     private var lastWifiLanUp: Bool = false
     private var lastWifiLanInterfaces: Set<String> = []
     private var lastReportedNetworkKind: MobileNetworkKind = .unknown
+    private var lastReportedLocalNetState: IosLocalNetworkPermissionState = .pending
     private var isStarted: Bool = false
     private var isConnected: Bool = false
     private var pathKind: LinkPathKind = .disconnected
@@ -63,10 +64,10 @@ final class LanDiscoveryBridge: @unchecked Sendable {
 
     init(
         client: LumaMobileClient,
-        onNetworkKindChanged: (@Sendable (MobileNetworkKind) -> Void)? = nil
+        onLocalNetworkPermissionChanged: (@Sendable (IosLocalNetworkPermissionState) -> Void)? = nil
     ) {
         self.client = client
-        self.onNetworkKindChanged = onNetworkKindChanged
+        self.onLocalNetworkPermissionChanged = onLocalNetworkPermissionChanged
     }
 
     deinit {
@@ -114,6 +115,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.lastWifiLanUp = false
             self.lastWifiLanInterfaces.removeAll()
             self.lastReportedNetworkKind = .unknown
+            self.lastReportedLocalNetState = .pending
             self.cellularStandbyEnabled = false
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
@@ -137,6 +139,9 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.isConnected = connected
             self.pathKind = pathKind
             self.refreshNetworkKindFromCurrentPath()
+            if connected && pathKind == .lan {
+                self.reportLocalNetworkPermission(.authorized)
+            }
             if self.shouldBrowseLan {
                 if self.browser == nil {
                     self.startBonjourBrowser()
@@ -145,6 +150,35 @@ final class LanDiscoveryBridge: @unchecked Sendable {
                 self.stopBonjourBrowser()
             }
         }
+    }
+
+    func recheckLocalNetworkIfNeeded() {
+        queue.async { [weak self] in
+            guard let self, self.isStarted else { return }
+            if self.isConnected && self.pathKind == .lan {
+                self.reportLocalNetworkPermission(.authorized)
+                return
+            }
+            if self.shouldBrowseLan {
+                self.stopBonjourBrowser()
+                self.startBonjourBrowser()
+            } else if !self.hasLanPath && self.lastReportedLocalNetState != .authorized {
+                self.reportLocalNetworkPermission(.pending)
+            }
+        }
+    }
+
+    private func reportLocalNetworkPermission(_ next: IosLocalNetworkPermissionState) {
+        guard next != lastReportedLocalNetState else { return }
+        lastReportedLocalNetState = next
+        onLocalNetworkPermissionChanged?(next)
+    }
+
+    private static func isPolicyDeniedError(_ error: NWError) -> Bool {
+        if case .dns(let code) = error {
+            return isDnsPolicyDeniedErrorCode(Int32(code))
+        }
+        return false
     }
 
     /// Strictly gates 5G cellular hot-standby NWPathMonitor to `MODE_RECORD || (postStopDraining && unackedFrames > 0)`.
@@ -353,7 +387,6 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         guard forceReport || nextKind != lastReportedNetworkKind else { return }
         lastReportedNetworkKind = nextKind
         client.setNetworkKind(networkKind: nextKind)
-        onNetworkKindChanged?(nextKind)
     }
 
     private func reconcileNetworkPathState() {
@@ -444,14 +477,44 @@ final class LanDiscoveryBridge: @unchecked Sendable {
 
         browser.stateUpdateHandler = { [weak self] state in
             guard let self, self.browserGeneration == gen else { return }
-            if case .failed = state {
+            switch state {
+            case .ready:
+                let next = classifyLocalNetworkBrowserState(
+                    isWaitingPolicyDenied: false,
+                    isReady: true,
+                    hasLanConnection: self.isConnected && self.pathKind == .lan
+                )
+                self.reportLocalNetworkPermission(next)
+            case .waiting(let error):
+                if Self.isPolicyDeniedError(error) {
+                    let next = classifyLocalNetworkBrowserState(
+                        isWaitingPolicyDenied: true,
+                        isReady: false,
+                        hasLanConnection: self.isConnected && self.pathKind == .lan
+                    )
+                    self.reportLocalNetworkPermission(next)
+                }
+            case .failed(let error):
+                if Self.isPolicyDeniedError(error) {
+                    let next = classifyLocalNetworkBrowserState(
+                        isWaitingPolicyDenied: true,
+                        isReady: false,
+                        hasLanConnection: self.isConnected && self.pathKind == .lan
+                    )
+                    self.reportLocalNetworkPermission(next)
+                }
                 self.stopBonjourBrowser()
                 self.scheduleBonjourRetry()
+            default:
+                break
             }
         }
 
         browser.browseResultsChangedHandler = { [weak self] _, changes in
             guard let self, self.browserGeneration == gen else { return }
+            if !changes.isEmpty {
+                self.reportLocalNetworkPermission(.authorized)
+            }
             for change in changes {
                 switch change {
                 case .removed(let result):

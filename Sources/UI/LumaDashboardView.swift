@@ -4,99 +4,122 @@ import SwiftUI
 import UIKit
 
 enum LumaPalette {
-    static let bgRoot = Color(red: 0x09 / 255.0, green: 0x09 / 255.0, blue: 0x0B / 255.0)
-    static let bgSurface = Color(red: 0x11 / 255.0, green: 0x11 / 255.0, blue: 0x15 / 255.0)
-    static let bgElevated = Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x1A / 255.0)
+    // Pure OLED Void (Proposal B)
+    static let bgRoot = Color.black
+    static let bgCodePill = Color(red: 0x0D / 255.0, green: 0x0D / 255.0, blue: 0x11 / 255.0)
     static let bgCopy = Color(red: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x1C / 255.0)
-    static let bgPreview = Color(red: 0x05 / 255.0, green: 0x05 / 255.0, blue: 0x07 / 255.0)
+    static let bgCopied = Color(red: 0x13 / 255.0, green: 0x25 / 255.0, blue: 0x1B / 255.0)
+    static let bgDockScan = Color(red: 0x12 / 255.0, green: 0x12 / 255.0, blue: 0x17 / 255.0)
+    static let bgDockSleep = Color(red: 0x19 / 255.0, green: 0x1B / 255.0, blue: 0x2B / 255.0)
     static let bgModal = Color(red: 0x12 / 255.0, green: 0x12 / 255.0, blue: 0x17 / 255.0)
     static let bgModalKv = Color(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0E / 255.0)
     static let bgReject = Color(red: 0x18 / 255.0, green: 0x18 / 255.0, blue: 0x1F / 255.0)
-    static let bgCopied = Color(red: 0x13 / 255.0, green: 0x25 / 255.0, blue: 0x1B / 255.0)
-    static let bgPreviewActive = Color(red: 0x1A / 255.0, green: 0x1B / 255.0, blue: 0x26 / 255.0)
     static let bgErrorSurface = Color(red: 0x1F / 255.0, green: 0x12 / 255.0, blue: 0x16 / 255.0)
 
-    static let borderSubtle = Color(red: 0x20 / 255.0, green: 0x20 / 255.0, blue: 0x28 / 255.0)
-    static let borderControl = Color(red: 0x26 / 255.0, green: 0x26 / 255.0, blue: 0x32 / 255.0)
+    static let borderCodePill = Color(red: 0x1B / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0)
     static let borderCopy = Color(red: 0x27 / 255.0, green: 0x27 / 255.0, blue: 0x34 / 255.0)
     static let borderCopied = Color(red: 0x22 / 255.0, green: 0x54 / 255.0, blue: 0x3D / 255.0)
-    static let borderPreview = Color(red: 0x26 / 255.0, green: 0x26 / 255.0, blue: 0x34 / 255.0)
-    static let borderPreviewActive = Color(red: 0x3A / 255.0, green: 0x3D / 255.0, blue: 0x5A / 255.0)
+    static let borderDockScan = Color(red: 0x23 / 255.0, green: 0x23 / 255.0, blue: 0x2E / 255.0)
+    static let borderDockSleep = Color(red: 0x30 / 255.0, green: 0x34 / 255.0, blue: 0x52 / 255.0)
     static let borderModal = Color(red: 0x2A / 255.0, green: 0x2A / 255.0, blue: 0x36 / 255.0)
     static let borderModalKv = Color(red: 0x20 / 255.0, green: 0x20 / 255.0, blue: 0x2A / 255.0)
     static let borderError = Color(red: 0x5C / 255.0, green: 0x24 / 255.0, blue: 0x30 / 255.0)
 
-    static let dividerMain = Color(red: 0x1C / 255.0, green: 0x1C / 255.0, blue: 0x23 / 255.0)
-    static let dividerSub = Color(red: 0x18 / 255.0, green: 0x18 / 255.0, blue: 0x1F / 255.0)
-    static let dividerDashed = Color(red: 0x28 / 255.0, green: 0x28 / 255.0, blue: 0x36 / 255.0)
+    static let hairline = Color(red: 0x15 / 255.0, green: 0x15 / 255.0, blue: 0x1A / 255.0)
 
+    static let textHeading = Color(red: 0xE4 / 255.0, green: 0xE4 / 255.0, blue: 0xEC / 255.0)
     static let textPrimary = Color(red: 0xF4 / 255.0, green: 0xF4 / 255.0, blue: 0xF8 / 255.0)
-    static let textSecondary = Color(red: 0xC7 / 255.0, green: 0xC9 / 255.0, blue: 0xD4 / 255.0)
+    static let textCodeValue = Color(red: 0xCB / 255.0, green: 0xCC / 255.0, blue: 0xD6 / 255.0)
+    static let textCodeLabel = Color(red: 0x6C / 255.0, green: 0x6C / 255.0, blue: 0x78 / 255.0)
+    static let textSectionLabel = Color(red: 0x5E / 255.0, green: 0x5E / 255.0, blue: 0x6B / 255.0)
     static let textMuted = Color(red: 0x8B / 255.0, green: 0x8B / 255.0, blue: 0x97 / 255.0)
-    static let textLabelCode = Color(red: 0x7A / 255.0, green: 0x7A / 255.0, blue: 0x86 / 255.0)
     static let textSubtle = Color(red: 0x71 / 255.0, green: 0x71 / 255.0, blue: 0x7A / 255.0)
-    static let textExpandHint = Color(red: 0x71 / 255.0, green: 0x71 / 255.0, blue: 0x7E / 255.0)
-    static let textBtnSecondary = Color(red: 0xE4 / 255.0, green: 0xE4 / 255.0, blue: 0xEC / 255.0)
+    static let textPermSub = Color(red: 0x7E / 255.0, green: 0x7F / 255.0, blue: 0x8E / 255.0)
     static let textReject = Color(red: 0xA1 / 255.0, green: 0xA1 / 255.0, blue: 0xB0 / 255.0)
+    static let iconPerm = Color(red: 0x7C / 255.0, green: 0x7D / 255.0, blue: 0x8C / 255.0)
 
     static let accentIndigo = Color(red: 0xA5 / 255.0, green: 0xB4 / 255.0, blue: 0xFC / 255.0)
-    static let accentBtnBg = Color(red: 0x1F / 255.0, green: 0x21 / 255.0, blue: 0x33 / 255.0)
-    static let accentBtnBorder = Color(red: 0x39 / 255.0, green: 0x3D / 255.0, blue: 0x5E / 255.0)
-    static let accentBtnFg = Color(red: 0xE0 / 255.0, green: 0xE7 / 255.0, blue: 0xFF / 255.0)
+    static let accentSleepFg = Color(red: 0xE0 / 255.0, green: 0xE7 / 255.0, blue: 0xFF / 255.0)
 
     static let allowBg = Color(red: 0x4F / 255.0, green: 0x46 / 255.0, blue: 0xE5 / 255.0)
     static let allowBorder = Color(red: 0x63 / 255.0, green: 0x66 / 255.0, blue: 0xF1 / 255.0)
 
     static let statusGreen = Color(red: 0x4A / 255.0, green: 0xDE / 255.0, blue: 0x80 / 255.0)
-    static let dotGreen = Color(red: 0x34 / 255.0, green: 0xD3 / 255.0, blue: 0x99 / 255.0)
     static let statusAmber = Color(red: 0xFB / 255.0, green: 0xBF / 255.0, blue: 0x24 / 255.0)
-    static let dotAmber = Color(red: 0xF5 / 255.0, green: 0x9E / 255.0, blue: 0x0B / 255.0)
-    static let dotMuted = Color(red: 0x52 / 255.0, green: 0x52 / 255.0, blue: 0x5B / 255.0)
     static let statusRed = Color(red: 0xFB / 255.0, green: 0x71 / 255.0, blue: 0x85 / 255.0)
+
+    // Breathing LED hardware presets (highlight / core / edge / outer halo)
+    static let ledOffHi = Color(red: 0x64 / 255.0, green: 0x64 / 255.0, blue: 0x72 / 255.0)
+    static let ledOffCore = Color(red: 0x42 / 255.0, green: 0x42 / 255.0, blue: 0x4D / 255.0)
+    static let ledOffEdge = Color(red: 0x2B / 255.0, green: 0x2B / 255.0, blue: 0x34 / 255.0)
+
+    static let ledAmberHi = Color(red: 0xFD / 255.0, green: 0xE6 / 255.0, blue: 0x8A / 255.0)
+    static let ledAmberCore = Color(red: 0xF5 / 255.0, green: 0x9E / 255.0, blue: 0x0B / 255.0)
+    static let ledAmberEdge = Color(red: 0xB4 / 255.0, green: 0x53 / 255.0, blue: 0x09 / 255.0)
+
+    static let ledGreenHi = Color(red: 0xA7 / 255.0, green: 0xF3 / 255.0, blue: 0xD0 / 255.0)
+    static let ledGreenCore = Color(red: 0x34 / 255.0, green: 0xD3 / 255.0, blue: 0x99 / 255.0)
+    static let ledGreenEdge = Color(red: 0x05 / 255.0, green: 0x96 / 255.0, blue: 0x69 / 255.0)
+
+    static let ledRedHi = Color(red: 0xFE / 255.0, green: 0xCD / 255.0, blue: 0xD3 / 255.0)
+    static let ledRedCore = Color(red: 0xFB / 255.0, green: 0x71 / 255.0, blue: 0x85 / 255.0)
+    static let ledRedEdge = Color(red: 0xE1 / 255.0, green: 0x1D / 255.0, blue: 0x48 / 255.0)
+
+    // Scanner overlay (low-interference sharp square frame)
+    static let scannerScrim = Color.black.opacity(0.22)
+    static let scannerFrameLine = Color.white.opacity(0.16)
+    static let scannerCorner = Color(red: 0x34 / 255.0, green: 0xD3 / 255.0, blue: 0x99 / 255.0).opacity(0.88)
+    static let scannerBtnBg = Color(red: 0x0C / 255.0, green: 0x0C / 255.0, blue: 0x10 / 255.0).opacity(0.52)
+    static let scannerBtnBorder = Color.white.opacity(0.12)
+    static let scannerStealthBg = Color(red: 0x0C / 255.0, green: 0x0C / 255.0, blue: 0x10 / 255.0).opacity(0.36)
+    static let scannerStealthBorder = Color.white.opacity(0.08)
+    static let scannerStealthIcon = Color.white.opacity(0.62)
+    static let scannerHintText = Color.white.opacity(0.78)
 
     static let blackoutHint = Color(red: 0x30 / 255.0, green: 0x32 / 255.0, blue: 0x3B / 255.0)
     static let blackoutHintTapped = Color(red: 0x54 / 255.0, green: 0x58 / 255.0, blue: 0x66 / 255.0)
 
-    static let radiusCard: CGFloat = 6
-    static let radiusBtn: CGFloat = 5
+    static let radiusPill: CGFloat = 8
     static let radiusMini: CGFloat = 4
-    static let radiusModal: CGFloat = 7
+    static let radiusBtn: CGFloat = 6
+    static let radiusModal: CGFloat = 8
 }
 
 struct LumaDashboardView: View {
     let controller: LumaController
 
-    private var isSyncing: Bool {
+    private var isRecording: Bool {
         controller.activeCaptureMode == .record
     }
 
-    private var showPreview: Bool {
-        controller.isAlignmentPreviewActive && !isSyncing
+    private var showScanner: Bool {
+        controller.isAlignmentPreviewActive
+            && controller.cameraAuthStatus == .authorized
+            && !isRecording
     }
 
-    private var latencyText: String {
-        formatIosLatencyText(
-            isDisconnected: controller.pathKind == .disconnected,
-            srttUs: controller.srttUs
+    private var connLedMode: IosBreathingLedMode {
+        let phase: IosConnectionPhase
+        switch controller.connState {
+        case .connected: phase = .connected
+        case .connecting: phase = .connecting
+        case .reconnecting: phase = .reconnecting
+        case .idle, .unpaired: phase = .idle
+        }
+        return resolveIosConnectionLedMode(
+            phase: phase,
+            isUnpaired: controller.connState == .unpaired
         )
     }
 
-    private var specText: String {
-        formatIosSpecText(
-            activeResolutionLabel: controller.activeResolutionLabel,
-            activeCaptureMode: controller.activeCaptureMode,
-            isAlignmentPreviewActive: controller.isAlignmentPreviewActive,
-            actualFpsX10: controller.actualFpsX10,
-            nominalFps: controller.nominalFps,
-            bitrateBps: controller.bitrateBps
-        )
+    private var runLedMode: IosBreathingLedMode {
+        resolveIosRunLedMode(captureMode: controller.activeCaptureMode)
     }
 
-    private var queueText: String {
-        formatIosQueueText(
-            activeCaptureMode: controller.activeCaptureMode,
-            unackedFrames: controller.unackedFrames,
-            ramBufferBytes: controller.ramBufferBytes
+    private var reconnectEnabled: Bool {
+        canIosTapReconnect(
+            isPaired: controller.isPaired,
+            isConnected: controller.connState == .connected
         )
     }
 
@@ -104,274 +127,395 @@ struct LumaDashboardView: View {
         ZStack {
             LumaPalette.bgRoot.ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                if showPreview {
-                    previewStage
-                        .padding(.horizontal, 14)
-                        .padding(.top, 8)
-                        .padding(.bottom, 4)
-                } else {
-                    ScrollView(showsIndicators: false) {
-                        VStack(spacing: 14) {
-                            headerView
-                            statusListCard
-
-                            if !controller.statusMessage.isEmpty {
-                                Text(controller.statusMessage)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(LumaPalette.statusRed)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .background(LumaPalette.bgErrorSurface)
-                                    .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusCard))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: LumaPalette.radiusCard)
-                                            .stroke(LumaPalette.borderError, lineWidth: 1)
-                                    )
-                            }
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.top, 14)
-                        .padding(.bottom, 8)
-                    }
-                    .frame(maxHeight: .infinity)
-                }
-
-                bottomDock
+            if showScanner {
+                qrScannerOverlay
+            } else {
+                mainDashboardContent
             }
 
-            if let pending = controller.pendingBindRequest {
-                bindConfirmOverlay(pending)
+            if let req = controller.pendingBindRequest {
+                bindConfirmOverlay(req)
             }
         }
+        .preferredColorScheme(.dark)
     }
 
-    // MARK: - Header (Luma + Top-Right Connection + Inline Device Code)
+    // MARK: - Main Pure-OLED Dashboard
 
-    private var headerView: some View {
-        let canReconnect = controller.isPaired && controller.connState != .connected
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center) {
-                Text("Luma")
-                    .font(.system(size: 30, weight: .semibold))
-                    .tracking(-0.9)
-                    .foregroundStyle(.white)
-
-                Spacer()
-
-                Button {
-                    if canReconnect {
-                        controller.connectSavedHost()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(connDotColor)
-                            .frame(width: 7, height: 7)
-                        Text(connTopText)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(connTextColor)
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 4)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canReconnect)
-            }
-
-            HStack(spacing: 8) {
-                Text("设备码")
-                    .font(.system(size: 13))
-                    .foregroundStyle(LumaPalette.textLabelCode)
-
-                Text(controller.deviceCodeFormatted.isEmpty ? "获取中..." : controller.deviceCodeFormatted)
-                    .font(.system(size: 13, weight: .medium))
-                    .monospacedDigit()
-                    .tracking(0.4)
-                    .foregroundStyle(
-                        controller.deviceCodeFormatted.isEmpty
-                            ? LumaPalette.textSubtle
-                            : LumaPalette.textSecondary
-                    )
-                    .lineLimit(1)
-
-                Button {
-                    controller.copyDeviceCodeToClipboard()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: controller.copiedFeedback ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11, weight: .medium))
-                        Text(controller.copiedFeedback ? "已复制" : "复制")
-                            .font(.system(size: 13, weight: .medium))
-                    }
-                    .foregroundStyle(copyFgColor)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(controller.copiedFeedback ? LumaPalette.bgCopied : LumaPalette.bgCopy)
-                    .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusMini))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: LumaPalette.radiusMini)
-                            .stroke(
-                                controller.copiedFeedback ? LumaPalette.borderCopied : LumaPalette.borderCopy,
-                                lineWidth: 1
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(controller.deviceCode.isEmpty)
-
-                Spacer(minLength: 0)
-            }
-        }
-        .padding(.bottom, 4)
-    }
-
-    // MARK: - Unified Status List (5 Static Zero-Polling Rows + Collapsible Live Details)
-
-    private var statusListCard: some View {
+    private var mainDashboardContent: some View {
         VStack(spacing: 0) {
-            statusRow(
-                label: "运行状态",
-                value: runLabelText,
-                valueColor: runTextColor,
-                leadingDot: runDotColor
-            )
-            statusRow(
-                label: "网络通道",
-                value: neutralChannelText,
-                valueColor: LumaPalette.textPrimary
-            )
-            statusRow(
-                label: "电池电量",
-                value: "\(controller.batteryPercent)%",
-                valueColor: LumaPalette.textPrimary
-            )
-            statusRow(
-                label: "设备温度",
-                value: thermalText,
-                valueColor: thermalColor
-            )
-            statusRow(
-                label: "蓝牙音频",
-                value: controller.bluetoothAudio ? "已连接" : "未连接",
-                valueColor: controller.bluetoothAudio ? LumaPalette.textPrimary : LumaPalette.textSubtle
-            )
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    topBar
+                    deviceCodePill
+
+                    if !controller.statusMessage.isEmpty {
+                        errorBanner(controller.statusMessage)
+                    }
+
+                    permissionChecklistSection
+                    deviceStatusSection
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+            }
+
+            bottomDock
+        }
+    }
+
+    private var topBar: some View {
+        HStack {
+            Text("设备检测")
+                .font(.system(size: 18, weight: .semibold))
+                .tracking(-0.36)
+                .foregroundStyle(LumaPalette.textHeading)
+
+            Spacer()
 
             Button {
-                controller.toggleDetailsExpanded()
-            } label: {
-                HStack {
-                    Text("实时明细")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(LumaPalette.accentIndigo)
-                    Spacer()
-                    HStack(spacing: 6) {
-                        Text(controller.isDetailsExpanded ? "收起" : "点击展开")
-                            .font(.system(size: 13))
-                            .foregroundStyle(LumaPalette.textExpandHint)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(LumaPalette.textExpandHint)
-                            .rotationEffect(.degrees(controller.isDetailsExpanded ? 180 : 0))
-                    }
+                if reconnectEnabled {
+                    controller.connectSavedHost()
                 }
-                .frame(minHeight: 46)
+            } label: {
+                HStack(spacing: 8) {
+                    BreathingLedView(mode: connLedMode, stagger: false)
+                    BreathingLedView(mode: runLedMode, stagger: true)
+                }
+                .padding(.horizontal, 2)
+                .frame(minHeight: 36)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            if controller.isDetailsExpanded {
-                dashedDivider
-                statusRow(
-                    label: "网络延迟",
-                    value: latencyText,
-                    valueColor: LumaPalette.textPrimary,
-                    minHeight: 41,
-                    dividerColor: LumaPalette.dividerSub
-                )
-                statusRow(
-                    label: "实测规格",
-                    value: specText,
-                    valueColor: LumaPalette.textPrimary,
-                    minHeight: 41,
-                    dividerColor: LumaPalette.dividerSub
-                )
-                statusRow(
-                    label: "缓冲队列",
-                    value: queueText,
-                    valueColor: LumaPalette.textPrimary,
-                    minHeight: 41,
-                    showDivider: false
-                )
-            }
+            .disabled(!reconnectEnabled)
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 2)
-        .background(LumaPalette.bgSurface)
-        .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusCard))
-        .overlay(
-            RoundedRectangle(cornerRadius: LumaPalette.radiusCard)
-                .stroke(LumaPalette.borderSubtle, lineWidth: 1)
-        )
     }
 
-    private func statusRow(
-        label: String,
-        value: String,
-        valueColor: Color,
-        leadingDot: Color? = nil,
-        minHeight: CGFloat = 46,
-        dividerColor: Color = LumaPalette.dividerMain,
-        showDivider: Bool = true
+    private var deviceCodePill: some View {
+        let hasCode = !controller.deviceCode.isEmpty
+        let copyFg: Color = if controller.copiedFeedback {
+            LumaPalette.statusGreen
+        } else if hasCode {
+            LumaPalette.accentIndigo
+        } else {
+            LumaPalette.textSubtle
+        }
+
+        return Button {
+            controller.copyDeviceCodeToClipboard()
+        } label: {
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("设备码")
+                        .font(.system(size: 12))
+                        .foregroundStyle(LumaPalette.textCodeLabel)
+
+                    Text(hasCode ? controller.deviceCodeFormatted : "---- ---- ----")
+                        .font(.system(size: 13, weight: .medium))
+                        .monospacedDigit()
+                        .tracking(0.5)
+                        .foregroundStyle(hasCode ? LumaPalette.textCodeValue : LumaPalette.textSubtle)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 4) {
+                    Image(systemName: controller.copiedFeedback ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(controller.copiedFeedback ? "已复制" : "复制")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(copyFg)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(controller.copiedFeedback ? LumaPalette.bgCopied : LumaPalette.bgCopy)
+                .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusMini))
+                .overlay(
+                    RoundedRectangle(cornerRadius: LumaPalette.radiusMini)
+                        .stroke(
+                            controller.copiedFeedback ? LumaPalette.borderCopied : LumaPalette.borderCopy,
+                            lineWidth: 1
+                        )
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(LumaPalette.bgCodePill)
+            .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusPill))
+            .overlay(
+                RoundedRectangle(cornerRadius: LumaPalette.radiusPill)
+                    .stroke(LumaPalette.borderCodePill, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!hasCode)
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 13))
+            .lineSpacing(3)
+            .foregroundStyle(LumaPalette.statusRed)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(LumaPalette.bgErrorSurface)
+            .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusPill))
+            .overlay(
+                RoundedRectangle(cornerRadius: LumaPalette.radiusPill)
+                    .stroke(LumaPalette.borderError, lineWidth: 1)
+            )
+    }
+
+    // MARK: - System Permissions Section
+
+    private var permissionChecklistSection: some View {
+        let camMeta = cameraPermissionMeta
+        let lnMeta = localNetworkPermissionMeta
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Text("系统权限")
+                .font(.system(size: 12))
+                .foregroundStyle(LumaPalette.textSectionLabel)
+                .padding(.bottom, 6)
+
+            permissionItemRow(
+                iconName: "camera",
+                title: "相机权限",
+                subText: camMeta.subText,
+                statusText: camMeta.statusText,
+                statusColor: camMeta.color,
+                isGranted: camMeta.isGranted,
+                showDivider: true
+            ) {
+                controller.requestOrOpenCameraPermission(openScannerAfterGrant: false)
+            }
+
+            permissionItemRow(
+                iconName: "wifi",
+                title: "本地网络",
+                subText: lnMeta.subText,
+                statusText: lnMeta.statusText,
+                statusColor: lnMeta.color,
+                isGranted: lnMeta.isGranted,
+                showDivider: false
+            ) {
+                controller.openSystemSettings()
+            }
+        }
+    }
+
+    private var cameraPermissionMeta: (statusText: String, color: Color, subText: String?, isGranted: Bool) {
+        switch controller.cameraAuthStatus {
+        case .authorized:
+            return ("已授权", LumaPalette.statusGreen, nil, true)
+        case .notDetermined:
+            return ("去授权", LumaPalette.statusAmber, "点击授予相机权限，用于扫码对位与画面采集", false)
+        case .denied:
+            return ("去设置", LumaPalette.statusAmber, "系统相机权限已关闭，请前往设置开启以进行扫码对位与画面采集", false)
+        }
+    }
+
+    private var localNetworkPermissionMeta: (statusText: String, color: Color, subText: String?, isGranted: Bool) {
+        switch controller.localNetworkStatus {
+        case .authorized:
+            return ("正常", LumaPalette.statusGreen, nil, true)
+        case .denied:
+            return ("去设置", LumaPalette.statusAmber, "前往系统设置 → 开启「本地网络」，用于局域网自动发现与低延迟直连", false)
+        case .pending:
+            return ("待检测", LumaPalette.textSubtle, "接入局域网 Wi-Fi 时自动校验，点击可直接打开系统设置查看", false)
+        }
+    }
+
+    @ViewBuilder
+    private func permissionItemRow(
+        iconName: String,
+        title: String,
+        subText: String?,
+        statusText: String,
+        statusColor: Color,
+        isGranted: Bool,
+        showDivider: Bool,
+        action: @escaping () -> Void
     ) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Text(label)
-                    .font(.system(size: 14))
-                    .foregroundStyle(LumaPalette.textMuted)
-                Spacer()
-                HStack(spacing: 7) {
-                    if let leadingDot {
-                        Circle()
-                            .fill(leadingDot)
-                            .frame(width: 7, height: 7)
-                    }
-                    Text(value)
-                        .font(.system(size: 14, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(valueColor)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+            Button {
+                if !isGranted {
+                    action()
                 }
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: iconName)
+                                .font(.system(size: 13.5, weight: .regular))
+                                .foregroundStyle(LumaPalette.iconPerm)
+                                .frame(width: 16, height: 16)
+
+                            Text(title)
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundStyle(LumaPalette.textHeading)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 10)
+
+                        HStack(spacing: 3) {
+                            if isGranted {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text(statusText)
+                                .font(.system(size: 13, weight: .medium))
+                                .lineLimit(1)
+                            if !isGranted {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                        }
+                        .foregroundStyle(statusColor)
+                    }
+
+                    if let subText, !subText.isEmpty {
+                        Text(subText)
+                            .font(.system(size: 12))
+                            .lineSpacing(4)
+                            .foregroundStyle(LumaPalette.textPermSub)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, 26)
+                    }
+                }
+                .frame(minHeight: 48, alignment: .center)
+                .padding(.horizontal, 2)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
             }
-            .frame(minHeight: minHeight)
+            .buttonStyle(.plain)
+            .disabled(isGranted)
 
             if showDivider {
                 Rectangle()
-                    .fill(dividerColor)
+                    .fill(LumaPalette.hairline)
                     .frame(height: 1)
             }
         }
     }
 
-    private var dashedDivider: some View {
-        GeometryReader { geo in
-            Path { path in
-                path.move(to: CGPoint(x: 0, y: 0.5))
-                path.addLine(to: CGPoint(x: geo.size.width, y: 0.5))
-            }
-            .stroke(
-                LumaPalette.dividerDashed,
-                style: StrokeStyle(lineWidth: 1, dash: [4, 4])
+    // MARK: - Device Status Section (Temperature + Bluetooth Audio Only)
+
+    private var deviceStatusSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("设备状态")
+                .font(.system(size: 12))
+                .foregroundStyle(LumaPalette.textSectionLabel)
+                .padding(.bottom, 6)
+
+            deviceStatusKvRow(
+                label: "设备温度",
+                value: thermalText,
+                valueColor: thermalColor,
+                showDivider: true
+            )
+
+            deviceStatusKvRow(
+                label: "蓝牙音频",
+                value: controller.bluetoothAudio ? "已连接" : "未连接",
+                valueColor: controller.bluetoothAudio ? LumaPalette.textHeading : LumaPalette.textSubtle,
+                showDivider: false
             )
         }
-        .frame(height: 1)
     }
 
-    // MARK: - Near-Full-Screen Preview Stage with Borderless 70% Bottom HUD
+    private func deviceStatusKvRow(
+        label: String,
+        value: String,
+        valueColor: Color,
+        showDivider: Bool
+    ) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(label)
+                    .font(.system(size: 14))
+                    .foregroundStyle(LumaPalette.textMuted)
+                Spacer()
+                Text(value)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(valueColor)
+                    .lineLimit(1)
+            }
+            .frame(minHeight: 44)
+            .padding(.horizontal, 2)
+            .padding(.vertical, 6)
 
-    private var previewStage: some View {
+            if showDivider {
+                Rectangle()
+                    .fill(LumaPalette.hairline)
+                    .frame(height: 1)
+            }
+        }
+    }
+
+    // MARK: - Pinned Capsule Bottom Dock (扫码 / 息屏)
+
+    private var bottomDock: some View {
+        HStack(spacing: 10) {
+            Button {
+                controller.toggleAlignmentPreview()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.system(size: 14, weight: .medium))
+                    Text("扫码")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(LumaPalette.textHeading)
+                .frame(maxWidth: .infinity)
+                .frame(height: 44)
+                .background(LumaPalette.bgDockScan)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(LumaPalette.borderDockScan, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .opacity(isRecording ? 0.34 : 1.0)
+            .disabled(isRecording)
+
+            Button {
+                controller.enterBlackout()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "moon")
+                        .font(.system(size: 14, weight: .medium))
+                    Text("息屏")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(LumaPalette.accentSleepFg)
+                .frame(maxWidth: .infinity)
+                .frame(height: 44)
+                .background(LumaPalette.bgDockSleep)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(LumaPalette.borderDockSleep, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
+    }
+
+    // MARK: - Immersive Full-Screen Disguised QR Scanner Overlay
+
+    private var qrScannerOverlay: some View {
         let isPortrait = (controller.activeRotation90 % 2) == 1
         let targetAspect: CGFloat = if controller.activeDisplayWidth > 0 && controller.activeDisplayHeight > 0 {
             min(2.8, max(0.35, CGFloat(controller.activeDisplayWidth) / CGFloat(controller.activeDisplayHeight)))
@@ -380,16 +524,23 @@ struct LumaDashboardView: View {
         }
 
         return GeometryReader { geo in
-            let containerAspect = geo.size.height > 0 ? (geo.size.width / geo.size.height) : 1.0
+            let fullWidth = geo.size.width
+            let fullHeight = geo.size.height
+            let containerAspect = fullHeight > 0 ? (fullWidth / fullHeight) : 1.0
             let fittedSize: CGSize = if targetAspect > containerAspect {
-                CGSize(width: geo.size.width, height: geo.size.width / targetAspect)
+                CGSize(width: fullWidth, height: fullWidth / targetAspect)
             } else {
-                CGSize(width: geo.size.height * targetAspect, height: geo.size.height)
+                CGSize(width: fullHeight * targetAspect, height: fullHeight)
             }
 
-            ZStack {
-                LumaPalette.bgPreview
+            let boxSide = min(fullWidth * 0.64, 244.0)
+            let boxTop = max(0, (fullHeight - boxSide) * 0.5 - 24.0)
+            let boxBottom = boxTop + boxSide
 
+            ZStack(alignment: .top) {
+                Color.black
+
+                // Layer 1: Full-FOV aspect-fitted live alignment preview (zero crop, zero HUD)
                 Group {
                     if let session = controller.previewSession {
                         CameraPreviewRepresentable(
@@ -403,214 +554,142 @@ struct LumaDashboardView: View {
                     }
                 }
                 .frame(width: fittedSize.width, height: fittedSize.height)
-                .background(Color.black)
+                .position(x: fullWidth * 0.5, y: fullHeight * 0.5)
 
-                // Subtle rule-of-thirds guides + centered crosshair
+                // Layer 2: Ultra-light 22% outer dim scrim + sharp right-angle square frame
                 Canvas { ctx, size in
-                    let x1 = size.width / 3
-                    let x2 = size.width * 2 / 3
-                    let y1 = size.height / 3
-                    let y2 = size.height * 2 / 3
-                    var guides = Path()
-                    guides.move(to: CGPoint(x: x1, y: 0))
-                    guides.addLine(to: CGPoint(x: x1, y: size.height))
-                    guides.move(to: CGPoint(x: x2, y: 0))
-                    guides.addLine(to: CGPoint(x: x2, y: size.height))
-                    guides.move(to: CGPoint(x: 0, y: y1))
-                    guides.addLine(to: CGPoint(x: size.width, y: y1))
-                    guides.move(to: CGPoint(x: 0, y: y2))
-                    guides.addLine(to: CGPoint(x: size.width, y: y2))
-                    ctx.stroke(guides, with: .color(Color.white.opacity(0.05)), lineWidth: 1)
+                    let left = (size.width - boxSide) * 0.5
+                    let top = boxTop
+                    let right = left + boxSide
+                    let bottom = top + boxSide
 
-                    let cx = size.width * 0.5
-                    let cy = size.height * 0.5
-                    var cross = Path()
-                    cross.move(to: CGPoint(x: cx - 24, y: cy))
-                    cross.addLine(to: CGPoint(x: cx + 24, y: cy))
-                    cross.move(to: CGPoint(x: cx, y: cy - 24))
-                    cross.addLine(to: CGPoint(x: cx, y: cy + 24))
-                    ctx.stroke(cross, with: .color(LumaPalette.accentIndigo.opacity(0.65)), lineWidth: 1)
+                    // 4 outer scrim rectangles
+                    ctx.fill(Path(CGRect(x: 0, y: 0, width: size.width, height: top)), with: .color(LumaPalette.scannerScrim))
+                    ctx.fill(
+                        Path(CGRect(x: 0, y: bottom, width: size.width, height: max(0, size.height - bottom))),
+                        with: .color(LumaPalette.scannerScrim)
+                    )
+                    ctx.fill(
+                        Path(CGRect(x: 0, y: top, width: max(0, left), height: boxSide)),
+                        with: .color(LumaPalette.scannerScrim)
+                    )
+                    ctx.fill(
+                        Path(CGRect(x: right, y: top, width: max(0, size.width - right), height: boxSide)),
+                        with: .color(LumaPalette.scannerScrim)
+                    )
+
+                    // Subtle 1pt square outline (sharp right angle)
+                    ctx.stroke(
+                        Path(CGRect(x: left, y: top, width: boxSide, height: boxSide)),
+                        with: .color(LumaPalette.scannerFrameLine),
+                        lineWidth: 1
+                    )
+
+                    // 4 crisp emerald right-angle corner brackets (20pt arms, 2pt stroke)
+                    let arm: CGFloat = 20
+                    var corners = Path()
+                    // Top-left
+                    corners.move(to: CGPoint(x: left, y: top + arm))
+                    corners.addLine(to: CGPoint(x: left, y: top))
+                    corners.addLine(to: CGPoint(x: left + arm, y: top))
+                    // Top-right
+                    corners.move(to: CGPoint(x: right - arm, y: top))
+                    corners.addLine(to: CGPoint(x: right, y: top))
+                    corners.addLine(to: CGPoint(x: right, y: top + arm))
+                    // Bottom-left
+                    corners.move(to: CGPoint(x: left, y: bottom - arm))
+                    corners.addLine(to: CGPoint(x: left, y: bottom))
+                    corners.addLine(to: CGPoint(x: left + arm, y: bottom))
+                    // Bottom-right
+                    corners.move(to: CGPoint(x: right - arm, y: bottom))
+                    corners.addLine(to: CGPoint(x: right, y: bottom))
+                    corners.addLine(to: CGPoint(x: right, y: bottom - arm))
+
+                    ctx.stroke(
+                        corners,
+                        with: .color(LumaPalette.scannerCorner),
+                        style: StrokeStyle(lineWidth: 2, lineCap: .square, lineJoin: .miter)
+                    )
                 }
-                .frame(width: fittedSize.width, height: fittedSize.height)
                 .allowsHitTesting(false)
 
-                // Borderless translucent 70% white real-time rows at bottom (space-between)
-                VStack {
-                    Spacer()
-                    VStack(spacing: 5) {
-                        previewOverlayRow(label: "网络延迟", value: latencyText)
-                        previewOverlayRow(label: "实测规格", value: specText)
-                        previewOverlayRow(label: "缓冲队列", value: queueText)
-                    }
-                    .padding(.horizontal, 15)
-                    .padding(.bottom, 12)
-                }
-                .allowsHitTesting(false)
+                // Layer 3: Centered caption 22pt below square cutout
+                Text("请对准二维码")
+                    .font(.system(size: 13))
+                    .tracking(0.25)
+                    .foregroundStyle(LumaPalette.scannerHintText)
+                    .shadow(color: Color.black.opacity(0.85), radius: 3, x: 0, y: 1)
+                    .offset(y: boxBottom + 22)
+                    .allowsHitTesting(false)
 
-                if !controller.availableLenses.isEmpty {
-                    VStack {
-                        HStack {
-                            previewLensPill
-                            Spacer()
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 12)
-                        Spacer()
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusCard))
-        .overlay(
-            RoundedRectangle(cornerRadius: LumaPalette.radiusCard)
-                .stroke(LumaPalette.borderPreview, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            controller.resetAlignmentTimer()
-        }
-    }
-
-    @ViewBuilder
-    private var previewLensPill: some View {
-        let currentLabel = controller.activeLensLabel.isEmpty
-            ? (controller.availableLenses.first?.label ?? "镜头")
-            : controller.activeLensLabel
-
-        if controller.availableLenses.count > 1 {
-            Menu {
-                ForEach(controller.availableLenses, id: \.lensId) { lens in
+                // Layer 4: Safe-area top bar (back button + stealth pure-icon lens switcher)
+                HStack {
                     Button {
-                        controller.selectLocalLens(lensId: lens.lensId)
+                        controller.closeAlignmentPreview()
                     } label: {
-                        if lens.lensId == controller.activeLensId {
-                            Label(lens.label, systemImage: "checkmark")
-                        } else {
-                            Text(lens.label)
-                        }
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.86))
+                            .frame(width: 36, height: 36)
+                            .background(LumaPalette.scannerBtnBg)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle()
+                                    .stroke(LumaPalette.scannerBtnBorder, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    if controller.availableLenses.count > 1 {
+                        stealthLensMenuButton
                     }
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "camera.rotate")
-                        .font(.system(size: 12, weight: .medium))
-                    Text(currentLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.65))
-                }
-                .foregroundStyle(Color.white.opacity(0.92))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(Color.black.opacity(0.56))
-                .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
-                .overlay(
-                    RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
-                        .stroke(Color.white.opacity(0.16), lineWidth: 1)
-                )
+                .padding(.horizontal, 16)
+                .padding(.top, max(geo.safeAreaInsets.top, 12) + 8)
             }
-            .simultaneousGesture(
-                TapGesture().onEnded {
-                    controller.resetAlignmentTimer()
-                }
-            )
-        } else {
-            HStack(spacing: 6) {
-                Image(systemName: "camera")
-                    .font(.system(size: 12, weight: .medium))
-                Text(currentLabel)
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                controller.resetAlignmentTimer()
             }
-            .foregroundStyle(Color.white.opacity(0.84))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.black.opacity(0.48))
-            .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
-            .overlay(
-                RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
-                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
-            )
         }
+        .ignoresSafeArea()
     }
 
-    private func previewOverlayRow(label: String, value: String) -> some View {
-        HStack(spacing: 14) {
-            Text(label)
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.70))
-                .shadow(color: Color.black.opacity(0.92), radius: 3, x: 0, y: 1)
-            Spacer()
-            Text(value)
-                .font(.system(size: 13, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(Color.white.opacity(0.70))
-                .shadow(color: Color.black.opacity(0.92), radius: 3, x: 0, y: 1)
-                .lineLimit(1)
+    private var stealthLensMenuButton: some View {
+        Menu {
+            ForEach(controller.availableLenses, id: \.lensId) { lens in
+                Button {
+                    controller.selectLocalLens(lensId: lens.lensId)
+                } label: {
+                    if lens.lensId == controller.activeLensId {
+                        Label(lens.label, systemImage: "checkmark")
+                    } else {
+                        Text(lens.label)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "camera.rotate")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(LumaPalette.scannerStealthIcon)
+                .frame(width: 36, height: 36)
+                .background(LumaPalette.scannerStealthBg)
+                .clipShape(Circle())
+                .overlay(
+                    Circle()
+                        .stroke(LumaPalette.scannerStealthBorder, lineWidth: 1)
+                )
         }
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                controller.resetAlignmentTimer()
+            }
+        )
     }
 
-    // MARK: - Pinned Bottom 2-Button Dock (预览 / 息屏)
-
-    private var bottomDock: some View {
-        let hPad: CGFloat = showPreview ? 14 : 18
-        return HStack(spacing: 10) {
-            Button {
-                controller.toggleAlignmentPreview()
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "eye")
-                        .font(.system(size: 14, weight: .medium))
-                    Text(showPreview ? "关闭预览" : "预览")
-                        .font(.system(size: 15, weight: .semibold))
-                }
-                .foregroundStyle(showPreview ? LumaPalette.accentBtnFg : LumaPalette.textBtnSecondary)
-                .frame(maxWidth: .infinity)
-                .frame(height: 46)
-                .background(showPreview ? LumaPalette.bgPreviewActive : LumaPalette.bgElevated)
-                .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
-                .overlay(
-                    RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
-                        .stroke(
-                            showPreview ? LumaPalette.borderPreviewActive : LumaPalette.borderControl,
-                            lineWidth: 1
-                        )
-                )
-            }
-            .buttonStyle(.plain)
-            .opacity(isSyncing ? 0.36 : 1.0)
-            .disabled(isSyncing)
-
-            Button {
-                controller.enterBlackout()
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "moon")
-                        .font(.system(size: 14, weight: .medium))
-                    Text("息屏")
-                        .font(.system(size: 15, weight: .semibold))
-                }
-                .foregroundStyle(LumaPalette.accentBtnFg)
-                .frame(maxWidth: .infinity)
-                .frame(height: 46)
-                .background(LumaPalette.accentBtnBg)
-                .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusBtn))
-                .overlay(
-                    RoundedRectangle(cornerRadius: LumaPalette.radiusBtn)
-                        .stroke(LumaPalette.accentBtnBorder, lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, hPad)
-        .padding(.top, 8)
-        .padding(.bottom, 16)
-    }
-
-    // MARK: - Simplified Bind Confirmation Modal
+    // MARK: - Bind Confirmation Modal
 
     private func bindConfirmOverlay(_ req: PendingBindRequestUi) -> some View {
         ZStack {
@@ -694,61 +773,7 @@ struct LumaDashboardView: View {
         }
     }
 
-    // MARK: - Display Mapping
-
-    private var connTopText: String {
-        switch controller.connState {
-        case .connected: return "已连接"
-        case .connecting: return "连接中"
-        case .reconnecting: return "重连中"
-        case .idle, .unpaired: return controller.isPaired ? "未连接 · 重连" : "未连接"
-        }
-    }
-
-    private var connDotColor: Color {
-        switch controller.connState {
-        case .connected: return LumaPalette.dotGreen
-        case .connecting, .reconnecting: return LumaPalette.dotAmber
-        case .idle, .unpaired: return LumaPalette.dotMuted
-        }
-    }
-
-    private var connTextColor: Color {
-        switch controller.connState {
-        case .connected: return LumaPalette.statusGreen
-        case .connecting, .reconnecting: return LumaPalette.statusAmber
-        case .idle, .unpaired: return LumaPalette.textSubtle
-        }
-    }
-
-    private var copyFgColor: Color {
-        if controller.copiedFeedback { return LumaPalette.statusGreen }
-        return controller.deviceCode.isEmpty ? LumaPalette.textSubtle : LumaPalette.accentIndigo
-    }
-
-    private var runLabelText: String {
-        switch controller.activeCaptureMode {
-        case .record: return "同步中"
-        case .live: return "运行中"
-        case .standby: return "待命"
-        }
-    }
-
-    private var runDotColor: Color {
-        switch controller.activeCaptureMode {
-        case .record: return LumaPalette.dotAmber
-        case .live: return LumaPalette.dotGreen
-        case .standby: return LumaPalette.dotMuted
-        }
-    }
-
-    private var runTextColor: Color {
-        switch controller.activeCaptureMode {
-        case .record: return LumaPalette.statusAmber
-        case .live: return LumaPalette.statusGreen
-        case .standby: return LumaPalette.textSubtle
-        }
-    }
+    // MARK: - Hardware Metric Display
 
     private var thermalText: String {
         switch controller.thermalState {
@@ -760,41 +785,154 @@ struct LumaDashboardView: View {
 
     private var thermalColor: Color {
         switch controller.thermalState {
-        case .nominal: return LumaPalette.textPrimary
+        case .nominal: return LumaPalette.textHeading
         case .warm: return LumaPalette.statusAmber
         case .hot: return LumaPalette.statusRed
         }
     }
+}
 
-    private var neutralChannelText: String {
-        let suffix: String
-        switch controller.pathKind {
-        case .disconnected: return "未接入"
-        case .lan: suffix = "局域网"
-        case .directP2p: suffix = "直连"
-        case .irohRelay, .udpRelay: suffix = "中继"
-        }
-        let effectiveNet: MobileNetworkKind
-        if controller.pathKind == .lan,
-           controller.networkKind == .cellular5g || controller.networkKind == .cellular4g || controller.networkKind == .cellular3g {
-            effectiveNet = .wifi
+// MARK: - Hardware-Style Breathing LED View
+
+private struct BreathingLedView: View {
+    let mode: IosBreathingLedMode
+    let stagger: Bool
+
+    var body: some View {
+        if mode == .off {
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: LumaPalette.ledOffHi, location: 0.0),
+                                .init(color: LumaPalette.ledOffCore, location: 0.64),
+                                .init(color: LumaPalette.ledOffEdge, location: 1.0),
+                            ],
+                            center: UnitPoint(x: 0.34, y: 0.32),
+                            startRadius: 0,
+                            endRadius: 5.5
+                        )
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+                    )
+                    .frame(width: 8, height: 8)
+            }
+            .frame(width: 18, height: 18)
         } else {
-            effectiveNet = controller.networkKind
+            let spec = ledSpec(for: mode)
+            TimelineView(.animation) { context in
+                let elapsed = context.date.timeIntervalSinceReferenceDate + (stagger ? 0.9 : 0.0)
+                let norm = (elapsed.truncatingRemainder(dividingBy: spec.period) + spec.period)
+                    .truncatingRemainder(dividingBy: spec.period) / spec.period
+                let phase = 0.5 - 0.5 * cos(norm * 2.0 * .pi)
+
+                let haloAlpha = spec.minHaloAlpha + (spec.maxHaloAlpha - spec.minHaloAlpha) * phase
+                let haloScale = spec.minHaloScale + (spec.maxHaloScale - spec.minHaloScale) * phase
+                let coreAlpha = spec.minCoreAlpha + (1.0 - spec.minCoreAlpha) * phase
+
+                ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                stops: [
+                                    .init(color: spec.glowColor.opacity(spec.glowBaseAlpha * haloAlpha), location: 0.0),
+                                    .init(color: .clear, location: 0.72),
+                                ],
+                                center: .center,
+                                startRadius: 0,
+                                endRadius: 9
+                            )
+                        )
+                        .frame(width: 18, height: 18)
+                        .scaleEffect(haloScale)
+
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                stops: [
+                                    .init(color: spec.hiColor, location: 0.0),
+                                    .init(color: spec.coreColor, location: 0.64),
+                                    .init(color: spec.edgeColor, location: 1.0),
+                                ],
+                                center: UnitPoint(x: 0.34, y: 0.32),
+                                startRadius: 0,
+                                endRadius: 5.5
+                            )
+                        )
+                        .frame(width: 8, height: 8)
+                        .opacity(coreAlpha)
+                }
+                .frame(width: 18, height: 18)
+            }
         }
-        let netLabel: String
-        switch effectiveNet {
-        case .wifi: netLabel = "Wi-Fi"
-        case .ethernet: netLabel = "有线"
-        case .cellular5g: netLabel = "5G"
-        case .cellular4g: netLabel = "4G"
-        case .cellular3g: netLabel = "3G"
-        case .unknown: netLabel = ""
+    }
+
+    private struct ActiveLedSpec {
+        let period: Double
+        let hiColor: Color
+        let coreColor: Color
+        let edgeColor: Color
+        let glowColor: Color
+        let glowBaseAlpha: Double
+        let minHaloAlpha: Double
+        let maxHaloAlpha: Double
+        let minHaloScale: CGFloat
+        let maxHaloScale: CGFloat
+        let minCoreAlpha: Double
+    }
+
+    private func ledSpec(for mode: IosBreathingLedMode) -> ActiveLedSpec {
+        switch mode {
+        case .amberFast:
+            return ActiveLedSpec(
+                period: 1.25,
+                hiColor: LumaPalette.ledAmberHi,
+                coreColor: LumaPalette.ledAmberCore,
+                edgeColor: LumaPalette.ledAmberEdge,
+                glowColor: LumaPalette.ledAmberCore,
+                glowBaseAlpha: 0.58,
+                minHaloAlpha: 0.14,
+                maxHaloAlpha: 0.96,
+                minHaloScale: 0.76,
+                maxHaloScale: 1.34,
+                minCoreAlpha: 0.44
+            )
+        case .redMid:
+            return ActiveLedSpec(
+                period: 1.9,
+                hiColor: LumaPalette.ledRedHi,
+                coreColor: LumaPalette.ledRedCore,
+                edgeColor: LumaPalette.ledRedEdge,
+                glowColor: LumaPalette.ledRedCore,
+                glowBaseAlpha: 0.58,
+                minHaloAlpha: 0.22,
+                maxHaloAlpha: 0.90,
+                minHaloScale: 0.84,
+                maxHaloScale: 1.26,
+                minCoreAlpha: 0.72
+            )
+        default:
+            return ActiveLedSpec(
+                period: 3.0,
+                hiColor: LumaPalette.ledGreenHi,
+                coreColor: LumaPalette.ledGreenCore,
+                edgeColor: LumaPalette.ledGreenEdge,
+                glowColor: LumaPalette.ledGreenCore,
+                glowBaseAlpha: 0.54,
+                minHaloAlpha: 0.22,
+                maxHaloAlpha: 0.90,
+                minHaloScale: 0.84,
+                maxHaloScale: 1.26,
+                minCoreAlpha: 0.72
+            )
         }
-        if netLabel.isEmpty { return "\(suffix)通道" }
-        if netLabel == "Wi-Fi" { return "\(netLabel) \(suffix)" }
-        return "\(netLabel)\(suffix)"
     }
 }
+
+// MARK: - Zero-Blackout Camera Preview Bridge
 
 struct CameraPreviewRepresentable: UIViewRepresentable {
     let session: AVCaptureSession

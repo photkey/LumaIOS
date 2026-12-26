@@ -27,36 +27,22 @@ struct PendingBindRequestUi: Equatable, Sendable {
 @MainActor
 final class LumaController {
     var connState: MobileConnState = .idle
-    @ObservationIgnored private var boundHostId: String = ""
-    var pathKind: LinkPathKind = .disconnected
-    var networkKind: MobileNetworkKind = .unknown
-    var srttUs: UInt64 = 0
-
+    var isPaired: Bool = false
     var activeCaptureMode: CaptureMode = .standby
-    @ObservationIgnored private var hostRequestedMode: CaptureMode = .standby
-    @ObservationIgnored private var epoch: UInt32 = 1
-    var actualFpsX10: UInt16 = 0
-    var nominalFps: Int32 = 0
-    var bitrateBps: UInt32 = 0
-    var activeResolutionLabel: String = ""
+
     var activeDisplayWidth: Int32 = 0
     var activeDisplayHeight: Int32 = 0
     var activeRotation90: Int = 1
     var activeMirrorH: Bool = false
     var availableLenses: [LensCapability] = []
     var activeLensId: String = ""
-    var activeLensLabel: String = ""
     var previewPipelineRevision: UInt64 = 0
-    var unackedFrames: UInt32 = 0
-    var ramBufferBytes: UInt64 = 0
-    @ObservationIgnored private var postStopDraining: Bool = false
-    @ObservationIgnored private var lastCellularStandbyWanted: Bool?
 
-    var batteryPercent: UInt8 = 100
     var thermalState: ThermalState = .nominal
     var bluetoothAudio: Bool = false
+    var cameraAuthStatus: IosCameraPermissionState = .notDetermined
+    var localNetworkStatus: IosLocalNetworkPermissionState = .pending
 
-    var isPaired: Bool = false
     var deviceCode: String = ""
     var deviceCodeFormatted: String {
         formatDeviceCodeDisplay(deviceCode)
@@ -64,16 +50,23 @@ final class LumaController {
     var copiedFeedback: Bool = false
     var pendingBindRequest: PendingBindRequestUi?
     var statusMessage: String = ""
-    var isDetailsExpanded: Bool = false
     var isAlignmentPreviewActive: Bool = false
     var isBlackoutActive: Bool = false
+
+    @ObservationIgnored private var boundHostId: String = ""
+    @ObservationIgnored private var pathKind: LinkPathKind = .disconnected
+    @ObservationIgnored private var hostRequestedMode: CaptureMode = .standby
+    @ObservationIgnored private var epoch: UInt32 = 1
+    @ObservationIgnored private var postStopDraining: Bool = false
+    @ObservationIgnored private var lastCellularStandbyWanted: Bool?
+    @ObservationIgnored private var batteryPercent: UInt8 = 100
 
     @ObservationIgnored private var client: LumaMobileClient?
     @ObservationIgnored private var captureEngine: CaptureEngine?
     @ObservationIgnored private var lanBridge: LanDiscoveryBridge?
     @ObservationIgnored private var currentCapabilities: DeviceCapabilities?
 
-    @ObservationIgnored private var telemetryTask: Task<Void, Never>?
+    @ObservationIgnored private var drainMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var alignmentTimerTask: Task<Void, Never>?
     @ObservationIgnored private var bindCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
@@ -82,7 +75,6 @@ final class LumaController {
     @ObservationIgnored private var savedScreenBrightness: CGFloat?
     @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var isStarted: Bool = false
-    @ObservationIgnored private var isInBackground: Bool = false
 
     var previewSession: AVCaptureSession? {
         captureEngine?.session
@@ -92,15 +84,6 @@ final class LumaController {
         (activeCaptureMode == .standby && isAlignmentPreviewActive) ? .live : activeCaptureMode
     }
 
-    private var wantsUiTelemetry: Bool {
-        shouldPollIosUiTelemetry(
-            isInBackground: isInBackground,
-            isBlackoutActive: isBlackoutActive,
-            isDetailsExpanded: isDetailsExpanded,
-            isAlignmentPreviewActive: isAlignmentPreviewActive
-        )
-    }
-
     func start() {
         guard !isStarted else { return }
         isStarted = true
@@ -108,6 +91,7 @@ final class LumaController {
         UIApplication.shared.isIdleTimerDisabled = true
         UIDevice.current.isBatteryMonitoringEnabled = true
 
+        refreshCameraPermissionStatus()
         refreshLocalHealthMetrics()
 
         do {
@@ -156,6 +140,7 @@ final class LumaController {
                 }
             )
             self.captureEngine = engine
+            engine.recoverIfNeeded()
             pushHealthToClient()
             let caps = engine.capabilities(bluetoothAudio: bluetoothAudio)
             self.currentCapabilities = caps
@@ -163,17 +148,15 @@ final class LumaController {
 
             let discovery = LanDiscoveryBridge(
                 client: mobileClient
-            ) { [weak self] nextKind in
+            ) { [weak self] nextPerm in
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        self?.networkKind = nextKind
+                        self?.localNetworkStatus = nextPerm
                     }
                 }
             }
             self.lanBridge = discovery
             discovery.start()
-
-            engine.requestAccessIfNeeded()
 
             let paired = mobileClient.isPaired()
             self.isPaired = paired
@@ -195,14 +178,14 @@ final class LumaController {
         }
 
         setupLifecycleObservers()
-        syncTelemetryLoop()
+        syncDrainMonitorLoop()
     }
 
     private func shutdown() {
         guard isStarted else { return }
         isStarted = false
-        telemetryTask?.cancel()
-        telemetryTask = nil
+        drainMonitorTask?.cancel()
+        drainMonitorTask = nil
         alignmentTimerTask?.cancel()
         alignmentTimerTask = nil
         bindCountdownTask?.cancel()
@@ -283,12 +266,31 @@ final class LumaController {
         }
     }
 
-    func toggleDetailsExpanded() {
-        isDetailsExpanded.toggle()
-        syncTelemetryLoop()
-        if wantsUiTelemetry {
-            refreshTelemetryOnce()
+    func requestOrOpenCameraPermission(openScannerAfterGrant: Bool = false) {
+        refreshCameraPermissionStatus()
+        switch cameraAuthStatus {
+        case .authorized:
+            if openScannerAfterGrant {
+                openAlignmentPreview()
+            }
+        case .denied:
+            openSystemSettings()
+        case .notDetermined:
+            Task { @MainActor [weak self] in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                guard let self else { return }
+                self.refreshCameraPermissionStatus()
+                self.captureEngine?.recoverIfNeeded(forceCapabilityRefresh: granted)
+                if granted && openScannerAfterGrant {
+                    self.openAlignmentPreview()
+                }
+            }
         }
+    }
+
+    func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     func toggleAlignmentPreview() {
@@ -298,13 +300,20 @@ final class LumaController {
         }
         if isAlignmentPreviewActive {
             closeAlignmentPreview()
+        } else if cameraAuthStatus != .authorized {
+            requestOrOpenCameraPermission(openScannerAfterGrant: true)
         } else {
-            isAlignmentPreviewActive = true
-            resetAlignmentTimer()
-            syncEffectiveCapturePipeline()
-            syncTelemetryLoop()
-            refreshTelemetryOnce()
+            openAlignmentPreview()
         }
+    }
+
+    private func openAlignmentPreview() {
+        guard activeCaptureMode != .record, !isBlackoutActive, cameraAuthStatus == .authorized else {
+            return
+        }
+        isAlignmentPreviewActive = true
+        resetAlignmentTimer()
+        syncEffectiveCapturePipeline()
     }
 
     func closeAlignmentPreview() {
@@ -313,7 +322,6 @@ final class LumaController {
         if isAlignmentPreviewActive {
             isAlignmentPreviewActive = false
             syncEffectiveCapturePipeline()
-            syncTelemetryLoop()
         }
     }
 
@@ -342,7 +350,6 @@ final class LumaController {
             screen.brightness = 0.01
         }
         isBlackoutActive = true
-        syncTelemetryLoop()
     }
 
     func exitBlackout() {
@@ -351,25 +358,24 @@ final class LumaController {
             savedScreenBrightness = nil
         }
         isBlackoutActive = false
-        syncTelemetryLoop()
-        if wantsUiTelemetry {
-            refreshTelemetryOnce()
-        }
     }
 
     // MARK: - Private Event & Lifecycle Handling
 
+    private func refreshCameraPermissionStatus() {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        cameraAuthStatus = classifyCameraAuthorizationStatus(
+            isAuthorized: status == .authorized,
+            isNotDetermined: status == .notDetermined
+        )
+    }
+
     private func resetToUnpairedState() {
         isPaired = false
         postStopDraining = false
-        actualFpsX10 = 0
-        bitrateBps = 0
-        ramBufferBytes = 0
-        unackedFrames = 0
         connState = .unpaired
         boundHostId = ""
         pathKind = .disconnected
-        srttUs = 0
         hostRequestedMode = .standby
         lanBridge?.updateLinkState(connected: false, pathKind: .disconnected)
         alignmentTimerTask?.cancel()
@@ -379,7 +385,7 @@ final class LumaController {
         captureEngine?.invalidateClientTrack()
         syncEffectiveCapturePipeline()
         syncCellularHotStandbyGating()
-        syncTelemetryLoop()
+        syncDrainMonitorLoop()
     }
 
     private func startBindCountdown(requestId: UInt64, hostName: String, timeoutSec: UInt32) {
@@ -429,21 +435,7 @@ final class LumaController {
             hostRequestedMode: hostRequestedMode,
             isAlignmentPreviewActive: isAlignmentPreviewActive
         )
-        let prevActiveMode = activeCaptureMode
         activeCaptureMode = target.activeCaptureMode
-        if activeCaptureMode != prevActiveMode {
-            actualFpsX10 = 0
-            if activeCaptureMode == .standby {
-                bitrateBps = 0
-                if !postStopDraining {
-                    ramBufferBytes = 0
-                }
-            } else if let caps = currentCapabilities {
-                bitrateBps = UInt32(clamping: activeCaptureMode == .record
-                    ? caps.currentSelection.recordBitrateBps
-                    : caps.currentSelection.liveBitrateBps)
-            }
-        }
         if let caps = currentCapabilities {
             updateResolutionSummary(mode: target.effectiveMode, caps: caps)
         }
@@ -459,7 +451,7 @@ final class LumaController {
         case let .deviceCodeUpdated(deviceCode):
             self.deviceCode = deviceCode
 
-        case let .connectionChanged(state, nextHostId, path, rtt):
+        case let .connectionChanged(state, nextHostId, path, _):
             let phase: IosConnectionPhase
             switch state {
             case .unpaired:
@@ -487,9 +479,11 @@ final class LumaController {
             boundHostId = transition.boundHostId
             isPaired = transition.isPaired
             pathKind = path
-            srttUs = rtt
             hostRequestedMode = transition.nextRequestedMode
             lanBridge?.updateLinkState(connected: state == .connected, pathKind: path)
+            if state == .connected && path == .lan {
+                localNetworkStatus = .authorized
+            }
             if transition.clearNormalStatusMessage && !statusMessage.contains("存储空间不足") {
                 statusMessage = ""
             }
@@ -516,7 +510,7 @@ final class LumaController {
             }
             syncEffectiveCapturePipeline()
             syncCellularHotStandbyGating()
-            syncTelemetryLoop()
+            syncDrainMonitorLoop()
 
         case let .applyMediaSelection(selection):
             if var caps = currentCapabilities {
@@ -536,7 +530,6 @@ final class LumaController {
             captureEngine?.requestKeyframe()
 
         case let .setDynamicBitrate(nextBitrateBps):
-            bitrateBps = nextBitrateBps
             captureEngine?.applyDynamicLiveBitrate(bitrateBps: nextBitrateBps)
 
         case let .bindRequestReceived(requestId, hostName, timeoutSec):
@@ -567,7 +560,7 @@ final class LumaController {
             syncEffectiveCapturePipeline()
             postStopDraining = (isPaired && connState != .unpaired)
             syncCellularHotStandbyGating()
-            syncTelemetryLoop()
+            syncDrainMonitorLoop()
             statusMessage = "存储空间不足 (<512MB)，已自动切回待命"
 
         case let .protocolVersionMismatch(reason):
@@ -576,7 +569,7 @@ final class LumaController {
             statusMessage = reason
             syncEffectiveCapturePipeline()
             syncCellularHotStandbyGating()
-            syncTelemetryLoop()
+            syncDrainMonitorLoop()
         }
     }
 
@@ -600,9 +593,6 @@ final class LumaController {
         }
         availableLenses = usableLenses
         activeLensId = sel.lensId
-        activeLensLabel = caps.lenses.first { $0.lensId == sel.lensId }?.label
-            ?? usableLenses.first?.label
-            ?? ""
 
         let baseRot90 = captureEngine?.basePortraitRotation90(forLensId: sel.lensId) ?? 1
         let rot90 = resolvedRotation90(
@@ -613,10 +603,8 @@ final class LumaController {
         activeMirrorH = sel.mirrorHorizontal
 
         guard mode != .standby else {
-            activeResolutionLabel = ""
             activeDisplayWidth = 0
             activeDisplayHeight = 0
-            nominalFps = 0
             return
         }
 
@@ -629,82 +617,52 @@ final class LumaController {
                 ?? caps.liveProfiles.first { $0.lensId == sel.lensId }
                 ?? caps.liveProfiles.first)
         if let profile {
-            let dispW = isPortrait ? profile.height : profile.width
-            let dispH = isPortrait ? profile.width : profile.height
-            activeDisplayWidth = dispW
-            activeDisplayHeight = dispH
-            activeResolutionLabel = "\(dispW)×\(dispH)"
-            nominalFps = profile.framesPerSecond
+            activeDisplayWidth = isPortrait ? profile.height : profile.width
+            activeDisplayHeight = isPortrait ? profile.width : profile.height
         } else {
             activeDisplayWidth = 0
             activeDisplayHeight = 0
-            activeResolutionLabel = ""
-            nominalFps = 0
         }
     }
 
-    private func syncTelemetryLoop() {
-        let shouldRun = shouldRunIosTelemetryTask(
-            isInBackground: isInBackground,
-            isBlackoutActive: isBlackoutActive,
-            isDetailsExpanded: isDetailsExpanded,
-            isAlignmentPreviewActive: isAlignmentPreviewActive,
+    private func syncDrainMonitorLoop() {
+        let shouldRun = shouldRunIosDrainMonitor(
             postStopDraining: postStopDraining,
             hasDrainBackgroundTask: backgroundTaskId != .invalid
         )
         if !shouldRun {
-            telemetryTask?.cancel()
-            telemetryTask = nil
+            drainMonitorTask?.cancel()
+            drainMonitorTask = nil
             return
         }
-        guard telemetryTask == nil else { return }
-        telemetryTask = Task { [weak self] in
+        guard drainMonitorTask == nil else { return }
+        drainMonitorTask = Task { [weak self] in
             while !Task.isCancelled {
-                let intervalMs: Int = (self?.postStopDraining == true) ? 500 : 1000
-                try? await Task.sleep(for: .milliseconds(intervalMs))
+                try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self else { break }
-                self.pollTelemetryTick()
+                self.pollDrainTick()
             }
         }
     }
 
-    private func updateDrainState(unackedFrames: UInt32) {
+    private func pollDrainTick() {
+        guard let client else {
+            postStopDraining = false
+            endDrainBackgroundTask()
+            syncCellularHotStandbyGating()
+            syncDrainMonitorLoop()
+            return
+        }
+        let snap = client.getTelemetry()
         let pipelineRecording = captureEngine?.isRecordingPipelineActive ?? false
-        if activeCaptureMode != .record && !pipelineRecording && unackedFrames == 0 {
+        if activeCaptureMode != .record && !pipelineRecording && snap.unackedFrames == 0 {
             postStopDraining = false
             if backgroundTaskId != .invalid {
                 endDrainBackgroundTask()
             }
         }
         syncCellularHotStandbyGating()
-    }
-
-    private func refreshTelemetryOnce() {
-        guard let client else { return }
-        let snap = client.getTelemetry()
-        actualFpsX10 = snap.actualFpsX10
-        bitrateBps = activeCaptureMode == .standby ? 0 : (snap.bitrateBps > 0 ? snap.bitrateBps : bitrateBps)
-        ramBufferBytes = snap.ramBufferBytes
-        unackedFrames = snap.unackedFrames
-        if snap.pathKind == .disconnected {
-            srttUs = 0
-        } else if snap.srttUs > 0 {
-            srttUs = snap.srttUs
-        }
-        pathKind = snap.pathKind
-        updateDrainState(unackedFrames: snap.unackedFrames)
-    }
-
-    private func pollTelemetryTick() {
-        guard let client else { return }
-
-        if wantsUiTelemetry {
-            refreshTelemetryOnce()
-        } else if postStopDraining || backgroundTaskId != .invalid {
-            let snap = client.getTelemetry()
-            updateDrainState(unackedFrames: snap.unackedFrames)
-        }
-        syncTelemetryLoop()
+        syncDrainMonitorLoop()
     }
 
     private func pushHealthToClient(health: CameraHealth? = nil) {
@@ -781,13 +739,12 @@ final class LumaController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.isInBackground = true
                 self.closeAlignmentPreview()
-                let pending = self.client?.getTelemetry().unackedFrames ?? self.unackedFrames
+                let pending = self.client?.getTelemetry().unackedFrames ?? 0
                 if pending > 0 || self.activeCaptureMode == .record {
                     self.beginDrainBackgroundTask()
                 }
-                self.syncTelemetryLoop()
+                self.syncDrainMonitorLoop()
             }
         }
 
@@ -798,16 +755,29 @@ final class LumaController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.isInBackground = false
                 self.endDrainBackgroundTask()
                 self.memoryPressureResetTask?.cancel()
                 self.memoryPressureResetTask = nil
                 self.client?.setMemoryPressure(underPressure: false)
+                self.refreshCameraPermissionStatus()
                 self.captureEngine?.recoverIfNeeded()
+                self.lanBridge?.recheckLocalNetworkIfNeeded()
                 self.refreshLocalHealthMetrics()
-                self.syncTelemetryLoop()
-                if self.wantsUiTelemetry {
-                    self.refreshTelemetryOnce()
+                self.syncDrainMonitorLoop()
+            }
+        }
+
+        let activeToken = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let prevAuth = self.cameraAuthStatus
+                self.refreshCameraPermissionStatus()
+                if prevAuth != .authorized && self.cameraAuthStatus == .authorized {
+                    self.captureEngine?.recoverIfNeeded(forceCapabilityRefresh: true)
                 }
             }
         }
@@ -869,6 +839,7 @@ final class LumaController {
             memToken,
             bgToken,
             fgToken,
+            activeToken,
             resignToken,
             routeToken,
             thermalToken,

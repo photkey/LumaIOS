@@ -482,70 +482,80 @@ func shouldStopCaptureSessionOnFailure(
     sessionRunning && (!hasInput || (emitTrack && !hasEncoder))
 }
 
-func shouldPollIosUiTelemetry(
-    isInBackground: Bool,
-    isBlackoutActive: Bool,
-    isDetailsExpanded: Bool,
-    isAlignmentPreviewActive: Bool
-) -> Bool {
-    !isInBackground && !isBlackoutActive && (isDetailsExpanded || isAlignmentPreviewActive)
+enum IosCameraPermissionState: Equatable, Sendable {
+    case authorized
+    case notDetermined
+    case denied
 }
 
-func shouldRunIosTelemetryTask(
-    isInBackground: Bool,
-    isBlackoutActive: Bool,
-    isDetailsExpanded: Bool,
-    isAlignmentPreviewActive: Bool,
+func classifyCameraAuthorizationStatus(
+    isAuthorized: Bool,
+    isNotDetermined: Bool
+) -> IosCameraPermissionState {
+    if isAuthorized { return .authorized }
+    if isNotDetermined { return .notDetermined }
+    return .denied
+}
+
+enum IosLocalNetworkPermissionState: Equatable, Sendable {
+    case authorized
+    case denied
+    case pending
+}
+
+let iosDnsPolicyDeniedErrorCode: Int32 = -65570
+
+func isDnsPolicyDeniedErrorCode(_ code: Int32) -> Bool {
+    code == iosDnsPolicyDeniedErrorCode
+}
+
+func classifyLocalNetworkBrowserState(
+    isWaitingPolicyDenied: Bool,
+    isReady: Bool,
+    hasLanConnection: Bool
+) -> IosLocalNetworkPermissionState {
+    if hasLanConnection { return .authorized }
+    if isWaitingPolicyDenied { return .denied }
+    if isReady { return .authorized }
+    return .pending
+}
+
+enum IosBreathingLedMode: Equatable, Sendable {
+    case off
+    case amberFast
+    case greenSlow
+    case redMid
+}
+
+func resolveIosConnectionLedMode(
+    phase: IosConnectionPhase,
+    isUnpaired: Bool
+) -> IosBreathingLedMode {
+    if isUnpaired { return .off }
+    switch phase {
+    case .connected: return .greenSlow
+    case .connecting, .reconnecting: return .amberFast
+    case .idle: return .off
+    }
+}
+
+func resolveIosRunLedMode(captureMode: CaptureMode) -> IosBreathingLedMode {
+    switch captureMode {
+    case .record: return .redMid
+    case .live: return .greenSlow
+    case .standby: return .off
+    }
+}
+
+func canIosTapReconnect(isPaired: Bool, isConnected: Bool) -> Bool {
+    isPaired && !isConnected
+}
+
+func shouldRunIosDrainMonitor(
     postStopDraining: Bool,
     hasDrainBackgroundTask: Bool
 ) -> Bool {
-    shouldPollIosUiTelemetry(
-        isInBackground: isInBackground,
-        isBlackoutActive: isBlackoutActive,
-        isDetailsExpanded: isDetailsExpanded,
-        isAlignmentPreviewActive: isAlignmentPreviewActive
-    ) || postStopDraining || hasDrainBackgroundTask
-}
-
-func formatIosLatencyText(isDisconnected: Bool, srttUs: UInt64) -> String {
-    guard !isDisconnected, srttUs > 0 else { return "--" }
-    return String(format: "%.1f ms", Double(srttUs) / 1000.0)
-}
-
-func formatIosSpecText(
-    activeResolutionLabel: String,
-    activeCaptureMode: CaptureMode,
-    isAlignmentPreviewActive: Bool,
-    actualFpsX10: UInt16,
-    nominalFps: Int32,
-    bitrateBps: UInt32
-) -> String {
-    guard !activeResolutionLabel.isEmpty,
-          activeCaptureMode != .standby || isAlignmentPreviewActive
-    else {
-        return "休眠中"
-    }
-    let fps = actualFpsX10 > 0
-        ? Int((Double(actualFpsX10) / 10.0).rounded())
-        : max(Int(nominalFps), 30)
-    if activeCaptureMode != .standby && bitrateBps > 0 {
-        let mbps = Double(bitrateBps) / 1_000_000.0
-        return String(format: "%@ · %dfps · %.1fM", activeResolutionLabel, fps, mbps)
-    }
-    return "\(activeResolutionLabel) · \(fps)fps"
-}
-
-func formatIosQueueText(
-    activeCaptureMode: CaptureMode,
-    unackedFrames: UInt32,
-    ramBufferBytes: UInt64
-) -> String {
-    let ramMb = ramBufferBytes / (1024 * 1024)
-    let capMb: UInt64 = (activeCaptureMode == .record || unackedFrames > 0) ? 16 : 4
-    if activeCaptureMode == .standby && unackedFrames == 0 && ramMb == 0 {
-        return "空闲 · 0 / 4 MB"
-    }
-    return "\(unackedFrames) 帧 · \(ramMb) / \(capMb) MB"
+    postStopDraining || hasDrainBackgroundTask
 }
 
 func formatDeviceCodeDisplay(_ raw: String) -> String {

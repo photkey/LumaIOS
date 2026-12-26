@@ -925,88 +925,64 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertTrue(switchedHostConn.invalidateClientTrack)
     }
 
-    func testIosZeroPollingTelemetryPolicyAndDisplayFormatters() {
-        // Collapsed & no preview -> zero UI polling
-        XCTAssertFalse(shouldPollIosUiTelemetry(
-            isInBackground: false, isBlackoutActive: false,
-            isDetailsExpanded: false, isAlignmentPreviewActive: false
-        ))
-        // Expanded details or active preview -> UI polling active
-        XCTAssertTrue(shouldPollIosUiTelemetry(
-            isInBackground: false, isBlackoutActive: false,
-            isDetailsExpanded: true, isAlignmentPreviewActive: false
-        ))
-        XCTAssertTrue(shouldPollIosUiTelemetry(
-            isInBackground: false, isBlackoutActive: false,
-            isDetailsExpanded: false, isAlignmentPreviewActive: true
-        ))
-        // Blackout or background stops UI polling even if details expanded
-        XCTAssertFalse(shouldPollIosUiTelemetry(
-            isInBackground: false, isBlackoutActive: true,
-            isDetailsExpanded: true, isAlignmentPreviewActive: true
-        ))
-        XCTAssertFalse(shouldPollIosUiTelemetry(
-            isInBackground: true, isBlackoutActive: false,
-            isDetailsExpanded: true, isAlignmentPreviewActive: true
-        ))
-        // Telemetry task still runs in background while draining post-stop buffer
-        XCTAssertTrue(shouldRunIosTelemetryTask(
-            isInBackground: true, isBlackoutActive: false,
-            isDetailsExpanded: false, isAlignmentPreviewActive: false,
-            postStopDraining: true, hasDrainBackgroundTask: false
-        ))
-        XCTAssertFalse(shouldRunIosTelemetryTask(
-            isInBackground: false, isBlackoutActive: false,
-            isDetailsExpanded: false, isAlignmentPreviewActive: false,
-            postStopDraining: false, hasDrainBackgroundTask: false
-        ))
+    func testIosDrainMonitorPermissionsAndBreathingLedContracts() {
+        // Drain monitor ONLY runs while post-stop spool draining or background drain task is active.
+        XCTAssertFalse(shouldRunIosDrainMonitor(postStopDraining: false, hasDrainBackgroundTask: false))
+        XCTAssertTrue(shouldRunIosDrainMonitor(postStopDraining: true, hasDrainBackgroundTask: false))
+        XCTAssertTrue(shouldRunIosDrainMonitor(postStopDraining: false, hasDrainBackgroundTask: true))
+        XCTAssertTrue(shouldRunIosDrainMonitor(postStopDraining: true, hasDrainBackgroundTask: true))
 
-        // Display formatters match Carbon Slate specification
-        XCTAssertEqual(formatIosLatencyText(isDisconnected: true, srttUs: 2_800), "--")
-        XCTAssertEqual(formatIosLatencyText(isDisconnected: false, srttUs: 0), "--")
-        XCTAssertEqual(formatIosLatencyText(isDisconnected: false, srttUs: 2_800), "2.8 ms")
-
+        // Camera permission status mapping
         XCTAssertEqual(
-            formatIosSpecText(
-                activeResolutionLabel: "", activeCaptureMode: .standby,
-                isAlignmentPreviewActive: false, actualFpsX10: 0, nominalFps: 0, bitrateBps: 0
-            ),
-            "休眠中"
+            classifyCameraAuthorizationStatus(isAuthorized: true, isNotDetermined: false),
+            .authorized
         )
         XCTAssertEqual(
-            formatIosSpecText(
-                activeResolutionLabel: "720×960", activeCaptureMode: .live,
-                isAlignmentPreviewActive: false, actualFpsX10: 300, nominalFps: 30, bitrateBps: 2_400_000
-            ),
-            "720×960 · 30fps · 2.4M"
+            classifyCameraAuthorizationStatus(isAuthorized: false, isNotDetermined: true),
+            .notDetermined
         )
         XCTAssertEqual(
-            formatIosSpecText(
-                activeResolutionLabel: "1080×1440", activeCaptureMode: .record,
-                isAlignmentPreviewActive: false, actualFpsX10: 1200, nominalFps: 120, bitrateBps: 12_000_000
-            ),
-            "1080×1440 · 120fps · 12.0M"
-        )
-        XCTAssertEqual(
-            formatIosSpecText(
-                activeResolutionLabel: "960×1280", activeCaptureMode: .standby,
-                isAlignmentPreviewActive: true, actualFpsX10: 0, nominalFps: 30, bitrateBps: 0
-            ),
-            "960×1280 · 30fps"
+            classifyCameraAuthorizationStatus(isAuthorized: false, isNotDetermined: false),
+            .denied
         )
 
+        // Local network permission detection (DNS policy denied -65570 vs ready vs active LAN)
+        XCTAssertTrue(isDnsPolicyDeniedErrorCode(-65570))
+        XCTAssertFalse(isDnsPolicyDeniedErrorCode(0))
+        XCTAssertFalse(isDnsPolicyDeniedErrorCode(-65537))
+
         XCTAssertEqual(
-            formatIosQueueText(activeCaptureMode: .standby, unackedFrames: 0, ramBufferBytes: 0),
-            "空闲 · 0 / 4 MB"
+            classifyLocalNetworkBrowserState(isWaitingPolicyDenied: true, isReady: false, hasLanConnection: false),
+            .denied
         )
         XCTAssertEqual(
-            formatIosQueueText(activeCaptureMode: .live, unackedFrames: 0, ramBufferBytes: 0),
-            "0 帧 · 0 / 4 MB"
+            classifyLocalNetworkBrowserState(isWaitingPolicyDenied: false, isReady: true, hasLanConnection: false),
+            .authorized
         )
         XCTAssertEqual(
-            formatIosQueueText(activeCaptureMode: .record, unackedFrames: 2, ramBufferBytes: 2 * 1024 * 1024),
-            "2 帧 · 2 / 16 MB"
+            classifyLocalNetworkBrowserState(isWaitingPolicyDenied: false, isReady: false, hasLanConnection: true),
+            .authorized
         )
+        XCTAssertEqual(
+            classifyLocalNetworkBrowserState(isWaitingPolicyDenied: false, isReady: false, hasLanConnection: false),
+            .pending
+        )
+
+        // Dual breathing LED state mapping & reconnect tap guard
+        XCTAssertEqual(resolveIosConnectionLedMode(phase: .idle, isUnpaired: true), .off)
+        XCTAssertEqual(resolveIosConnectionLedMode(phase: .idle, isUnpaired: false), .off)
+        XCTAssertEqual(resolveIosConnectionLedMode(phase: .connecting, isUnpaired: false), .amberFast)
+        XCTAssertEqual(resolveIosConnectionLedMode(phase: .reconnecting, isUnpaired: false), .amberFast)
+        XCTAssertEqual(resolveIosConnectionLedMode(phase: .connected, isUnpaired: false), .greenSlow)
+
+        XCTAssertEqual(resolveIosRunLedMode(captureMode: .standby), .off)
+        XCTAssertEqual(resolveIosRunLedMode(captureMode: .live), .greenSlow)
+        XCTAssertEqual(resolveIosRunLedMode(captureMode: .record), .redMid)
+
+        XCTAssertFalse(canIosTapReconnect(isPaired: false, isConnected: false))
+        XCTAssertFalse(canIosTapReconnect(isPaired: true, isConnected: true))
+        XCTAssertTrue(canIosTapReconnect(isPaired: true, isConnected: false))
+
         XCTAssertEqual(formatDeviceCodeDisplay(""), "")
         XCTAssertEqual(formatDeviceCodeDisplay("582910473621"), "5829 1047 3621")
         XCTAssertEqual(formatDeviceCodeDisplay("5829-1047-3621"), "5829 1047 3621")
