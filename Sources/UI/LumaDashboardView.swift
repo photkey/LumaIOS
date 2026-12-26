@@ -210,13 +210,15 @@ struct LumaDashboardView: View {
                     Text("设备码")
                         .font(.system(size: 12))
                         .foregroundStyle(LumaPalette.textCodeLabel)
+                        .fixedSize()
 
                     Text(hasCode ? controller.deviceCodeFormatted : "---- ---- ----")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 19, weight: .semibold))
                         .monospacedDigit()
-                        .tracking(0.5)
+                        .tracking(0.6)
                         .foregroundStyle(hasCode ? LumaPalette.textCodeValue : LumaPalette.textSubtle)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
 
                 Spacer(minLength: 8)
@@ -523,138 +525,143 @@ struct LumaDashboardView: View {
             isPortrait ? (9.0 / 16.0) : (16.0 / 9.0)
         }
 
-        return GeometryReader { geo in
-            let fullWidth = geo.size.width
-            let fullHeight = geo.size.height
-            let containerAspect = fullHeight > 0 ? (fullWidth / fullHeight) : 1.0
-            let fittedSize: CGSize = if targetAspect > containerAspect {
-                CGSize(width: fullWidth, height: fullWidth / targetAspect)
-            } else {
-                CGSize(width: fullHeight * targetAspect, height: fullHeight)
-            }
+        return ZStack(alignment: .top) {
+            // Layers 1-3: Full-bleed edge-to-edge camera preview, 22% scrim, sharp square & caption
+            GeometryReader { geo in
+                let fullWidth = geo.size.width
+                let fullHeight = geo.size.height
+                let containerAspect = fullHeight > 0 ? (fullWidth / fullHeight) : 1.0
+                let fittedSize: CGSize = if targetAspect > containerAspect {
+                    CGSize(width: fullWidth, height: fullWidth / targetAspect)
+                } else {
+                    CGSize(width: fullHeight * targetAspect, height: fullHeight)
+                }
 
-            let boxSide = min(fullWidth * 0.64, 244.0)
-            let boxTop = max(0, (fullHeight - boxSide) * 0.5 - 24.0)
-            let boxBottom = boxTop + boxSide
+                let boxSide = min(fullWidth * 0.64, 244.0)
+                let boxTop = max(0, (fullHeight - boxSide) * 0.5 - 24.0)
+                let boxBottom = boxTop + boxSide
 
-            ZStack(alignment: .top) {
-                Color.black
+                ZStack(alignment: .top) {
+                    Color.black
 
-                // Layer 1: Full-FOV aspect-fitted live alignment preview (zero crop, zero HUD)
-                Group {
-                    if let session = controller.previewSession {
-                        CameraPreviewRepresentable(
-                            session: session,
-                            rotation90: controller.activeRotation90,
-                            mirrorH: controller.activeMirrorH,
-                            pipelineRevision: controller.previewPipelineRevision
-                        )
-                    } else {
-                        Color.black
+                    // Layer 1: Full-FOV aspect-fitted live alignment preview (zero crop, zero HUD)
+                    Group {
+                        if let session = controller.previewSession {
+                            CameraPreviewRepresentable(
+                                session: session,
+                                rotation90: controller.activeRotation90,
+                                mirrorH: controller.activeMirrorH,
+                                pipelineRevision: controller.previewPipelineRevision
+                            )
+                        } else {
+                            Color.black
+                        }
                     }
-                }
-                .frame(width: fittedSize.width, height: fittedSize.height)
-                .position(x: fullWidth * 0.5, y: fullHeight * 0.5)
+                    .frame(width: fittedSize.width, height: fittedSize.height)
+                    .position(x: fullWidth * 0.5, y: fullHeight * 0.5)
 
-                // Layer 2: Ultra-light 22% outer dim scrim + sharp right-angle square frame
-                Canvas { ctx, size in
-                    let left = (size.width - boxSide) * 0.5
-                    let top = boxTop
-                    let right = left + boxSide
-                    let bottom = top + boxSide
+                    // Layer 2: Ultra-light 22% outer dim scrim + sharp right-angle square frame
+                    Canvas { ctx, size in
+                        let left = (size.width - boxSide) * 0.5
+                        let top = boxTop
+                        let right = left + boxSide
+                        let bottom = top + boxSide
 
-                    // 4 outer scrim rectangles
-                    ctx.fill(Path(CGRect(x: 0, y: 0, width: size.width, height: top)), with: .color(LumaPalette.scannerScrim))
-                    ctx.fill(
-                        Path(CGRect(x: 0, y: bottom, width: size.width, height: max(0, size.height - bottom))),
-                        with: .color(LumaPalette.scannerScrim)
-                    )
-                    ctx.fill(
-                        Path(CGRect(x: 0, y: top, width: max(0, left), height: boxSide)),
-                        with: .color(LumaPalette.scannerScrim)
-                    )
-                    ctx.fill(
-                        Path(CGRect(x: right, y: top, width: max(0, size.width - right), height: boxSide)),
-                        with: .color(LumaPalette.scannerScrim)
-                    )
+                        // 4 outer scrim rectangles
+                        ctx.fill(Path(CGRect(x: 0, y: 0, width: size.width, height: top)), with: .color(LumaPalette.scannerScrim))
+                        ctx.fill(
+                            Path(CGRect(x: 0, y: bottom, width: size.width, height: max(0, size.height - bottom))),
+                            with: .color(LumaPalette.scannerScrim)
+                        )
+                        ctx.fill(
+                            Path(CGRect(x: 0, y: top, width: max(0, left), height: boxSide)),
+                            with: .color(LumaPalette.scannerScrim)
+                        )
+                        ctx.fill(
+                            Path(CGRect(x: right, y: top, width: max(0, size.width - right), height: boxSide)),
+                            with: .color(LumaPalette.scannerScrim)
+                        )
 
-                    // Subtle 1pt square outline (sharp right angle)
-                    ctx.stroke(
-                        Path(CGRect(x: left, y: top, width: boxSide, height: boxSide)),
-                        with: .color(LumaPalette.scannerFrameLine),
-                        lineWidth: 1
-                    )
+                        // Subtle 1pt square outline (sharp right angle)
+                        ctx.stroke(
+                            Path(CGRect(x: left, y: top, width: boxSide, height: boxSide)),
+                            with: .color(LumaPalette.scannerFrameLine),
+                            lineWidth: 1
+                        )
 
-                    // 4 crisp emerald right-angle corner brackets (20pt arms, 2pt stroke)
-                    let arm: CGFloat = 20
-                    var corners = Path()
-                    // Top-left
-                    corners.move(to: CGPoint(x: left, y: top + arm))
-                    corners.addLine(to: CGPoint(x: left, y: top))
-                    corners.addLine(to: CGPoint(x: left + arm, y: top))
-                    // Top-right
-                    corners.move(to: CGPoint(x: right - arm, y: top))
-                    corners.addLine(to: CGPoint(x: right, y: top))
-                    corners.addLine(to: CGPoint(x: right, y: top + arm))
-                    // Bottom-left
-                    corners.move(to: CGPoint(x: left, y: bottom - arm))
-                    corners.addLine(to: CGPoint(x: left, y: bottom))
-                    corners.addLine(to: CGPoint(x: left + arm, y: bottom))
-                    // Bottom-right
-                    corners.move(to: CGPoint(x: right - arm, y: bottom))
-                    corners.addLine(to: CGPoint(x: right, y: bottom))
-                    corners.addLine(to: CGPoint(x: right, y: bottom - arm))
+                        // 4 crisp emerald right-angle corner brackets (20pt arms, 2pt stroke)
+                        let arm: CGFloat = 20
+                        var corners = Path()
+                        // Top-left
+                        corners.move(to: CGPoint(x: left, y: top + arm))
+                        corners.addLine(to: CGPoint(x: left, y: top))
+                        corners.addLine(to: CGPoint(x: left + arm, y: top))
+                        // Top-right
+                        corners.move(to: CGPoint(x: right - arm, y: top))
+                        corners.addLine(to: CGPoint(x: right, y: top))
+                        corners.addLine(to: CGPoint(x: right, y: top + arm))
+                        // Bottom-left
+                        corners.move(to: CGPoint(x: left, y: bottom - arm))
+                        corners.addLine(to: CGPoint(x: left, y: bottom))
+                        corners.addLine(to: CGPoint(x: left + arm, y: bottom))
+                        // Bottom-right
+                        corners.move(to: CGPoint(x: right - arm, y: bottom))
+                        corners.addLine(to: CGPoint(x: right, y: bottom))
+                        corners.addLine(to: CGPoint(x: right, y: bottom - arm))
 
-                    ctx.stroke(
-                        corners,
-                        with: .color(LumaPalette.scannerCorner),
-                        style: StrokeStyle(lineWidth: 2, lineCap: .square, lineJoin: .miter)
-                    )
-                }
-                .allowsHitTesting(false)
-
-                // Layer 3: Centered caption 22pt below square cutout
-                Text("请对准二维码")
-                    .font(.system(size: 13))
-                    .tracking(0.25)
-                    .foregroundStyle(LumaPalette.scannerHintText)
-                    .shadow(color: Color.black.opacity(0.85), radius: 3, x: 0, y: 1)
-                    .offset(y: boxBottom + 22)
+                        ctx.stroke(
+                            corners,
+                            with: .color(LumaPalette.scannerCorner),
+                            style: StrokeStyle(lineWidth: 2, lineCap: .square, lineJoin: .miter)
+                        )
+                    }
                     .allowsHitTesting(false)
 
-                // Layer 4: Safe-area top bar (back button + stealth pure-icon lens switcher)
-                HStack {
-                    Button {
-                        controller.closeAlignmentPreview()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.86))
-                            .frame(width: 36, height: 36)
-                            .background(LumaPalette.scannerBtnBg)
-                            .clipShape(Circle())
-                            .overlay(
-                                Circle()
-                                    .stroke(LumaPalette.scannerBtnBorder, lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    if controller.availableLenses.count > 1 {
-                        stealthLensMenuButton
-                    }
+                    // Layer 3: Centered caption 22pt below square cutout
+                    Text("请对准二维码")
+                        .font(.system(size: 13))
+                        .tracking(0.25)
+                        .foregroundStyle(LumaPalette.scannerHintText)
+                        .shadow(color: Color.black.opacity(0.85), radius: 3, x: 0, y: 1)
+                        .offset(y: boxBottom + 22)
+                        .allowsHitTesting(false)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, max(geo.safeAreaInsets.top, 12) + 8)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    controller.resetAlignmentTimer()
+                }
             }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                controller.resetAlignmentTimer()
+            .ignoresSafeArea()
+
+            // Layer 4: Safe-area top bar (strictly below status bar / Dynamic Island; 36pt circles with 44pt hit targets)
+            HStack {
+                Button {
+                    controller.closeAlignmentPreview()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.86))
+                        .frame(width: 36, height: 36)
+                        .background(LumaPalette.scannerBtnBg)
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle()
+                                .stroke(LumaPalette.scannerBtnBorder, lineWidth: 1)
+                        )
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if controller.availableLenses.count > 1 {
+                    stealthLensMenuButton
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 28)
         }
-        .ignoresSafeArea()
     }
 
     private var stealthLensMenuButton: some View {
@@ -672,7 +679,7 @@ struct LumaDashboardView: View {
             }
         } label: {
             Image(systemName: "camera.rotate")
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(LumaPalette.scannerStealthIcon)
                 .frame(width: 36, height: 36)
                 .background(LumaPalette.scannerStealthBg)
@@ -681,12 +688,9 @@ struct LumaDashboardView: View {
                     Circle()
                         .stroke(LumaPalette.scannerStealthBorder, lineWidth: 1)
                 )
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
-        .simultaneousGesture(
-            TapGesture().onEnded {
-                controller.resetAlignmentTimer()
-            }
-        )
     }
 
     // MARK: - Bind Confirmation Modal
