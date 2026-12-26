@@ -213,7 +213,7 @@ struct LumaDashboardView: View {
                         .fixedSize()
 
                     Text(hasCode ? controller.deviceCodeFormatted : "---- ---- ----")
-                        .font(.system(size: 19, weight: .semibold))
+                        .font(.system(size: 17, weight: .regular))
                         .monospacedDigit()
                         .tracking(0.6)
                         .foregroundStyle(hasCode ? LumaPalette.textCodeValue : LumaPalette.textSubtle)
@@ -827,7 +827,7 @@ private struct BreathingLedView: View {
             .frame(width: 18, height: 18)
         } else {
             let spec = ledSpec(for: mode)
-            TimelineView(.animation) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                 let elapsed = context.date.timeIntervalSinceReferenceDate + (stagger ? 0.9 : 0.0)
                 let norm = (elapsed.truncatingRemainder(dividingBy: spec.period) + spec.period)
                     .truncatingRemainder(dividingBy: spec.period) / spec.period

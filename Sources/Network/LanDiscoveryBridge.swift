@@ -162,8 +162,6 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             if self.shouldBrowseLan {
                 self.stopBonjourBrowser()
                 self.startBonjourBrowser()
-            } else if !self.hasLanPath && self.lastReportedLocalNetState != .authorized {
-                self.reportLocalNetworkPermission(.pending)
             }
         }
     }

@@ -54,7 +54,6 @@ final class LumaController {
     var isBlackoutActive: Bool = false
 
     @ObservationIgnored private var boundHostId: String = ""
-    @ObservationIgnored private var pathKind: LinkPathKind = .disconnected
     @ObservationIgnored private var hostRequestedMode: CaptureMode = .standby
     @ObservationIgnored private var epoch: UInt32 = 1
     @ObservationIgnored private var postStopDraining: Bool = false
@@ -375,7 +374,6 @@ final class LumaController {
         postStopDraining = false
         connState = .unpaired
         boundHostId = ""
-        pathKind = .disconnected
         hostRequestedMode = .standby
         lanBridge?.updateLinkState(connected: false, pathKind: .disconnected)
         alignmentTimerTask?.cancel()
@@ -478,12 +476,8 @@ final class LumaController {
             connState = state
             boundHostId = transition.boundHostId
             isPaired = transition.isPaired
-            pathKind = path
             hostRequestedMode = transition.nextRequestedMode
             lanBridge?.updateLinkState(connected: state == .connected, pathKind: path)
-            if state == .connected && path == .lan {
-                localNetworkStatus = .authorized
-            }
             if transition.clearNormalStatusMessage && !statusMessage.contains("存储空间不足") {
                 statusMessage = ""
             }
@@ -759,26 +753,13 @@ final class LumaController {
                 self.memoryPressureResetTask?.cancel()
                 self.memoryPressureResetTask = nil
                 self.client?.setMemoryPressure(underPressure: false)
+                let prevAuth = self.cameraAuthStatus
                 self.refreshCameraPermissionStatus()
-                self.captureEngine?.recoverIfNeeded()
+                let newlyAuthorized = (prevAuth != .authorized && self.cameraAuthStatus == .authorized)
+                self.captureEngine?.recoverIfNeeded(forceCapabilityRefresh: newlyAuthorized)
                 self.lanBridge?.recheckLocalNetworkIfNeeded()
                 self.refreshLocalHealthMetrics()
                 self.syncDrainMonitorLoop()
-            }
-        }
-
-        let activeToken = center.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let prevAuth = self.cameraAuthStatus
-                self.refreshCameraPermissionStatus()
-                if prevAuth != .authorized && self.cameraAuthStatus == .authorized {
-                    self.captureEngine?.recoverIfNeeded(forceCapabilityRefresh: true)
-                }
             }
         }
 
@@ -839,7 +820,6 @@ final class LumaController {
             memToken,
             bgToken,
             fgToken,
-            activeToken,
             resignToken,
             routeToken,
             thermalToken,
