@@ -87,6 +87,7 @@ enum LumaPalette {
 
 struct LumaDashboardView: View {
     let controller: LumaController
+    @State private var lensMenuExpanded = false
 
     private var isRecording: Bool {
         controller.activeCaptureMode == .record
@@ -138,6 +139,11 @@ struct LumaDashboardView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: showScanner) { _, active in
+            if !active {
+                lensMenuExpanded = false
+            }
+        }
     }
 
     // MARK: - Main Pure-OLED Dashboard
@@ -633,9 +639,21 @@ struct LumaDashboardView: View {
             }
             .ignoresSafeArea()
 
+            // Layer 3.5: Tap-outside dismiss catcher when lens popover is open
+            if lensMenuExpanded {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        lensMenuExpanded = false
+                        controller.resetAlignmentTimer()
+                    }
+            }
+
             // Layer 4: Safe-area top bar (strictly below status bar / Dynamic Island; 36pt circles with 44pt hit targets)
             HStack {
                 Button {
+                    lensMenuExpanded = false
                     controller.closeAlignmentPreview()
                 } label: {
                     Image(systemName: "chevron.left")
@@ -661,22 +679,23 @@ struct LumaDashboardView: View {
             }
             .padding(.horizontal, 12)
             .padding(.top, 28)
+
+            // Layer 5: Compact text-hugging lens selector anchored below the top-right switch button
+            if lensMenuExpanded && controller.availableLenses.count > 1 {
+                HStack {
+                    Spacer()
+                    stealthLensMenuPopover
+                }
+                .padding(.trailing, 16)
+                .padding(.top, 74)
+            }
         }
     }
 
     private var stealthLensMenuButton: some View {
-        Menu {
-            ForEach(controller.availableLenses, id: \.lensId) { lens in
-                Button {
-                    controller.selectLocalLens(lensId: lens.lensId)
-                } label: {
-                    if lens.lensId == controller.activeLensId {
-                        Label(lens.label, systemImage: "checkmark")
-                    } else {
-                        Text(lens.label)
-                    }
-                }
-            }
+        Button {
+            controller.resetAlignmentTimer()
+            lensMenuExpanded.toggle()
         } label: {
             Image(systemName: "camera.rotate")
                 .font(.system(size: 18, weight: .medium))
@@ -691,7 +710,50 @@ struct LumaDashboardView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
-        .menuOrder(.fixed)
+        .buttonStyle(.plain)
+    }
+
+    private var stealthLensMenuPopover: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(controller.availableLenses, id: \.lensId) { lens in
+                let selected = lens.lensId == controller.activeLensId
+                Button {
+                    lensMenuExpanded = false
+                    controller.resetAlignmentTimer()
+                    controller.selectLocalLens(lensId: lens.lensId)
+                } label: {
+                    HStack(spacing: 0) {
+                        Text(lens.label)
+                            .font(.system(size: 14, weight: selected ? .medium : .regular))
+                            .foregroundStyle(selected ? LumaPalette.textPrimary : LumaPalette.textMuted)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 10)
+
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(LumaPalette.accentIndigo)
+                            .frame(width: 13, height: 13)
+                            .opacity(selected ? 1 : 0)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 10)
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 4)
+        .fixedSize(horizontal: true, vertical: false)
+        .background(LumaPalette.bgModal.opacity(0.96))
+        .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusModal, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: LumaPalette.radiusModal, style: .continuous)
+                .stroke(LumaPalette.borderModal, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.45), radius: 12, x: 0, y: 6)
     }
 
     // MARK: - Bind Confirmation Modal
