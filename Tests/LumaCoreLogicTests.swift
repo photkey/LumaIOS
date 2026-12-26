@@ -573,48 +573,101 @@ final class LumaCoreLogicTests: XCTestCase {
     }
 
     func testSortAndDisambiguatePhysicalCamerasAndLocalLensSwitchPlan() {
+        // 1 front + 4 back + 1 external -> 前置 at top, unprefixed rear types below, 外接 at bottom.
         let labeled = sortAndDisambiguatePhysicalCameras([
             PhysicalCameraDescriptor(
                 uniqueId: "front-wide", position: .front, lensKind: .wide,
-                minimumFocusDistanceMm: 0, localizedName: "Front Camera"
+                minimumFocusDistanceMm: 0
             ),
             PhysicalCameraDescriptor(
                 uniqueId: "back-tele-b", position: .back, lensKind: .telephoto,
-                minimumFocusDistanceMm: 400, localizedName: "Back Telephoto 5x"
+                minimumFocusDistanceMm: 400
             ),
             PhysicalCameraDescriptor(
                 uniqueId: "back-ultra", position: .back, lensKind: .ultraWide,
-                minimumFocusDistanceMm: 20, localizedName: "Back Ultra Wide"
+                minimumFocusDistanceMm: 20
             ),
             PhysicalCameraDescriptor(
                 uniqueId: "back-wide", position: .back, lensKind: .wide,
-                minimumFocusDistanceMm: 150, localizedName: "Back Wide"
+                minimumFocusDistanceMm: 150
             ),
             // Duplicate uniqueID must be deduplicated cleanly.
             PhysicalCameraDescriptor(
                 uniqueId: "front-wide", position: .front, lensKind: .wide,
-                minimumFocusDistanceMm: 0, localizedName: "Front Camera Duplicate"
+                minimumFocusDistanceMm: 0
             ),
             PhysicalCameraDescriptor(
                 uniqueId: "back-tele-a", position: .back, lensKind: .telephoto,
-                minimumFocusDistanceMm: 300, localizedName: "Back Telephoto 2x"
+                minimumFocusDistanceMm: 300
             ),
             PhysicalCameraDescriptor(
                 uniqueId: "usb-cam", position: .other, lensKind: .other,
-                minimumFocusDistanceMm: 0, localizedName: "USB Capture"
+                minimumFocusDistanceMm: 0
             ),
         ])
 
         XCTAssertEqual(
             labeled,
             [
-                LabeledPhysicalCamera(uniqueId: "back-wide", label: "后置广角", position: .back, lensKind: .wide),
-                LabeledPhysicalCamera(uniqueId: "back-ultra", label: "后置超广角 (微距)", position: .back, lensKind: .ultraWide),
-                LabeledPhysicalCamera(uniqueId: "back-tele-b", label: "后置长焦 1", position: .back, lensKind: .telephoto),
-                LabeledPhysicalCamera(uniqueId: "back-tele-a", label: "后置长焦 2", position: .back, lensKind: .telephoto),
-                LabeledPhysicalCamera(uniqueId: "front-wide", label: "前置广角", position: .front, lensKind: .wide),
-                LabeledPhysicalCamera(uniqueId: "usb-cam", label: "USB Capture", position: .other, lensKind: .other),
+                LabeledPhysicalCamera(uniqueId: "front-wide", label: "前置", position: .front, lensKind: .wide),
+                LabeledPhysicalCamera(uniqueId: "back-wide", label: "广角", position: .back, lensKind: .wide),
+                LabeledPhysicalCamera(uniqueId: "back-ultra", label: "超广角 (微距)", position: .back, lensKind: .ultraWide),
+                LabeledPhysicalCamera(uniqueId: "back-tele-b", label: "长焦 1", position: .back, lensKind: .telephoto),
+                LabeledPhysicalCamera(uniqueId: "back-tele-a", label: "长焦 2", position: .back, lensKind: .telephoto),
+                LabeledPhysicalCamera(uniqueId: "usb-cam", label: "外接", position: .other, lensKind: .other),
             ]
+        )
+
+        // 1 front + 1 back -> strictly 前置 / 后置 (even if ultra-wide macro were sole back lens).
+        XCTAssertEqual(
+            sortAndDisambiguatePhysicalCameras([
+                PhysicalCameraDescriptor(uniqueId: "back-only", position: .back, lensKind: .ultraWide, minimumFocusDistanceMm: 20),
+                PhysicalCameraDescriptor(uniqueId: "front-only", position: .front, lensKind: .wide, minimumFocusDistanceMm: 0),
+            ]).map { "\($0.uniqueId):\($0.label)" },
+            ["front-only:前置", "back-only:后置"]
+        )
+
+        // 2 front + 1 back -> unprefixed front types above single 后置.
+        XCTAssertEqual(
+            sortAndDisambiguatePhysicalCameras([
+                PhysicalCameraDescriptor(uniqueId: "back-wide", position: .back, lensKind: .wide, minimumFocusDistanceMm: 150),
+                PhysicalCameraDescriptor(uniqueId: "front-uw", position: .front, lensKind: .ultraWide, minimumFocusDistanceMm: 0),
+                PhysicalCameraDescriptor(uniqueId: "front-wide", position: .front, lensKind: .wide, minimumFocusDistanceMm: 0),
+            ]).map { "\($0.uniqueId):\($0.label)" },
+            ["front-wide:广角", "front-uw:超广角", "back-wide:后置"]
+        )
+
+        // 2 front + 3 back + 2 external -> both front & back keep 前置/后置 prefix; external numbered 外接 1 / 外接 2.
+        XCTAssertEqual(
+            sortAndDisambiguatePhysicalCameras([
+                PhysicalCameraDescriptor(uniqueId: "ext-1", position: .other, lensKind: .other, minimumFocusDistanceMm: 0),
+                PhysicalCameraDescriptor(uniqueId: "back-tele", position: .back, lensKind: .telephoto, minimumFocusDistanceMm: 400),
+                PhysicalCameraDescriptor(uniqueId: "front-uw", position: .front, lensKind: .ultraWide, minimumFocusDistanceMm: 0),
+                PhysicalCameraDescriptor(uniqueId: "back-uw", position: .back, lensKind: .ultraWide, minimumFocusDistanceMm: 25),
+                PhysicalCameraDescriptor(uniqueId: "back-wide", position: .back, lensKind: .wide, minimumFocusDistanceMm: 150),
+                PhysicalCameraDescriptor(uniqueId: "front-wide", position: .front, lensKind: .wide, minimumFocusDistanceMm: 0),
+                PhysicalCameraDescriptor(uniqueId: "ext-2", position: .other, lensKind: .other, minimumFocusDistanceMm: 0),
+            ]).map { "\($0.uniqueId):\($0.label)" },
+            [
+                "front-wide:前置广角",
+                "front-uw:前置超广角",
+                "back-wide:后置广角",
+                "back-uw:后置超广角 (微距)",
+                "back-tele:后置长焦",
+                "ext-1:外接 1",
+                "ext-2:外接 2",
+            ]
+        )
+
+        // Post-filter single-pass labeling: filtering out unusable rear lens before labeling yields 后置.
+        let ordered = orderPhysicalCameras([
+            PhysicalCameraDescriptor(uniqueId: "back-wide", position: .back, lensKind: .wide, minimumFocusDistanceMm: 150),
+            PhysicalCameraDescriptor(uniqueId: "back-uw", position: .back, lensKind: .ultraWide, minimumFocusDistanceMm: 20),
+            PhysicalCameraDescriptor(uniqueId: "front-wide", position: .front, lensKind: .wide, minimumFocusDistanceMm: 0),
+        ])
+        XCTAssertEqual(
+            labelOrderedPhysicalCameras(ordered.filter { $0.uniqueId != "back-uw" }).map { "\($0.uniqueId):\($0.label)" },
+            ["front-wide:前置", "back-wide:后置"]
         )
 
         let liveOpts = [

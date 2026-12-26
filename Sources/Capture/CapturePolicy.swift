@@ -8,8 +8,8 @@ enum CaptureMode: UInt8, Sendable {
 }
 
 enum CameraPositionKind: Int, Equatable, Sendable {
-    case back = 0
-    case front = 1
+    case front = 0
+    case back = 1
     case other = 2
 }
 
@@ -25,7 +25,6 @@ struct PhysicalCameraDescriptor: Equatable, Sendable {
     let position: CameraPositionKind
     let lensKind: CameraLensKind
     let minimumFocusDistanceMm: Int
-    let localizedName: String
 }
 
 struct LabeledPhysicalCamera: Equatable, Sendable {
@@ -35,47 +34,50 @@ struct LabeledPhysicalCamera: Equatable, Sendable {
     let lensKind: CameraLensKind
 }
 
-func formatPhysicalCameraBaseLabel(
+private func formatSimplifiedPhysicalCameraBaseLabel(
     position: CameraPositionKind,
     lensKind: CameraLensKind,
     minimumFocusDistanceMm: Int,
-    localizedName: String
+    sideCount: Int,
+    includeSidePrefix: Bool
 ) -> String {
+    if sideCount <= 1 {
+        switch position {
+        case .front: return "前置"
+        case .back: return "后置"
+        case .other: return "外接"
+        }
+    }
     let prefix: String
     switch position {
-    case .back: prefix = "后置"
-    case .front: prefix = "前置"
-    case .other: prefix = ""
+    case .front: prefix = includeSidePrefix ? "前置" : ""
+    case .back: prefix = includeSidePrefix ? "后置" : ""
+    case .other: prefix = "外接"
     }
 
     switch lensKind {
     case .wide:
-        return prefix.isEmpty ? "广角镜头" : "\(prefix)广角"
+        return "\(prefix)广角"
     case .ultraWide:
         let macro = isMacroCapableUltraWide(minimumFocusDistanceMm: minimumFocusDistanceMm)
-        let base = prefix.isEmpty ? "超广角镜头" : "\(prefix)超广角"
-        return macro ? "\(base) (微距)" : base
+        return macro ? "\(prefix)超广角 (微距)" : "\(prefix)超广角"
     case .telephoto:
-        return prefix.isEmpty ? "长焦镜头" : "\(prefix)长焦"
+        return "\(prefix)长焦"
     case .other:
-        let trimmed = localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            return prefix.isEmpty ? trimmed : "\(prefix) \(trimmed)"
-        }
-        return prefix.isEmpty ? "外接镜头" : "\(prefix)镜头"
+        return position == .other ? "外接" : "\(prefix)副摄"
     }
 }
 
-func sortAndDisambiguatePhysicalCameras(
+func orderPhysicalCameras(
     _ descriptors: [PhysicalCameraDescriptor]
-) -> [LabeledPhysicalCamera] {
+) -> [PhysicalCameraDescriptor] {
     var seenIds: Set<String> = []
     var deduplicated: [PhysicalCameraDescriptor] = []
     for desc in descriptors where seenIds.insert(desc.uniqueId).inserted {
         deduplicated.append(desc)
     }
 
-    let sorted = deduplicated.enumerated().sorted { lhs, rhs in
+    return deduplicated.enumerated().sorted { lhs, rhs in
         if lhs.element.position.rawValue != rhs.element.position.rawValue {
             return lhs.element.position.rawValue < rhs.element.position.rawValue
         }
@@ -84,13 +86,28 @@ func sortAndDisambiguatePhysicalCameras(
         }
         return lhs.offset < rhs.offset
     }.map(\.element)
+}
 
-    let baseLabels = sorted.map { desc in
-        formatPhysicalCameraBaseLabel(
+func labelOrderedPhysicalCameras(
+    _ ordered: [PhysicalCameraDescriptor]
+) -> [LabeledPhysicalCamera] {
+    guard !ordered.isEmpty else { return [] }
+
+    var countByPos: [CameraPositionKind: Int] = [:]
+    for desc in ordered {
+        countByPos[desc.position, default: 0] += 1
+    }
+    let frontCount = countByPos[.front] ?? 0
+    let backCount = countByPos[.back] ?? 0
+    let includeSidePrefix = frontCount >= 2 && backCount >= 2
+
+    let baseLabels = ordered.map { desc in
+        formatSimplifiedPhysicalCameraBaseLabel(
             position: desc.position,
             lensKind: desc.lensKind,
             minimumFocusDistanceMm: desc.minimumFocusDistanceMm,
-            localizedName: desc.localizedName
+            sideCount: countByPos[desc.position] ?? 1,
+            includeSidePrefix: includeSidePrefix
         )
     }
 
@@ -100,7 +117,7 @@ func sortAndDisambiguatePhysicalCameras(
     }
 
     var seenCounts: [String: Int] = [:]
-    return zip(sorted, baseLabels).map { desc, baseLabel in
+    return zip(ordered, baseLabels).map { desc, baseLabel in
         let count = totalCounts[baseLabel] ?? 0
         let finalLabel: String
         if count > 1 {
@@ -117,6 +134,12 @@ func sortAndDisambiguatePhysicalCameras(
             lensKind: desc.lensKind
         )
     }
+}
+
+func sortAndDisambiguatePhysicalCameras(
+    _ descriptors: [PhysicalCameraDescriptor]
+) -> [LabeledPhysicalCamera] {
+    labelOrderedPhysicalCameras(orderPhysicalCameras(descriptors))
 }
 
 /// Computes the portrait upright quarter-turn rotation (`0..3`) for a physical camera whose newly

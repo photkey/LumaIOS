@@ -79,9 +79,22 @@ extension CaptureEngine {
 
     struct DiscoveredPhysicalCamera {
         let device: AVCaptureDevice
-        let label: String
-        let position: CameraPositionKind
-        let lensKind: CameraLensKind
+        let descriptor: PhysicalCameraDescriptor
+    }
+
+    private struct ProbedLensHardware {
+        let minZoomX100: Int32
+        let maxZoomX100: Int32
+        let defZoomX100: Int32
+        let minEv: Int32
+        let maxEv: Int32
+        let defEv: Int32
+        let manualSensorSupported: Bool
+        let minExpNs: Int64
+        let maxExpNs: Int64
+        let minIso: Int32
+        let maxIso: Int32
+        let maxFocusDistanceMillidiopters: Int32
     }
 
     private static func mapPositionKind(_ position: AVCaptureDevice.Position) -> CameraPositionKind {
@@ -101,9 +114,9 @@ extension CaptureEngine {
         }
     }
 
-    /// Discovers every independent physical video camera across all positions (back, front, and
+    /// Discovers every independent physical video camera across all positions (front, back, and
     /// external UVC), excluding virtual multi-camera / TrueDepth IR composites so every selectable
-    /// physical lens appears once with canonical ordering (`back -> front -> other`).
+    /// physical lens appears once with canonical ordering (`front -> back -> other`).
     static func discoverPhysicalCameras() -> [DiscoveredPhysicalCamera] {
         let rawDevices = AVCaptureDevice.DiscoverySession(
             deviceTypes: [
@@ -125,19 +138,16 @@ extension CaptureEngine {
                     uniqueId: device.uniqueID,
                     position: mapPositionKind(device.position),
                     lensKind: mapLensKind(device.deviceType),
-                    minimumFocusDistanceMm: device.minimumFocusDistance,
-                    localizedName: device.localizedName
+                    minimumFocusDistanceMm: device.minimumFocusDistance
                 )
             )
         }
 
-        return sortAndDisambiguatePhysicalCameras(descriptors).compactMap { labeled in
-            guard let device = byId[labeled.uniqueId] else { return nil }
+        return orderPhysicalCameras(descriptors).compactMap { desc in
+            guard let device = byId[desc.uniqueId] else { return nil }
             return DiscoveredPhysicalCamera(
                 device: device,
-                label: labeled.label,
-                position: labeled.position,
-                lensKind: labeled.lensKind
+                descriptor: desc
             )
         }
     }
@@ -257,13 +267,12 @@ extension CaptureEngine {
     ) -> (capabilities: DeviceCapabilities, defaultPrimaryLensId: String) {
         let discovered = discoverPhysicalCameras()
 
-        var lenses: [LensCapability] = []
+        var probedHardwareById: [String: ProbedLensHardware] = [:]
         var liveProfiles: [MediaProfile] = []
         var recordProfiles: [MediaProfile] = []
 
         for entry in discovered {
             let device = entry.device
-            let label = entry.label
 
             var minExpNs = Self.safeDurationNs(device.activeFormat.minExposureDuration, fallback: 100_000)
             var maxExpNs = Self.safeDurationNs(device.activeFormat.maxExposureDuration, fallback: 33_333_333)
@@ -308,25 +317,20 @@ extension CaptureEngine {
             let clampedMinIso = max(10, minIso)
             let clampedMaxIso = max(clampedMinIso, max(100, maxIso))
 
-            let lensCap = LensCapability(
-                lensId: device.uniqueID,
-                label: label,
-                minZoomRatioX100: minZoomX100,
-                maxZoomRatioX100: maxZoomX100,
-                defaultZoomRatioX100: defZoomX100,
-                minExposureCompensation: minEv,
-                maxExposureCompensation: maxEv,
-                defaultExposureCompensation: defEv,
-                antibandingModes: [.auto, .hz50, .hz60, .off],
-                defaultAntibandingMode: .hz50,
+            probedHardwareById[device.uniqueID] = ProbedLensHardware(
+                minZoomX100: minZoomX100,
+                maxZoomX100: maxZoomX100,
+                defZoomX100: defZoomX100,
+                minEv: minEv,
+                maxEv: maxEv,
+                defEv: defEv,
                 manualSensorSupported: device.isExposureModeSupported(.custom),
-                minExposureTimeNs: clampedMinExpNs,
-                maxExposureTimeNs: clampedMaxExpNs,
-                minSensitivityIso: clampedMinIso,
-                maxSensitivityIso: clampedMaxIso,
+                minExpNs: clampedMinExpNs,
+                maxExpNs: clampedMaxExpNs,
+                minIso: clampedMinIso,
+                maxIso: clampedMaxIso,
                 maxFocusDistanceMillidiopters: device.isLockingFocusWithCustomLensPositionSupported ? 10_000 : 0
             )
-            lenses.append(lensCap)
 
             var sensorW: Int32 = 0
             var sensorH: Int32 = 0
@@ -479,24 +483,53 @@ extension CaptureEngine {
             recordProfiles.append(contentsOf: lensRecord)
         }
 
-        let discoveredById = Dictionary(uniqueKeysWithValues: discovered.map { ($0.device.uniqueID, $0) })
         let usableLensIds = Set(
-            lenses.map(\.lensId).filter { lensId in
+            discovered.map(\.device.uniqueID).filter { lensId in
                 liveProfiles.contains { $0.lensId == lensId }
                     && recordProfiles.contains { $0.lensId == lensId }
             }
         )
-        let preferredBackWideId = discovered.first {
-            $0.position == .back && $0.lensKind == .wide && usableLensIds.contains($0.device.uniqueID)
-        }?.device.uniqueID
-            ?? discovered.first { $0.position == .back && $0.lensKind == .wide }?.device.uniqueID
+        let visibleEntries = usableLensIds.isEmpty
+            ? discovered
+            : discovered.filter { usableLensIds.contains($0.device.uniqueID) }
+        if !usableLensIds.isEmpty {
+            liveProfiles.removeAll { !usableLensIds.contains($0.lensId) }
+            recordProfiles.removeAll { !usableLensIds.contains($0.lensId) }
+        }
 
-        let rankPool = lenses.filter { usableLensIds.isEmpty || usableLensIds.contains($0.lensId) }
-        let lensRankInputs = rankPool.map { lens in
+        let labeledLenses = labelOrderedPhysicalCameras(visibleEntries.map(\.descriptor))
+        let lenses: [LensCapability] = labeledLenses.compactMap { labeled in
+            guard let hw = probedHardwareById[labeled.uniqueId] else { return nil }
+            return LensCapability(
+                lensId: labeled.uniqueId,
+                label: labeled.label,
+                minZoomRatioX100: hw.minZoomX100,
+                maxZoomRatioX100: hw.maxZoomX100,
+                defaultZoomRatioX100: hw.defZoomX100,
+                minExposureCompensation: hw.minEv,
+                maxExposureCompensation: hw.maxEv,
+                defaultExposureCompensation: hw.defEv,
+                antibandingModes: [.auto, .hz50, .hz60, .off],
+                defaultAntibandingMode: .hz50,
+                manualSensorSupported: hw.manualSensorSupported,
+                minExposureTimeNs: hw.minExpNs,
+                maxExposureTimeNs: hw.maxExpNs,
+                minSensitivityIso: hw.minIso,
+                maxSensitivityIso: hw.maxIso,
+                maxFocusDistanceMillidiopters: hw.maxFocusDistanceMillidiopters
+            )
+        }
+
+        let discoveredById = Dictionary(uniqueKeysWithValues: visibleEntries.map { ($0.device.uniqueID, $0) })
+        let preferredBackWideId = visibleEntries.first {
+            $0.descriptor.position == .back && $0.descriptor.lensKind == .wide
+        }?.device.uniqueID
+
+        let lensRankInputs = lenses.map { lens in
             let meta = discoveredById[lens.lensId]
             return LensCandidateRankInput(
                 lensId: lens.lensId,
-                isBackFacing: meta?.position == .back,
+                isBackFacing: meta?.descriptor.position == .back,
                 isPreferredWide: lens.lensId == preferredBackWideId,
                 bestRecordProfile: recordProfiles.first { $0.lensId == lens.lensId }?.priorityKey
             )

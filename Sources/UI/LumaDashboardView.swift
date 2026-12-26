@@ -691,6 +691,7 @@ struct LumaDashboardView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
+        .menuOrder(.fixed)
     }
 
     // MARK: - Bind Confirmation Modal
