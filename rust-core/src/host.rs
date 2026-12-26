@@ -750,6 +750,14 @@ pub struct LumaHost {
 
 impl Drop for LumaHost {
     fn drop(&mut self) {
+        // Close all active QUIC connections BEFORE cancelling session tokens so in-flight
+        // RecvStream drops never transmit STOP_SENDING frames.
+        if let Ok(peers) = self.shared.peers.lock() {
+            for p in peers.values() {
+                p.alive.store(false, Ordering::Release);
+                p.conn.close(0u32.into(), b"host_dropped");
+            }
+        }
         self.shared.shutdown.cancel();
         let _ = self.shared.ingest_tx.try_send(HostIngestCmd::Shutdown);
     }
@@ -821,6 +829,7 @@ impl LumaHost {
         let store = Arc::new(UnifiedSessionStore::new(&config.session_id, 1));
         let shutdown = CancellationToken::new();
 
+        let preloaded_by_caller = config.initial_paired_store.is_some();
         let paired_outcome = if let Some(preloaded) = config.initial_paired_store.take() {
             preloaded
         } else if let Some(ref p) = config.paired_db_path {
@@ -829,7 +838,9 @@ impl LumaHost {
             PairedStoreLoadOutcome::Loaded(HashMap::new())
         };
         let paired_readonly = paired_outcome.is_readonly();
-        let paired_alert = paired_outcome.to_alert();
+        let paired_alert = (!preloaded_by_caller)
+            .then(|| paired_outcome.to_alert())
+            .flatten();
         let initial_paired = match paired_outcome {
             PairedStoreLoadOutcome::Loaded(map) => map,
             _ => HashMap::new(),
@@ -1475,8 +1486,8 @@ impl LumaHost {
             let conn = peer.conn.clone();
             self.shared.rt_handle.spawn(async move {
                 tokio::time::sleep(UNPAIR_FORCE_CLOSE_TIMEOUT).await;
-                shutdown.cancel();
                 conn.close(401u32.into(), b"unpaired");
+                shutdown.cancel();
             });
             self.shared.emit(NetHostEvent::DeviceDisconnected {
                 device_id: device_id.to_string(),
@@ -1552,16 +1563,15 @@ impl LumaHost {
     }
 
     pub async fn shutdown(&self) {
-        self.shared.shutdown.cancel();
-
         {
             let mut peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             for (_, p) in peers.drain() {
                 p.alive.store(false, Ordering::Release);
-                p.shutdown.cancel();
                 p.conn.close(0u32.into(), b"host_shutdown");
+                p.shutdown.cancel();
             }
         }
+        self.shared.shutdown.cancel();
 
         let worker_tasks: Vec<tokio::task::JoinHandle<()>> = {
             let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1636,12 +1646,7 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
     let remote_id = conn.remote_id();
 
     let (mut ctrl_recv, status, peer_ver, early_media) =
-        tokio::time::timeout(Duration::from_secs(6), accept_host_ctrl_uni(&conn))
-            .await
-            .map_err(|_| {
-                conn.close(1u32.into(), b"ctrl_accept_timeout");
-                "host control stream timeout".to_string()
-            })??;
+        accept_host_ctrl_uni(&conn, Duration::from_secs(6)).await?;
 
     if status != CtrlStreamStatus::Ok {
         conn.close(1u32.into(), b"unexpected_ctrl_status");
@@ -1694,16 +1699,30 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
                 return Err("untrusted mobile Hello".into());
             };
 
-            let mut ctrl_send = open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await?;
+            let mut ctrl_send = match open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await {
+                Ok(s) => s,
+                Err(e) => {
+                    conn.close(1u32.into(), b"hello_ack_open_err");
+                    drop(ctrl_recv);
+                    drop(early_media);
+                    return Err(e);
+                }
+            };
             let policy = shared.full_transport_policy_snapshot();
-            write_ctrl_msg(
+            if let Err(e) = write_ctrl_msg(
                 &mut ctrl_send,
                 &HostMsg::HelloAck {
                     host_utc_us: host_timeline_us(),
                     policy,
                 },
             )
-            .await?;
+            .await
+            {
+                conn.close(1u32.into(), b"hello_ack_write_err");
+                drop(ctrl_recv);
+                drop(early_media);
+                return Err(e);
+            }
 
             shared.record_conn_addr_hints(&conn);
             run_active_peer_session(
@@ -1953,11 +1972,15 @@ async fn run_active_peer_session(
             let mut drain_set: JoinSet<()> = JoinSet::new();
             let mut backfill_set: JoinSet<()> = JoinSet::new();
             let mut prelude_check = tokio::time::interval(Duration::from_secs(1));
+            let mut next_accept_seq: u64 = 0;
 
             for (kind, mut uni) in early_media {
+                let seq = next_accept_seq;
+                next_accept_seq = next_accept_seq.wrapping_add(1);
                 match kind {
                     UNI_STREAM_LIVE_FRAME => {
                         live_streams.push_back(LiveUniReader {
+                            accept_seq: seq,
                             stream: uni,
                             buf: Vec::with_capacity(4096),
                         });
@@ -2007,7 +2030,7 @@ async fn run_active_peer_session(
                                     .await;
                                 }
                             }
-                            UniDemuxEvent::LiveClassified(uni) => {
+                            UniDemuxEvent::LiveClassified(accept_seq, uni) => {
                                 while drain_set.try_join_next().is_some() {}
                                 if live_streams.len() >= MAX_PENDING_LIVE_UNI_STREAMS {
                                     if drain_set.len() >= MAX_DRAINING_LIVE_UNI_STREAMS {
@@ -2030,10 +2053,25 @@ async fn run_active_peer_session(
                                         });
                                     }
                                 }
-                                live_streams.push_back(LiveUniReader {
+                                let reader = LiveUniReader {
+                                    accept_seq,
                                     stream: uni,
                                     buf: Vec::with_capacity(4096),
-                                });
+                                };
+                                // Preserve strict accept_seq FIFO order even when a later stream's
+                                // 1-byte prelude arrives before an earlier stream's prelude.
+                                if live_streams
+                                    .back()
+                                    .is_none_or(|b| b.accept_seq <= accept_seq)
+                                {
+                                    live_streams.push_back(reader);
+                                } else {
+                                    let pos = live_streams
+                                        .iter()
+                                        .position(|item| item.accept_seq > accept_seq)
+                                        .unwrap_or(live_streams.len());
+                                    live_streams.insert(pos, reader);
+                                }
                             }
                             UniDemuxEvent::Backfill(mut uni) => {
                                 let s2 = Arc::clone(&s);
@@ -2068,7 +2106,10 @@ async fn run_active_peer_session(
                     Some(_) = drain_set.join_next(), if !drain_set.is_empty() => {}
                     res = c.accept_uni(), if unclassified.len() < MAX_PRELUDE_INFLIGHT => match res {
                         Ok(uni) => {
+                            let seq = next_accept_seq;
+                            next_accept_seq = next_accept_seq.wrapping_add(1);
                             unclassified.push_back(UnclassifiedUni {
+                                accept_seq: seq,
                                 stream: uni,
                                 accepted_at: Instant::now(),
                             });
@@ -2088,7 +2129,9 @@ async fn run_active_peer_session(
                     Some(_) = backfill_set.join_next(), if !backfill_set.is_empty() => {}
                 }
             }
-            // Ensure connection is closed before dropping any unclassified or live RecvStreams.
+            // Idempotently close the connection BEFORE dropping any unclassified/live/backfill
+            // RecvStreams so teardown strictly emits zero STOP_SENDING.
+            c.close(0u32.into(), b"media_demux_ended");
             drop(unclassified);
             drop(live_streams);
             drain_set.abort_all();
@@ -2155,17 +2198,19 @@ async fn run_active_peer_session(
 }
 
 struct UnclassifiedUni {
+    accept_seq: u64,
     stream: RecvStream,
     accepted_at: Instant,
 }
 
 struct LiveUniReader {
+    accept_seq: u64,
     stream: RecvStream,
     buf: Vec<u8>,
 }
 
 enum UniDemuxEvent {
-    LiveClassified(RecvStream),
+    LiveClassified(u64, RecvStream),
     LiveFrame(Vec<u8>),
     Backfill(RecvStream),
     ProtocolViolation {
@@ -2182,8 +2227,8 @@ async fn poll_uni_demux(
         return std::future::pending().await;
     }
     std::future::poll_fn(|cx| {
-        // 1. Classify newly accepted streams in strict FIFO arrival order (0x03 immediately
-        //    routes to isolated backfill_set; 0x02 enters live_streams preserving frame order).
+        // 1. Classify newly accepted streams without head-of-line blocking 0x03 backfill;
+        //    0x02 live streams carry their monotonic accept_seq so live_streams keeps strict FIFO order.
         let mut uidx = 0usize;
         while uidx < unclassified.len() {
             let mut kind_byte = [0u8; 1];
@@ -2202,7 +2247,10 @@ async fn poll_uni_demux(
                             return Poll::Ready(UniDemuxEvent::Backfill(item.stream));
                         }
                         UNI_STREAM_LIVE_FRAME => {
-                            return Poll::Ready(UniDemuxEvent::LiveClassified(item.stream));
+                            return Poll::Ready(UniDemuxEvent::LiveClassified(
+                                item.accept_seq,
+                                item.stream,
+                            ));
                         }
                         _ => {
                             return Poll::Ready(UniDemuxEvent::ProtocolViolation {

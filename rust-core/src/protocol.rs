@@ -156,7 +156,7 @@ pub async fn drain_uni_to_fin_bounded(
 
 /// Accepts the `UNI_STREAM_CONTROL` unidirectional QUIC stream on `conn` where no media uni
 /// streams are permitted (mobile side and unpaired bind handshake). Closes the connection on
-/// unexpected stream kinds without emitting `STOP_SENDING`.
+/// unexpected stream kinds or header errors without emitting `STOP_SENDING`.
 pub async fn accept_ctrl_uni(
     conn: &iroh::endpoint::Connection,
 ) -> Result<(iroh::endpoint::RecvStream, CtrlStreamStatus, u16), String> {
@@ -169,12 +169,20 @@ pub async fn accept_ctrl_uni(
         match uni.read_exact(&mut kind).await {
             Ok(()) if kind[0] == UNI_STREAM_CONTROL => {
                 let mut tail = [0u8; CTRL_STREAM_HEADER_LEN - 1];
-                uni.read_exact(&mut tail)
-                    .await
-                    .map_err(|e| format!("read ctrl stream header: {e}"))?;
+                if let Err(e) = uni.read_exact(&mut tail).await {
+                    conn.close(2u32.into(), b"ctrl_header_read_err");
+                    drop(uni);
+                    return Err(format!("read ctrl stream header: {e}"));
+                }
                 let hdr = [UNI_STREAM_CONTROL, tail[0], tail[1], tail[2]];
-                let (status, peer_ver) = decode_ctrl_stream_header(&hdr)?;
-                return Ok((uni, status, peer_ver));
+                match decode_ctrl_stream_header(&hdr) {
+                    Ok((status, peer_ver)) => return Ok((uni, status, peer_ver)),
+                    Err(e) => {
+                        conn.close(2u32.into(), b"ctrl_header_invalid");
+                        drop(uni);
+                        return Err(e);
+                    }
+                }
             }
             Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => continue,
             Ok(()) => {
@@ -185,16 +193,23 @@ pub async fn accept_ctrl_uni(
                     "unexpected uni stream kind {bad_kind:#04x} while awaiting control stream"
                 ));
             }
-            Err(e) => return Err(format!("read uni prelude: {e}")),
+            Err(e) => {
+                conn.close(2u32.into(), b"ctrl_prelude_read_err");
+                drop(uni);
+                return Err(format!("read uni prelude: {e}"));
+            }
         }
     }
 }
 
-/// Host-side control stream acceptor preserving any valid early `0x02`/`0x03` media streams
-/// arriving concurrently with the control handshake (zero `STOP_SENDING`, zero early-stream loss).
+/// Host-side control stream acceptor with built-in timeout, preserving any valid early `0x02`/`0x03`
+/// media streams arriving concurrently with the control handshake. Guarantees `conn.close(...)`
+/// executes BEFORE dropping any buffered `early_media` or partial `RecvStream` on timeout/error
+/// so the receiver strictly emits zero `STOP_SENDING`.
 #[cfg(feature = "host")]
 pub async fn accept_host_ctrl_uni(
     conn: &iroh::endpoint::Connection,
+    timeout: std::time::Duration,
 ) -> Result<
     (
         iroh::endpoint::RecvStream,
@@ -205,46 +220,70 @@ pub async fn accept_host_ctrl_uni(
     String,
 > {
     const MAX_EARLY_HOST_MEDIA_UNI: usize = 32;
-    let mut early_media = Vec::new();
-    loop {
-        let mut uni = conn
-            .accept_uni()
-            .await
-            .map_err(|e| format!("accept_uni host ctrl: {e}"))?;
-        let mut kind = [0u8; 1];
-        match uni.read_exact(&mut kind).await {
-            Ok(()) if kind[0] == UNI_STREAM_CONTROL => {
-                let mut tail = [0u8; CTRL_STREAM_HEADER_LEN - 1];
-                uni.read_exact(&mut tail)
-                    .await
-                    .map_err(|e| format!("read host ctrl stream header: {e}"))?;
-                let hdr = [UNI_STREAM_CONTROL, tail[0], tail[1], tail[2]];
-                let (status, peer_ver) = decode_ctrl_stream_header(&hdr)?;
-                return Ok((uni, status, peer_ver, early_media));
-            }
-            Ok(()) if kind[0] == UNI_STREAM_LIVE_FRAME || kind[0] == UNI_STREAM_BACKFILL => {
-                if early_media.len() >= MAX_EARLY_HOST_MEDIA_UNI {
-                    conn.close(2u32.into(), b"too_many_early_uni_streams");
-                    drop(uni);
-                    drop(early_media);
-                    return Err("too many early media streams before control header".to_string());
+    let mut early_media: Vec<(u8, iroh::endpoint::RecvStream)> = Vec::new();
+    let res = tokio::time::timeout(timeout, async {
+        loop {
+            let mut uni = conn
+                .accept_uni()
+                .await
+                .map_err(|e| format!("accept_uni host ctrl: {e}"))?;
+            let mut kind = [0u8; 1];
+            match uni.read_exact(&mut kind).await {
+                Ok(()) if kind[0] == UNI_STREAM_CONTROL => {
+                    let mut tail = [0u8; CTRL_STREAM_HEADER_LEN - 1];
+                    if let Err(e) = uni.read_exact(&mut tail).await {
+                        conn.close(2u32.into(), b"host_ctrl_header_err");
+                        drop(uni);
+                        return Err(format!("read host ctrl stream header: {e}"));
+                    }
+                    let hdr = [UNI_STREAM_CONTROL, tail[0], tail[1], tail[2]];
+                    match decode_ctrl_stream_header(&hdr) {
+                        Ok((status, peer_ver)) => return Ok((uni, status, peer_ver)),
+                        Err(e) => {
+                            conn.close(2u32.into(), b"host_ctrl_header_invalid");
+                            drop(uni);
+                            return Err(e);
+                        }
+                    }
                 }
-                early_media.push((kind[0], uni));
+                Ok(()) if kind[0] == UNI_STREAM_LIVE_FRAME || kind[0] == UNI_STREAM_BACKFILL => {
+                    if early_media.len() >= MAX_EARLY_HOST_MEDIA_UNI {
+                        conn.close(2u32.into(), b"too_many_early_uni_streams");
+                        drop(uni);
+                        return Err(
+                            "too many early media streams before control header".to_string(),
+                        );
+                    }
+                    early_media.push((kind[0], uni));
+                }
+                Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => continue,
+                Ok(()) => {
+                    let bad_kind = kind[0];
+                    conn.close(2u32.into(), b"invalid_uni_prelude");
+                    drop(uni);
+                    return Err(format!("invalid host uni prelude {bad_kind:#04x}"));
+                }
+                Err(e) => {
+                    conn.close(2u32.into(), b"host_ctrl_prelude_err");
+                    drop(uni);
+                    return Err(format!("read host uni prelude: {e}"));
+                }
             }
-            Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => continue,
-            Ok(()) => {
-                let bad_kind = kind[0];
-                conn.close(2u32.into(), b"invalid_uni_prelude");
-                drop(uni);
-                drop(early_media);
-                return Err(format!("invalid host uni prelude {bad_kind:#04x}"));
-            }
-            Err(e) => {
-                conn.close(2u32.into(), b"host_ctrl_prelude_err");
-                drop(uni);
-                drop(early_media);
-                return Err(format!("read host uni prelude: {e}"));
-            }
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok((uni, status, peer_ver))) => Ok((uni, status, peer_ver, early_media)),
+        Ok(Err(e)) => {
+            conn.close(2u32.into(), b"host_ctrl_accept_err");
+            drop(early_media);
+            Err(e)
+        }
+        Err(_) => {
+            conn.close(1u32.into(), b"ctrl_accept_timeout");
+            drop(early_media);
+            Err("host control stream timeout".to_string())
         }
     }
 }
