@@ -66,7 +66,6 @@ final class LumaController {
     @ObservationIgnored private var currentCapabilities: DeviceCapabilities?
 
     @ObservationIgnored private var drainMonitorTask: Task<Void, Never>?
-    @ObservationIgnored private var alignmentTimerTask: Task<Void, Never>?
     @ObservationIgnored private var bindCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
     @ObservationIgnored private var memoryPressureResetTask: Task<Void, Never>?
@@ -185,8 +184,6 @@ final class LumaController {
         isStarted = false
         drainMonitorTask?.cancel()
         drainMonitorTask = nil
-        alignmentTimerTask?.cancel()
-        alignmentTimerTask = nil
         bindCountdownTask?.cancel()
         bindCountdownTask = nil
         copiedResetTask?.cancel()
@@ -311,32 +308,18 @@ final class LumaController {
             return
         }
         isAlignmentPreviewActive = true
-        resetAlignmentTimer()
         syncEffectiveCapturePipeline()
     }
 
     func closeAlignmentPreview() {
-        alignmentTimerTask?.cancel()
-        alignmentTimerTask = nil
         if isAlignmentPreviewActive {
             isAlignmentPreviewActive = false
             syncEffectiveCapturePipeline()
         }
     }
 
-    func resetAlignmentTimer() {
-        alignmentTimerTask?.cancel()
-        guard isAlignmentPreviewActive else { return }
-        alignmentTimerTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(30))
-            guard !Task.isCancelled else { return }
-            self?.closeAlignmentPreview()
-        }
-    }
-
     func selectLocalLens(lensId: String) {
         guard activeCaptureMode != .record else { return }
-        resetAlignmentTimer()
         captureEngine?.selectLocalLens(lensId: lensId)
     }
 
@@ -376,8 +359,6 @@ final class LumaController {
         boundHostId = ""
         hostRequestedMode = .standby
         lanBridge?.updateLinkState(connected: false, pathKind: .disconnected)
-        alignmentTimerTask?.cancel()
-        alignmentTimerTask = nil
         isAlignmentPreviewActive = false
         statusMessage = ""
         captureEngine?.invalidateClientTrack()

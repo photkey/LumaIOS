@@ -36,6 +36,7 @@ targets:
       - path: Sources/Capture/ExposureMath.swift
       - path: Sources/Codec/HevcCsd.swift
       - path: Sources/Network/SocketAddressFormatter.swift
+      - path: Sources/UI/ScannerInteractionPolicy.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.luma.app.tests

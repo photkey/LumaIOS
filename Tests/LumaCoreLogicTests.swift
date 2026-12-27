@@ -1230,4 +1230,103 @@ final class LumaCoreLogicTests: XCTestCase {
             .fallbackContinuousAutoFocus
         )
     }
+
+    func testResolveScannerPreviewAspect() {
+        XCTAssertEqual(
+            resolveScannerPreviewAspect(displayWidth: 1080, displayHeight: 1440, rotation90: 1),
+            0.75,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            resolveScannerPreviewAspect(displayWidth: 1920, displayHeight: 1080, rotation90: 0),
+            16.0 / 9.0,
+            accuracy: 1e-6
+        )
+        // Clamps extreme ratios to [0.35, 2.8]
+        XCTAssertEqual(
+            resolveScannerPreviewAspect(displayWidth: 100, displayHeight: 1000, rotation90: 1),
+            0.35,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            resolveScannerPreviewAspect(displayWidth: 4000, displayHeight: 500, rotation90: 0),
+            2.8,
+            accuracy: 1e-6
+        )
+        // Fallback when display dimensions are not yet resolved
+        XCTAssertEqual(
+            resolveScannerPreviewAspect(displayWidth: 0, displayHeight: 0, rotation90: 1),
+            9.0 / 16.0,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            resolveScannerPreviewAspect(displayWidth: 0, displayHeight: 0, rotation90: 3),
+            9.0 / 16.0,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            resolveScannerPreviewAspect(displayWidth: 0, displayHeight: 0, rotation90: 0),
+            16.0 / 9.0,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            resolveScannerPreviewAspect(displayWidth: 0, displayHeight: 0, rotation90: 2),
+            16.0 / 9.0,
+            accuracy: 1e-6
+        )
+    }
+
+    func testComputeScannerViewfinderLayout() {
+        let pro = computeScannerViewfinderLayout(containerSize: CGSize(width: 393, height: 852))
+        XCTAssertEqual(pro.boxRect.width, 244.0, accuracy: 1e-6)
+        XCTAssertEqual(pro.boxRect.height, 244.0, accuracy: 1e-6)
+        XCTAssertEqual(pro.boxRect.minX, (393.0 - 244.0) * 0.5, accuracy: 1e-6)
+        XCTAssertEqual(pro.boxRect.minY, (852.0 - 244.0) * 0.5 - 24.0, accuracy: 1e-6)
+        XCTAssertEqual(pro.cornerArmLength, 20.0, accuracy: 1e-6)
+        XCTAssertEqual(pro.captionTopY, pro.boxRect.maxY + 22.0, accuracy: 1e-6)
+
+        // Narrower width scales down below 244pt cap (375 * 0.64 = 240)
+        let compact = computeScannerViewfinderLayout(containerSize: CGSize(width: 375, height: 667))
+        XCTAssertEqual(compact.boxRect.width, 240.0, accuracy: 1e-6)
+        XCTAssertEqual(compact.cornerArmLength, 20.0, accuracy: 1e-6)
+
+        // Degenerate zero size stays finite and non-negative
+        let zero = computeScannerViewfinderLayout(containerSize: .zero)
+        XCTAssertEqual(zero.boxRect, .zero)
+        XCTAssertEqual(zero.cornerArmLength, 0.0, accuracy: 1e-6)
+    }
+
+    func testShouldTriggerScannerEdgeSwipeBack() {
+        // Left-edge steady drag succeeds (including sub-pixel negative startX on curved glass)
+        XCTAssertTrue(shouldTriggerScannerEdgeSwipeBack(
+            startX: 10, translationWidth: 64, translationHeight: 12, predictedEndWidth: 70
+        ))
+        XCTAssertTrue(shouldTriggerScannerEdgeSwipeBack(
+            startX: -2, translationWidth: 80, translationHeight: -10, predictedEndWidth: 90
+        ))
+        // Left-edge quick flick succeeds
+        XCTAssertTrue(shouldTriggerScannerEdgeSwipeBack(
+            startX: 36, translationWidth: 32, translationHeight: 5, predictedEndWidth: 110
+        ))
+        // Short tap / jitter rejected
+        XCTAssertFalse(shouldTriggerScannerEdgeSwipeBack(
+            startX: 12, translationWidth: 20, translationHeight: 0, predictedEndWidth: 40
+        ))
+        // Starting past the 36pt left edge rejected (prevents accidental mid-screen exits)
+        XCTAssertFalse(shouldTriggerScannerEdgeSwipeBack(
+            startX: 36.1, translationWidth: 120, translationHeight: 0, predictedEndWidth: 180
+        ))
+        // Vertical or diagonal drag rejected
+        XCTAssertFalse(shouldTriggerScannerEdgeSwipeBack(
+            startX: 8, translationWidth: 70, translationHeight: 50, predictedEndWidth: 120
+        ))
+        // Leftward drag rejected
+        XCTAssertFalse(shouldTriggerScannerEdgeSwipeBack(
+            startX: 10, translationWidth: -80, translationHeight: 0, predictedEndWidth: -120
+        ))
+        // Non-finite inputs rejected safely
+        XCTAssertFalse(shouldTriggerScannerEdgeSwipeBack(
+            startX: .nan, translationWidth: 80, translationHeight: 0, predictedEndWidth: 120
+        ))
+    }
 }

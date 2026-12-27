@@ -1,7 +1,5 @@
-import AVFoundation
 import LumaCore
 import SwiftUI
-import UIKit
 
 enum LumaPalette {
     // Pure OLED Void (Proposal B)
@@ -87,7 +85,6 @@ enum LumaPalette {
 
 struct LumaDashboardView: View {
     let controller: LumaController
-    @State private var lensMenuExpanded = false
 
     private var isRecording: Bool {
         controller.activeCaptureMode == .record
@@ -129,7 +126,7 @@ struct LumaDashboardView: View {
             LumaPalette.bgRoot.ignoresSafeArea()
 
             if showScanner {
-                qrScannerOverlay
+                QrScannerView(controller: controller)
             } else {
                 mainDashboardContent
             }
@@ -139,11 +136,6 @@ struct LumaDashboardView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onChange(of: showScanner) { _, active in
-            if !active {
-                lensMenuExpanded = false
-            }
-        }
     }
 
     // MARK: - Main Pure-OLED Dashboard
@@ -521,241 +513,6 @@ struct LumaDashboardView: View {
         .padding(.bottom, 14)
     }
 
-    // MARK: - Immersive Full-Screen Disguised QR Scanner Overlay
-
-    private var qrScannerOverlay: some View {
-        let isPortrait = (controller.activeRotation90 % 2) == 1
-        let targetAspect: CGFloat = if controller.activeDisplayWidth > 0 && controller.activeDisplayHeight > 0 {
-            min(2.8, max(0.35, CGFloat(controller.activeDisplayWidth) / CGFloat(controller.activeDisplayHeight)))
-        } else {
-            isPortrait ? (9.0 / 16.0) : (16.0 / 9.0)
-        }
-
-        return ZStack(alignment: .top) {
-            // Layers 1-3: Full-bleed edge-to-edge camera preview, 22% scrim, sharp square & caption
-            GeometryReader { geo in
-                let fullWidth = geo.size.width
-                let fullHeight = geo.size.height
-                let containerAspect = fullHeight > 0 ? (fullWidth / fullHeight) : 1.0
-                let fittedSize: CGSize = if targetAspect > containerAspect {
-                    CGSize(width: fullWidth, height: fullWidth / targetAspect)
-                } else {
-                    CGSize(width: fullHeight * targetAspect, height: fullHeight)
-                }
-
-                let boxSide = min(fullWidth * 0.64, 244.0)
-                let boxTop = max(0, (fullHeight - boxSide) * 0.5 - 24.0)
-                let boxBottom = boxTop + boxSide
-
-                ZStack(alignment: .top) {
-                    Color.black
-
-                    // Layer 1: Full-FOV aspect-fitted live alignment preview (zero crop, zero HUD)
-                    Group {
-                        if let session = controller.previewSession {
-                            CameraPreviewRepresentable(
-                                session: session,
-                                rotation90: controller.activeRotation90,
-                                mirrorH: controller.activeMirrorH,
-                                pipelineRevision: controller.previewPipelineRevision
-                            )
-                        } else {
-                            Color.black
-                        }
-                    }
-                    .frame(width: fittedSize.width, height: fittedSize.height)
-                    .position(x: fullWidth * 0.5, y: fullHeight * 0.5)
-
-                    // Layer 2: Ultra-light 22% outer dim scrim + sharp right-angle square frame
-                    Canvas { ctx, size in
-                        let left = (size.width - boxSide) * 0.5
-                        let top = boxTop
-                        let right = left + boxSide
-                        let bottom = top + boxSide
-
-                        // 4 outer scrim rectangles
-                        ctx.fill(Path(CGRect(x: 0, y: 0, width: size.width, height: top)), with: .color(LumaPalette.scannerScrim))
-                        ctx.fill(
-                            Path(CGRect(x: 0, y: bottom, width: size.width, height: max(0, size.height - bottom))),
-                            with: .color(LumaPalette.scannerScrim)
-                        )
-                        ctx.fill(
-                            Path(CGRect(x: 0, y: top, width: max(0, left), height: boxSide)),
-                            with: .color(LumaPalette.scannerScrim)
-                        )
-                        ctx.fill(
-                            Path(CGRect(x: right, y: top, width: max(0, size.width - right), height: boxSide)),
-                            with: .color(LumaPalette.scannerScrim)
-                        )
-
-                        // Subtle 1pt square outline (sharp right angle)
-                        ctx.stroke(
-                            Path(CGRect(x: left, y: top, width: boxSide, height: boxSide)),
-                            with: .color(LumaPalette.scannerFrameLine),
-                            lineWidth: 1
-                        )
-
-                        // 4 crisp emerald right-angle corner brackets (20pt arms, 2pt stroke)
-                        let arm: CGFloat = 20
-                        var corners = Path()
-                        // Top-left
-                        corners.move(to: CGPoint(x: left, y: top + arm))
-                        corners.addLine(to: CGPoint(x: left, y: top))
-                        corners.addLine(to: CGPoint(x: left + arm, y: top))
-                        // Top-right
-                        corners.move(to: CGPoint(x: right - arm, y: top))
-                        corners.addLine(to: CGPoint(x: right, y: top))
-                        corners.addLine(to: CGPoint(x: right, y: top + arm))
-                        // Bottom-left
-                        corners.move(to: CGPoint(x: left, y: bottom - arm))
-                        corners.addLine(to: CGPoint(x: left, y: bottom))
-                        corners.addLine(to: CGPoint(x: left + arm, y: bottom))
-                        // Bottom-right
-                        corners.move(to: CGPoint(x: right - arm, y: bottom))
-                        corners.addLine(to: CGPoint(x: right, y: bottom))
-                        corners.addLine(to: CGPoint(x: right, y: bottom - arm))
-
-                        ctx.stroke(
-                            corners,
-                            with: .color(LumaPalette.scannerCorner),
-                            style: StrokeStyle(lineWidth: 2, lineCap: .square, lineJoin: .miter)
-                        )
-                    }
-                    .allowsHitTesting(false)
-
-                    // Layer 3: Centered caption 22pt below square cutout
-                    Text("请对准二维码")
-                        .font(.system(size: 13))
-                        .tracking(0.25)
-                        .foregroundStyle(LumaPalette.scannerHintText)
-                        .shadow(color: Color.black.opacity(0.85), radius: 3, x: 0, y: 1)
-                        .offset(y: boxBottom + 22)
-                        .allowsHitTesting(false)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    controller.resetAlignmentTimer()
-                }
-            }
-            .ignoresSafeArea()
-
-            // Layer 3.5: Tap-outside dismiss catcher when lens popover is open
-            if lensMenuExpanded {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        lensMenuExpanded = false
-                        controller.resetAlignmentTimer()
-                    }
-            }
-
-            // Layer 4: Safe-area top bar (strictly below status bar / Dynamic Island; 36pt circles with 44pt hit targets)
-            HStack {
-                Button {
-                    lensMenuExpanded = false
-                    controller.closeAlignmentPreview()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.86))
-                        .frame(width: 36, height: 36)
-                        .background(LumaPalette.scannerBtnBg)
-                        .clipShape(Circle())
-                        .overlay(
-                            Circle()
-                                .stroke(LumaPalette.scannerBtnBorder, lineWidth: 1)
-                        )
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                if controller.availableLenses.count > 1 {
-                    stealthLensMenuButton
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 28)
-
-            // Layer 5: Compact text-hugging lens selector anchored below the top-right switch button
-            if lensMenuExpanded && controller.availableLenses.count > 1 {
-                HStack {
-                    Spacer()
-                    stealthLensMenuPopover
-                }
-                .padding(.trailing, 16)
-                .padding(.top, 74)
-            }
-        }
-    }
-
-    private var stealthLensMenuButton: some View {
-        Button {
-            controller.resetAlignmentTimer()
-            lensMenuExpanded.toggle()
-        } label: {
-            Image(systemName: "camera.rotate")
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(LumaPalette.scannerStealthIcon)
-                .frame(width: 36, height: 36)
-                .background(LumaPalette.scannerStealthBg)
-                .clipShape(Circle())
-                .overlay(
-                    Circle()
-                        .stroke(LumaPalette.scannerStealthBorder, lineWidth: 1)
-                )
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var stealthLensMenuPopover: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(controller.availableLenses, id: \.lensId) { lens in
-                let selected = lens.lensId == controller.activeLensId
-                Button {
-                    lensMenuExpanded = false
-                    controller.resetAlignmentTimer()
-                    controller.selectLocalLens(lensId: lens.lensId)
-                } label: {
-                    HStack(spacing: 0) {
-                        Text(lens.label)
-                            .font(.system(size: 14, weight: selected ? .medium : .regular))
-                            .foregroundStyle(selected ? LumaPalette.textPrimary : LumaPalette.textMuted)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 10)
-
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(LumaPalette.accentIndigo)
-                            .frame(width: 13, height: 13)
-                            .opacity(selected ? 1 : 0)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 12)
-                    .padding(.trailing, 10)
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.vertical, 4)
-        .fixedSize(horizontal: true, vertical: false)
-        .background(LumaPalette.bgModal.opacity(0.96))
-        .clipShape(RoundedRectangle(cornerRadius: LumaPalette.radiusModal, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: LumaPalette.radiusModal, style: .continuous)
-                .stroke(LumaPalette.borderModal, lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.45), radius: 12, x: 0, y: 6)
-    }
-
     // MARK: - Bind Confirmation Modal
 
     private func bindConfirmOverlay(_ req: PendingBindRequestUi) -> some View {
@@ -995,117 +752,6 @@ private struct BreathingLedView: View {
                 maxHaloScale: 1.26,
                 minCoreAlpha: 0.72
             )
-        }
-    }
-}
-
-// MARK: - Zero-Blackout Camera Preview Bridge
-
-struct CameraPreviewRepresentable: UIViewRepresentable {
-    let session: AVCaptureSession
-    let rotation90: Int
-    let mirrorH: Bool
-    let pipelineRevision: UInt64
-
-    func makeUIView(context: Context) -> PreviewLayerHostView {
-        let view = PreviewLayerHostView()
-        view.setSession(session)
-        view.previewLayer.videoGravity = .resizeAspect
-        view.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
-        return view
-    }
-
-    func updateUIView(_ uiView: PreviewLayerHostView, context: Context) {
-        let _ = pipelineRevision
-        uiView.setSession(session)
-        uiView.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
-    }
-
-    static func dismantleUIView(_ uiView: PreviewLayerHostView, coordinator: ()) {
-        uiView.setSession(nil)
-    }
-}
-
-final class PreviewLayerHostView: UIView {
-    private var desiredRotation90: Int = 1
-    private var desiredMirrorH: Bool = false
-    private nonisolated(unsafe) var startRunningToken: NSObjectProtocol?
-    private var connectionObservation: NSKeyValueObservation?
-
-    deinit {
-        if let token = startRunningToken {
-            NotificationCenter.default.removeObserver(token)
-        }
-    }
-
-    override class var layerClass: AnyClass {
-        AVCaptureVideoPreviewLayer.self
-    }
-
-    var previewLayer: AVCaptureVideoPreviewLayer {
-        layer as! AVCaptureVideoPreviewLayer
-    }
-
-    func setSession(_ session: AVCaptureSession?) {
-        let sessionChanged = (previewLayer.session !== session)
-        if sessionChanged {
-            previewLayer.session = session
-        }
-
-        guard let session else {
-            connectionObservation?.invalidate()
-            connectionObservation = nil
-            if let token = startRunningToken {
-                NotificationCenter.default.removeObserver(token)
-                startRunningToken = nil
-            }
-            return
-        }
-
-        if connectionObservation == nil {
-            connectionObservation = previewLayer.observe(\.connection, options: []) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    self?.syncConnectionOrientation()
-                }
-            }
-        }
-
-        if sessionChanged || startRunningToken == nil {
-            if let token = startRunningToken {
-                NotificationCenter.default.removeObserver(token)
-            }
-            startRunningToken = NotificationCenter.default.addObserver(
-                forName: AVCaptureSession.didStartRunningNotification,
-                object: session,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.syncConnectionOrientation()
-                }
-            }
-        }
-    }
-
-    func applyOrientation(rotation90: Int, mirrorH: Bool) {
-        desiredRotation90 = ((rotation90 % 4) + 4) % 4
-        desiredMirrorH = mirrorH
-        syncConnectionOrientation()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        syncConnectionOrientation()
-    }
-
-    private func syncConnectionOrientation() {
-        guard let conn = previewLayer.connection else { return }
-        let angle = CGFloat(desiredRotation90 * 90)
-        if conn.isVideoRotationAngleSupported(angle) {
-            conn.videoRotationAngle = angle
-        }
-        if conn.isVideoMirroringSupported {
-            conn.automaticallyAdjustsVideoMirroring = false
-            conn.isVideoMirrored = desiredMirrorH
         }
     }
 }
