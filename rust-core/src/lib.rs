@@ -587,8 +587,11 @@ mod tests {
                 .expect("append frame");
         }
 
-        assert_eq!(store.tempfile_bytes(device_id), 10 * 32 * 1024);
+        // 10 * 32KB = 320KB with 128KB RAM cap: newest 4 frames (128KB) stay purely in RAM,
+        // oldest 6 frames (192KB) lazily spill to tempfile.
+        assert_eq!(store.tempfile_bytes(device_id), 6 * 32 * 1024);
         assert!(store.hot_ram_bytes() <= 128 * 1024);
+        assert_eq!(store.hot_ram_bytes(), 4 * 32 * 1024);
 
         let f0_len = store
             .with_encoded_frame(device_id, 0, |pkt| {
@@ -607,7 +610,8 @@ mod tests {
             .expect("archive_and_hot_swap_to_mmap");
         assert_eq!(mp4_filename, "cam-1.mp4");
         assert!(archived_bytes > 0);
-        assert_eq!(store.hot_ram_bytes(), 0);
+        assert!(store.hot_ram_bytes() <= 128 * 1024);
+        assert_eq!(store.hot_ram_bytes(), 4 * 32 * 1024);
         assert_eq!(store.tempfile_bytes(device_id), 0);
         assert!(store.is_mmap_backed(device_id));
         assert!(out_dir.join(&mp4_filename).is_file());

@@ -278,6 +278,7 @@ struct HostShared {
     device_consumers: RwLock<HashMap<String, (bool, bool)>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
     live_frame_sink: RwLock<Option<Arc<dyn LiveFrameSink>>>,
+    last_progress_emit: Mutex<HashMap<(u32, String), Instant>>,
     ingest_tx: mpsc::Sender<HostIngestCmd>,
     event_tx: broadcast::Sender<NetHostEvent>,
     extra_event_tx: Option<mpsc::Sender<NetHostEvent>>,
@@ -299,6 +300,59 @@ impl HostShared {
             }
         } else if self.event_tx.receiver_count() > 0 {
             let _ = self.event_tx.send(ev);
+        }
+    }
+
+    fn emit_ingest_progress(
+        &self,
+        store: &UnifiedSessionStore,
+        epoch: u32,
+        device_id: &str,
+        progress: TrackDrainProgress,
+        is_backfill: bool,
+        ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
+    ) {
+        let complete = progress.track_finished
+            && progress
+                .expected_total_frames
+                .is_some_and(|exp| progress.contiguous_frames >= exp);
+        let now = Instant::now();
+        let key = (epoch, device_id.to_string());
+        let due = {
+            let mut map = self
+                .last_progress_emit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let should_emit = complete
+                || progress.total_received_frames == 1
+                || map
+                    .get(&key)
+                    .is_none_or(|prev| now.saturating_duration_since(*prev) >= ARCHIVE_WATERMARK_INTERVAL);
+            if should_emit {
+                map.insert(key, now);
+            }
+            should_emit
+        };
+        if complete {
+            let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
+                epoch,
+                contiguous_frames: progress.contiguous_frames,
+                complete: true,
+            });
+        } else if is_backfill && due {
+            let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
+                epoch,
+                contiguous_frames: progress.contiguous_frames,
+                complete: false,
+            });
+        }
+        if due {
+            self.emit(NetHostEvent::SessionWriteAdvanced {
+                session_id: store.session_id().to_string(),
+                epoch,
+                device_id: device_id.to_string(),
+                progress,
+            });
         }
     }
 
@@ -870,6 +924,7 @@ impl LumaHost {
             device_consumers: RwLock::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             live_frame_sink: RwLock::new(None),
+            last_progress_emit: Mutex::new(HashMap::new()),
             ingest_tx,
             event_tx,
             extra_event_tx,
@@ -2397,7 +2452,7 @@ async fn dispatch_live_frame_bytes(
     let Ok(spec) = hdr.track_spec() else {
         return;
     };
-    let mut annexb = Some(Bytes::from(raw_frame).slice(LTP_FRAME_HEADER_LEN..));
+    let payload_bytes = Bytes::from(raw_frame).slice(LTP_FRAME_HEADER_LEN..);
     let active_epoch = shared.active_epoch.load(Ordering::Acquire);
     let frame_epoch = hdr.epoch;
     let record_store = if hdr.is_mode_record() {
@@ -2405,7 +2460,43 @@ async fn dispatch_live_frame_bytes(
     } else {
         None
     };
-    let need_store = record_store.is_some();
+
+    // Publish directly into the 2 GiB in-memory UnifiedSessionStore BEFORE notifying `live_frame_sink`
+    // so Window 2's editable frame index & DVR live head advance in exact 0ms lockstep with Window 1.
+    // Falls back to the background disk-spill worker ONLY if the 2 GiB RAM budget overflows.
+    let mut deferred_spill_store: Option<Arc<UnifiedSessionStore>> = None;
+    if let Some(st) = record_store
+        && alive.load(Ordering::Acquire)
+    {
+        let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
+        match st.try_append_frame_in_memory_fast(
+            IngestFrame {
+                device_id,
+                frame_id: hdr.frame_id,
+                gop_idr_frame_id: hdr.gop_idr_frame_id,
+                capture_utc_us: hdr.capture_utc_us,
+                flags,
+                annexb_bytes: payload_bytes.clone(),
+            },
+            Some(spec),
+        ) {
+            Some((_meta, inserted, progress)) => {
+                if inserted {
+                    shared.emit_ingest_progress(
+                        st.as_ref(),
+                        frame_epoch,
+                        device_id,
+                        progress,
+                        false,
+                        ctrl_tx,
+                    );
+                }
+            }
+            None => {
+                deferred_spill_store = Some(st);
+            }
+        }
+    }
 
     // Gate live display strictly to the host's authoritative active_epoch and live session.
     if frame_epoch == active_epoch && alive.load(Ordering::Acquire) {
@@ -2415,11 +2506,6 @@ async fn dispatch_live_frame_bytes(
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(sink) = sink_opt {
-            let sink_bytes = if need_store {
-                annexb.as_ref().expect("live payload").clone()
-            } else {
-                annexb.take().expect("live payload")
-            };
             sink.on_live_frame(LiveFramePacket {
                 device_id: device_id.to_string(),
                 epoch: hdr.epoch,
@@ -2430,14 +2516,13 @@ async fn dispatch_live_frame_bytes(
                 tid: hdr.tid(),
                 is_keyframe: hdr.is_irap(),
                 capture_utc_us: hdr.capture_utc_us,
-                annexb: sink_bytes,
+                annexb: payload_bytes.clone(),
             });
         }
     }
 
-    if let Some(st) = record_store
+    if let Some(st) = deferred_spill_store
         && alive.load(Ordering::Acquire)
-        && let Some(store_bytes) = annexb.take()
     {
         let job = HostIngestCmd::Frame(Box::new(HostIngestJob {
             store: st,
@@ -2448,7 +2533,7 @@ async fn dispatch_live_frame_bytes(
             gop_idr_frame_id: hdr.gop_idr_frame_id,
             capture_utc_us: hdr.capture_utc_us,
             flags: if hdr.is_irap() { FLAG_KEYFRAME } else { 0 },
-            annexb: store_bytes,
+            annexb: payload_bytes,
             is_backfill: false,
             ctrl_tx: ctrl_tx.clone(),
             alive: Arc::clone(alive),
@@ -2536,6 +2621,23 @@ async fn handle_backfill_stream(
             continue;
         };
 
+        let backfill_bytes = Bytes::from(payload);
+        let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
+        if let Some((_meta, _inserted, progress)) = st.try_append_frame_in_memory_fast(
+            IngestFrame {
+                device_id,
+                frame_id: hdr.frame_id,
+                gop_idr_frame_id: hdr.gop_idr_frame_id,
+                capture_utc_us: hdr.capture_utc_us,
+                flags,
+                annexb_bytes: backfill_bytes.clone(),
+            },
+            Some(spec),
+        ) {
+            shared.emit_ingest_progress(st.as_ref(), epoch, device_id, progress, true, ctrl_tx);
+            continue;
+        }
+
         let job = HostIngestCmd::Frame(Box::new(HostIngestJob {
             store: st,
             device_id: device_id.to_string(),
@@ -2544,8 +2646,8 @@ async fn handle_backfill_stream(
             frame_id: hdr.frame_id,
             gop_idr_frame_id: hdr.gop_idr_frame_id,
             capture_utc_us: hdr.capture_utc_us,
-            flags: if hdr.is_irap() { FLAG_KEYFRAME } else { 0 },
-            annexb: Bytes::from(payload),
+            flags,
+            annexb: backfill_bytes,
             is_backfill: true,
             ctrl_tx: ctrl_tx.clone(),
             alive: Arc::clone(alive),
@@ -2565,7 +2667,6 @@ async fn handle_backfill_stream(
 /// throttling live `SessionWriteAdvanced` to 250ms, and surfacing disk write errors via
 /// `NetHostEvent::HostStorageError`.
 fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<HostIngestCmd>) {
-    let mut last_progress_emit: HashMap<(u32, String), Instant> = HashMap::new();
     let mut storage_err_epochs: HashSet<u32> = HashSet::new();
 
     while let Some(cmd) = rx.blocking_recv() {
@@ -2593,39 +2694,14 @@ fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<
                 if !inserted && !job.is_backfill {
                     continue;
                 }
-                let complete = progress.track_finished
-                    && progress
-                        .expected_total_frames
-                        .is_some_and(|exp| progress.contiguous_frames >= exp);
-                let now = Instant::now();
-                let key = (job.epoch, job.device_id.clone());
-                let due = complete
-                    || progress.total_received_frames == 1
-                    || last_progress_emit
-                        .get(&key)
-                        .is_none_or(|prev| now.saturating_duration_since(*prev) >= ARCHIVE_WATERMARK_INTERVAL);
-                if complete {
-                    let _ = job.ctrl_tx.send(HostMsg::ArchiveWatermark {
-                        epoch: job.epoch,
-                        contiguous_frames: progress.contiguous_frames,
-                        complete: true,
-                    });
-                } else if job.is_backfill && due {
-                    let _ = job.ctrl_tx.send(HostMsg::ArchiveWatermark {
-                        epoch: job.epoch,
-                        contiguous_frames: progress.contiguous_frames,
-                        complete: false,
-                    });
-                }
-                if due {
-                    last_progress_emit.insert(key, now);
-                    shared.emit(NetHostEvent::SessionWriteAdvanced {
-                        session_id: job.store.session_id().to_string(),
-                        epoch: job.epoch,
-                        device_id: job.device_id,
-                        progress,
-                    });
-                }
+                shared.emit_ingest_progress(
+                    job.store.as_ref(),
+                    job.epoch,
+                    &job.device_id,
+                    progress,
+                    job.is_backfill,
+                    &job.ctrl_tx,
+                );
             }
             Err(err) => {
                 warn!(

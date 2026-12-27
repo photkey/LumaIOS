@@ -677,9 +677,7 @@ pub const MOBILE_HOT_TAIL_RING_BYTES: usize = 16 << 20;
 pub const LIVE_MOBILE_RAM_BUDGET_BYTES: u64 = 4 << 20;
 /// Minimum dynamic encoder target bitrate during `MODE_LIVE` cellular congestion adaptation (350 kbps).
 pub const MIN_LIVE_ABR_BITRATE_BPS: u32 = 350_000;
-/// Per-camera host hot RAM cap (16 MiB) for live decode/DVR ring; overflow frames stay in anonymous tempfile.
-pub const HOST_TRACK_HOT_RAM_BYTES: usize = 16 << 20;
-/// Default global host hot RAM budget (2 GiB).
+/// Default global host in-memory video session budget (2 GiB; shared dynamically across active tracks, spilling to tempfile only on overflow).
 pub const DEFAULT_HOST_RAM_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// Post-stop backfill in-flight cap during live streaming vs post-stop drain.
 pub const BACKFILL_INFLIGHT_STREAMING_MAX_BYTES: usize = 2 << 20;
