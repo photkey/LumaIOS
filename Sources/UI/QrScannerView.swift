@@ -80,17 +80,15 @@ struct QrScannerView: View {
 
     private var scannerVisualStage: some View {
         ZStack {
-            if let session = controller.previewSession {
-                CameraPreviewView(
-                    session: session,
-                    rotation90: controller.activeRotation90,
-                    mirrorH: controller.activeMirrorH,
-                    pipelineRevision: controller.previewPipelineRevision
-                )
-                .aspectRatio(targetAspect, contentMode: .fit)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(false)
-            }
+            SampleBufferPreviewView(
+                controller: controller,
+                rotation90: controller.activeRotation90,
+                mirrorH: controller.activeMirrorH,
+                pipelineRevision: controller.previewPipelineRevision
+            )
+            .aspectRatio(targetAspect, contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
 
             ScannerViewfinderCanvas()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -272,63 +270,68 @@ private struct ScannerViewfinderCanvas: View {
     }
 }
 
-// MARK: - Non-Interactive Camera Preview Host
+// MARK: - Non-Interactive Decoupled Sample-Buffer Preview Host
 
-private struct CameraPreviewView: UIViewRepresentable {
-    let session: AVCaptureSession
+private struct SampleBufferPreviewView: UIViewRepresentable {
+    let controller: LumaController
     let rotation90: Int
     let mirrorH: Bool
     let pipelineRevision: UInt64
 
-    func makeUIView(context: Context) -> PreviewLayerHostView {
-        let view = PreviewLayerHostView()
-        view.setSession(session)
-        view.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
+    func makeUIView(context: Context) -> SampleBufferPreviewHostView {
+        let view = SampleBufferPreviewHostView()
+        view.applyPresentation(
+            rotation90: rotation90,
+            mirrorH: mirrorH,
+            pipelineRevision: pipelineRevision
+        )
+        let sink = view.sink
+        let controller = controller
+        view.onDetach = { [weak controller] in
+            controller?.detachAlignmentPreviewSink(sink)
+        }
+        controller.attachAlignmentPreviewSink(sink)
         return view
     }
 
-    func updateUIView(_ uiView: PreviewLayerHostView, context: Context) {
-        let _ = pipelineRevision
-        uiView.setSession(session)
-        uiView.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
+    func updateUIView(_ uiView: SampleBufferPreviewHostView, context: Context) {
+        uiView.applyPresentation(
+            rotation90: rotation90,
+            mirrorH: mirrorH,
+            pipelineRevision: pipelineRevision
+        )
     }
 
-    static func dismantleUIView(_ uiView: PreviewLayerHostView, coordinator: ()) {
-        uiView.setSession(nil)
+    static func dismantleUIView(_ uiView: SampleBufferPreviewHostView, coordinator: ()) {
+        uiView.teardown()
     }
 }
 
-private final class PreviewLayerHostView: UIView {
+private final class SampleBufferPreviewHostView: UIView {
+    private let displayLayer: AVSampleBufferDisplayLayer
+    let sink: PreviewVideoSink
+    var onDetach: (@MainActor () -> Void)?
+
     private var desiredRotation90: Int = 1
     private var desiredMirrorH: Bool = false
-    private nonisolated(unsafe) var startRunningToken: NSObjectProtocol?
-    private var connectionObservation: NSKeyValueObservation?
+    private var lastPipelineRevision: UInt64?
 
     override init(frame: CGRect) {
+        let previewLayer = AVSampleBufferDisplayLayer()
+        self.displayLayer = previewLayer
+        self.sink = PreviewVideoSink(renderer: previewLayer.sampleBufferRenderer)
         super.init(frame: frame)
         isUserInteractionEnabled = false
         clipsToBounds = true
         backgroundColor = .black
         previewLayer.videoGravity = .resizeAspect
+        previewLayer.backgroundColor = UIColor.black.cgColor
+        layer.addSublayer(previewLayer)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
-    }
-
-    deinit {
-        if let token = startRunningToken {
-            NotificationCenter.default.removeObserver(token)
-        }
-    }
-
-    override class var layerClass: AnyClass {
-        AVCaptureVideoPreviewLayer.self
-    }
-
-    var previewLayer: AVCaptureVideoPreviewLayer {
-        layer as! AVCaptureVideoPreviewLayer
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -339,70 +342,48 @@ private final class PreviewLayerHostView: UIView {
         nil
     }
 
-    func setSession(_ session: AVCaptureSession?) {
-        let sessionChanged = (previewLayer.session !== session)
-        if sessionChanged {
-            previewLayer.session = session
+    func applyPresentation(rotation90: Int, mirrorH: Bool, pipelineRevision: UInt64) {
+        let normalizedRot = ((rotation90 % 4) + 4) % 4
+        let revisionChanged = lastPipelineRevision.map { $0 != pipelineRevision } ?? false
+        lastPipelineRevision = pipelineRevision
+
+        if revisionChanged {
+            sink.flushAndRemoveImage()
         }
 
-        guard let session else {
-            connectionObservation?.invalidate()
-            connectionObservation = nil
-            if let token = startRunningToken {
-                NotificationCenter.default.removeObserver(token)
-                startRunningToken = nil
-            }
-            return
-        }
-
-        if connectionObservation == nil {
-            connectionObservation = previewLayer.observe(\.connection, options: []) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    self?.syncConnectionOrientation()
-                }
-            }
-        }
-
-        if sessionChanged || startRunningToken == nil {
-            if let token = startRunningToken {
-                NotificationCenter.default.removeObserver(token)
-            }
-            startRunningToken = NotificationCenter.default.addObserver(
-                forName: AVCaptureSession.didStartRunningNotification,
-                object: session,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.syncConnectionOrientation()
-                }
-            }
+        let orientationChanged = (desiredRotation90 != normalizedRot) || (desiredMirrorH != mirrorH)
+        desiredRotation90 = normalizedRot
+        desiredMirrorH = mirrorH
+        if orientationChanged || revisionChanged {
+            syncDisplayLayerGeometry()
         }
     }
 
-    func applyOrientation(rotation90: Int, mirrorH: Bool) {
-        desiredRotation90 = ((rotation90 % 4) + 4) % 4
-        desiredMirrorH = mirrorH
-        syncConnectionOrientation()
+    func teardown() {
+        onDetach?()
+        onDetach = nil
+        sink.detach()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        syncConnectionOrientation()
+        syncDisplayLayerGeometry()
     }
 
-    private func syncConnectionOrientation() {
-        guard let conn = previewLayer.connection else { return }
-        let angle = CGFloat(desiredRotation90 * 90)
-        if conn.isVideoRotationAngleSupported(angle), conn.videoRotationAngle != angle {
-            conn.videoRotationAngle = angle
-        }
-        if conn.isVideoMirroringSupported {
-            if conn.automaticallyAdjustsVideoMirroring {
-                conn.automaticallyAdjustsVideoMirroring = false
-            }
-            if conn.isVideoMirrored != desiredMirrorH {
-                conn.isVideoMirrored = desiredMirrorH
-            }
-        }
+    private func syncDisplayLayerGeometry() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.bounds = computeScannerPreviewLayerBounds(
+            containerSize: bounds.size,
+            rotation90: desiredRotation90
+        )
+        displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        displayLayer.setAffineTransform(
+            computeScannerPreviewTransform(
+                rotation90: desiredRotation90,
+                mirrorH: desiredMirrorH
+            )
+        )
+        CATransaction.commit()
     }
 }

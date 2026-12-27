@@ -34,6 +34,31 @@ func computeScannerViewfinderLayout(containerSize: CGSize) -> ScannerViewfinderL
     )
 }
 
+func computeScannerPreviewTransform(rotation90: Int, mirrorH: Bool) -> CGAffineTransform {
+    let normalized = ((rotation90 % 4) + 4) % 4
+    let rotation: CGAffineTransform = switch normalized {
+    case 0:
+        .identity
+    case 1:
+        CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 0, ty: 0)
+    case 2:
+        CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: 0, ty: 0)
+    default:
+        CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: 0)
+    }
+    return mirrorH ? rotation.concatenating(CGAffineTransform(scaleX: -1, y: 1)) : rotation
+}
+
+func computeScannerPreviewLayerBounds(containerSize: CGSize, rotation90: Int) -> CGRect {
+    let width = max(0, containerSize.width)
+    let height = max(0, containerSize.height)
+    let normalized = ((rotation90 % 4) + 4) % 4
+    if (normalized % 2) == 1 {
+        return CGRect(x: 0, y: 0, width: height, height: width)
+    }
+    return CGRect(x: 0, y: 0, width: width, height: height)
+}
+
 func shouldTriggerScannerEdgeSwipeBack(
     startX: CGFloat,
     translationWidth: CGFloat,

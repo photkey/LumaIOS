@@ -5,6 +5,58 @@ import Foundation
 import ImageIO
 import LumaCore
 
+/// Zero-copy local preview frame sink decoupled from `AVCaptureSession`.
+/// Enqueues raw NV12 `CMSampleBuffer` frames directly onto an `AVSampleBufferVideoRenderer`
+/// without mutating the running `AVCaptureSession` graph on the Main Thread.
+final class PreviewVideoSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var renderer: AVSampleBufferVideoRenderer?
+
+    init(renderer: AVSampleBufferVideoRenderer) {
+        self.renderer = renderer
+    }
+
+    func enqueue(_ sampleBuffer: CMSampleBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let activeRenderer = renderer else { return }
+
+        if activeRenderer.status == .failed || activeRenderer.requiresFlushToResumeDecoding {
+            activeRenderer.flush()
+        }
+        guard activeRenderer.isReadyForMoreMediaData else { return }
+
+        var copied: CMSampleBuffer?
+        guard CMSampleBufferCreateCopy(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: sampleBuffer,
+            sampleBufferOut: &copied
+        ) == noErr, let copy = copied else {
+            return
+        }
+        if let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(copy, createIfNecessary: true),
+           let first = (rawAttachments as NSArray).firstObject as? NSMutableDictionary
+        {
+            first[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
+        }
+        activeRenderer.enqueue(copy)
+    }
+
+    func flushAndRemoveImage() {
+        lock.lock()
+        defer { lock.unlock() }
+        renderer?.flush(removingDisplayedImage: true, completionHandler: nil)
+    }
+
+    func detach() {
+        lock.lock()
+        let prev = renderer
+        renderer = nil
+        lock.unlock()
+        prev?.flush(removingDisplayedImage: true, completionHandler: nil)
+    }
+}
+
 private struct ActiveTrackKey: Equatable {
     let mode: UInt8
     let epoch: UInt32
@@ -28,7 +80,7 @@ final class CaptureEngine: NSObject,
     private let configQueue = DispatchQueue(label: "com.luma.capture.config", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "com.luma.capture.video", qos: .userInteractive)
 
-    let session = AVCaptureSession()
+    private let session = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
 
     private var currentInput: AVCaptureDeviceInput?
@@ -61,6 +113,8 @@ final class CaptureEngine: NSObject,
 
     private var activeEncoder: VideoToolboxEncoder?
     private let encoderLock = NSLock()
+    private var previewSink: PreviewVideoSink?
+    private let previewSinkLock = NSLock()
     private let capabilitiesLock = NSLock()
     private let runtimeMetaLock = NSLock()
     private var lensBasePortraitRotations90: [String: Int] = [:]
@@ -223,13 +277,42 @@ final class CaptureEngine: NSObject,
         }
     }
 
+    func setPreviewSink(_ sink: PreviewVideoSink?) {
+        previewSinkLock.lock()
+        previewSink = sink
+        previewSinkLock.unlock()
+    }
+
+    func clearPreviewSink(ifMatching sink: PreviewVideoSink) {
+        previewSinkLock.lock()
+        if previewSink === sink {
+            previewSink = nil
+        }
+        previewSinkLock.unlock()
+    }
+
     func applyTarget(mode: CaptureMode, epoch: UInt32, emitTrackToHost: Bool) {
         configQueue.async { [weak self] in
             guard let self else { return }
+            let skip = shouldSkipCapturePipelineApply(
+                previousMode: self.desiredMode,
+                previousEpoch: self.desiredEpoch,
+                previousEmitTrack: self.desiredEmitTrack,
+                nextMode: mode,
+                nextEpoch: epoch,
+                nextEmitTrack: emitTrackToHost,
+                sessionRunning: self.session.isRunning,
+                hasInput: self.currentInput != nil,
+                hasEncoder: self.currentEncoder() != nil,
+                hasActiveTrack: self.activeTrackKey != nil
+            )
             self.desiredMode = mode
             self.desiredEpoch = epoch
             self.desiredEmitTrack = emitTrackToHost
             self.updateRecordingPipelineActiveLocked()
+            if skip {
+                return
+            }
             self.applyCapturePipelineLocked()
         }
     }
@@ -541,6 +624,7 @@ final class CaptureEngine: NSObject,
     }
 
     func shutdown() {
+        setPreviewSink(nil)
         configQueue.sync {
             desiredMode = .standby
             cancelActivePointFocusLocked()
@@ -1576,6 +1660,9 @@ final class CaptureEngine: NSObject,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        if let sink = currentPreviewSink() {
+            sink.enqueue(sampleBuffer)
+        }
         guard let enc = currentEncoder() else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -1615,6 +1702,12 @@ final class CaptureEngine: NSObject,
     }
 
     // MARK: - Helpers
+
+    private func currentPreviewSink() -> PreviewVideoSink? {
+        previewSinkLock.lock()
+        defer { previewSinkLock.unlock() }
+        return previewSink
+    }
 
     private func currentEncoder() -> VideoToolboxEncoder? {
         encoderLock.lock()

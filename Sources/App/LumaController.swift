@@ -74,10 +74,6 @@ final class LumaController {
     @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var isStarted: Bool = false
 
-    var previewSession: AVCaptureSession? {
-        captureEngine?.session
-    }
-
     private var resolutionSummaryMode: CaptureMode {
         (activeCaptureMode == .standby && isAlignmentPreviewActive) ? .live : activeCaptureMode
     }
@@ -311,7 +307,16 @@ final class LumaController {
         syncEffectiveCapturePipeline()
     }
 
+    func attachAlignmentPreviewSink(_ sink: PreviewVideoSink) {
+        captureEngine?.setPreviewSink(sink)
+    }
+
+    func detachAlignmentPreviewSink(_ sink: PreviewVideoSink) {
+        captureEngine?.clearPreviewSink(ifMatching: sink)
+    }
+
     func closeAlignmentPreview() {
+        captureEngine?.setPreviewSink(nil)
         if isAlignmentPreviewActive {
             isAlignmentPreviewActive = false
             syncEffectiveCapturePipeline()
@@ -359,6 +364,7 @@ final class LumaController {
         boundHostId = ""
         hostRequestedMode = .standby
         lanBridge?.updateLinkState(connected: false, pathKind: .disconnected)
+        captureEngine?.setPreviewSink(nil)
         isAlignmentPreviewActive = false
         statusMessage = ""
         captureEngine?.invalidateClientTrack()

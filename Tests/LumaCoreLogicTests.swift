@@ -1329,4 +1329,118 @@ final class LumaCoreLogicTests: XCTestCase {
             startX: .nan, translationWidth: 80, translationHeight: 0, predictedEndWidth: 120
         ))
     }
+
+    func testComputeScannerPreviewTransformAndBoundsMatchSensorMapping() {
+        // Cross-check all 8 (rotation90, mirrorH) combinations against mapNormalizedTapToSensorPoint:
+        // mapping display point (u, v) -> raw sensor (s, t) -> centered transform must recover (u, v).
+        let sampleDisplayPoints: [(UInt16, UInt16)] = [
+            (2000, 3000),
+            (8000, 1500),
+            (5000, 5000),
+            (1000, 9000),
+        ]
+        for rot90 in [0, 1, 2, 3] {
+            for mirrorH in [false, true] {
+                let transform = computeScannerPreviewTransform(rotation90: rot90, mirrorH: mirrorH)
+                for (u10000, v10000) in sampleDisplayPoints {
+                    let sensor = mapNormalizedTapToSensorPoint(
+                        normXX10000: u10000,
+                        normYX10000: v10000,
+                        basePortraitRotation90: rot90,
+                        rotationAdjustmentDegrees: 0,
+                        mirrorHorizontal: mirrorH
+                    )
+                    let centeredRaw = CGPoint(x: sensor.x - 0.5, y: sensor.y - 0.5)
+                    let centeredDisplay = centeredRaw.applying(transform)
+                    XCTAssertEqual(centeredDisplay.x + 0.5, CGFloat(u10000) / 10_000.0, accuracy: 1e-6)
+                    XCTAssertEqual(centeredDisplay.y + 0.5, CGFloat(v10000) / 10_000.0, accuracy: 1e-6)
+                }
+            }
+        }
+
+        // Negative and >3 rotations normalize identically
+        XCTAssertEqual(
+            computeScannerPreviewTransform(rotation90: -1, mirrorH: false),
+            computeScannerPreviewTransform(rotation90: 3, mirrorH: false)
+        )
+        XCTAssertEqual(
+            computeScannerPreviewTransform(rotation90: 5, mirrorH: true),
+            computeScannerPreviewTransform(rotation90: 1, mirrorH: true)
+        )
+
+        // Odd quarter-turns swap container width/height so resizeAspect matches rotated bounds
+        XCTAssertEqual(
+            computeScannerPreviewLayerBounds(containerSize: CGSize(width: 393, height: 699), rotation90: 1),
+            CGRect(x: 0, y: 0, width: 699, height: 393)
+        )
+        XCTAssertEqual(
+            computeScannerPreviewLayerBounds(containerSize: CGSize(width: 393, height: 699), rotation90: 3),
+            CGRect(x: 0, y: 0, width: 699, height: 393)
+        )
+        XCTAssertEqual(
+            computeScannerPreviewLayerBounds(containerSize: CGSize(width: 393, height: 699), rotation90: 0),
+            CGRect(x: 0, y: 0, width: 393, height: 699)
+        )
+        XCTAssertEqual(
+            computeScannerPreviewLayerBounds(containerSize: CGSize(width: 393, height: 699), rotation90: 2),
+            CGRect(x: 0, y: 0, width: 393, height: 699)
+        )
+        XCTAssertEqual(
+            computeScannerPreviewLayerBounds(containerSize: CGSize(width: -10, height: -5), rotation90: 1),
+            .zero
+        )
+    }
+
+    func testShouldSkipCapturePipelineApply() {
+        // Opening/closing local scanner while desktop .live is already healthy skips redundant reconfigure.
+        XCTAssertTrue(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: true,
+            nextMode: .live, nextEpoch: 7, nextEmitTrack: true,
+            sessionRunning: true, hasInput: true, hasEncoder: true, hasActiveTrack: true
+        ))
+        // Unchanged local preview without host track skips when session & input are already live.
+        XCTAssertTrue(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: false,
+            nextMode: .live, nextEpoch: 7, nextEmitTrack: false,
+            sessionRunning: true, hasInput: true, hasEncoder: false, hasActiveTrack: false
+        ))
+        // Unchanged standby skips only when session, encoder, and track are all stopped.
+        XCTAssertTrue(shouldSkipCapturePipelineApply(
+            previousMode: .standby, previousEpoch: 7, previousEmitTrack: false,
+            nextMode: .standby, nextEpoch: 7, nextEmitTrack: false,
+            sessionRunning: false, hasInput: false, hasEncoder: false, hasActiveTrack: false
+        ))
+        XCTAssertFalse(shouldSkipCapturePipelineApply(
+            previousMode: .standby, previousEpoch: 7, previousEmitTrack: false,
+            nextMode: .standby, nextEpoch: 7, nextEmitTrack: false,
+            sessionRunning: true, hasInput: true, hasEncoder: false, hasActiveTrack: false
+        ))
+        // Any change in mode, epoch, or emitTrack must reconfigure.
+        XCTAssertFalse(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: false,
+            nextMode: .standby, nextEpoch: 7, nextEmitTrack: false,
+            sessionRunning: true, hasInput: true, hasEncoder: false, hasActiveTrack: false
+        ))
+        XCTAssertFalse(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: true,
+            nextMode: .live, nextEpoch: 8, nextEmitTrack: true,
+            sessionRunning: true, hasInput: true, hasEncoder: true, hasActiveTrack: true
+        ))
+        XCTAssertFalse(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: false,
+            nextMode: .live, nextEpoch: 7, nextEmitTrack: true,
+            sessionRunning: true, hasInput: true, hasEncoder: false, hasActiveTrack: false
+        ))
+        // Interrupted session or invalidated track/encoder must never skip recovery.
+        XCTAssertFalse(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: true,
+            nextMode: .live, nextEpoch: 7, nextEmitTrack: true,
+            sessionRunning: false, hasInput: true, hasEncoder: true, hasActiveTrack: true
+        ))
+        XCTAssertFalse(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: true,
+            nextMode: .live, nextEpoch: 7, nextEmitTrack: true,
+            sessionRunning: true, hasInput: true, hasEncoder: true, hasActiveTrack: false
+        ))
+    }
 }

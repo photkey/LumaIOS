@@ -505,6 +505,30 @@ func shouldStopCaptureSessionOnFailure(
     sessionRunning && (!hasInput || (emitTrack && !hasEncoder))
 }
 
+func shouldSkipCapturePipelineApply(
+    previousMode: CaptureMode,
+    previousEpoch: UInt32,
+    previousEmitTrack: Bool,
+    nextMode: CaptureMode,
+    nextEpoch: UInt32,
+    nextEmitTrack: Bool,
+    sessionRunning: Bool,
+    hasInput: Bool,
+    hasEncoder: Bool,
+    hasActiveTrack: Bool
+) -> Bool {
+    guard previousMode == nextMode,
+          previousEpoch == nextEpoch,
+          previousEmitTrack == nextEmitTrack
+    else {
+        return false
+    }
+    if nextMode == .standby {
+        return !sessionRunning && !hasEncoder && !hasActiveTrack
+    }
+    return sessionRunning && hasInput && (!nextEmitTrack || (hasEncoder && hasActiveTrack))
+}
+
 enum IosCameraPermissionState: Equatable, Sendable {
     case authorized
     case notDetermined
