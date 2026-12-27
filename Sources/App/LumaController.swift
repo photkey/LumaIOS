@@ -36,7 +36,6 @@ final class LumaController {
     var activeMirrorH: Bool = false
     var availableLenses: [LensCapability] = []
     var activeLensId: String = ""
-    var previewPipelineRevision: UInt64 = 0
 
     var thermalState: ThermalState = .nominal
     var bluetoothAudio: Bool = false
@@ -107,20 +106,19 @@ final class LumaController {
                 localLensStateURL: localLensStateURL,
                 bluetoothAudio: bluetoothAudio,
                 onCapabilitiesRefreshed: { [weak self] refreshedCaps in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.currentCapabilities = refreshedCaps
-                        self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: refreshedCaps)
-                    }
-                },
-                onPipelineReconfigured: { [weak self] nextRev in
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
                             guard let self else { return }
-                            self.previewPipelineRevision = nextRev
-                            if let caps = self.currentCapabilities {
-                                self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: caps)
-                            }
+                            self.currentCapabilities = refreshedCaps
+                            self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: refreshedCaps)
+                        }
+                    }
+                },
+                onPipelineReconfigured: { [weak self] in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, let caps = self.currentCapabilities else { return }
+                            self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: caps)
                         }
                     }
                 },

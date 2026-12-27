@@ -1398,11 +1398,22 @@ final class LumaCoreLogicTests: XCTestCase {
             nextMode: .live, nextEpoch: 7, nextEmitTrack: true,
             sessionRunning: true, hasInput: true, hasEncoder: true, hasActiveTrack: true
         ))
-        // Unchanged local preview without host track skips when session & input are already live.
+        // Unchanged local preview without host track skips only when session & input are live
+        // AND no stale hardware encoder or client track remains open.
         XCTAssertTrue(shouldSkipCapturePipelineApply(
             previousMode: .live, previousEpoch: 7, previousEmitTrack: false,
             nextMode: .live, nextEpoch: 7, nextEmitTrack: false,
             sessionRunning: true, hasInput: true, hasEncoder: false, hasActiveTrack: false
+        ))
+        XCTAssertFalse(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: false,
+            nextMode: .live, nextEpoch: 7, nextEmitTrack: false,
+            sessionRunning: true, hasInput: true, hasEncoder: true, hasActiveTrack: false
+        ))
+        XCTAssertFalse(shouldSkipCapturePipelineApply(
+            previousMode: .live, previousEpoch: 7, previousEmitTrack: false,
+            nextMode: .live, nextEpoch: 7, nextEmitTrack: false,
+            sessionRunning: true, hasInput: true, hasEncoder: false, hasActiveTrack: true
         ))
         // Unchanged standby skips only when session, encoder, and track are all stopped.
         XCTAssertTrue(shouldSkipCapturePipelineApply(
@@ -1442,5 +1453,68 @@ final class LumaCoreLogicTests: XCTestCase {
             nextMode: .live, nextEpoch: 7, nextEmitTrack: true,
             sessionRunning: true, hasInput: true, hasEncoder: true, hasActiveTrack: false
         ))
+    }
+
+    func testMakeImmediatePreviewSampleBufferSetsDisplayImmediatelyWithoutMutatingSource() throws {
+        var pixelBufferOut: CVPixelBuffer?
+        XCTAssertEqual(
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                16,
+                16,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                nil,
+                &pixelBufferOut
+            ),
+            kCVReturnSuccess
+        )
+        let pixelBuffer = try XCTUnwrap(pixelBufferOut)
+
+        var formatDescOut: CMVideoFormatDescription?
+        XCTAssertEqual(
+            CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescriptionOut: &formatDescOut
+            ),
+            noErr
+        )
+        let formatDesc = try XCTUnwrap(formatDescOut)
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 60),
+            presentationTimeStamp: CMTime(value: 100, timescale: 60),
+            decodeTimeStamp: .invalid
+        )
+        var sampleBufferOut: CMSampleBuffer?
+        XCTAssertEqual(
+            CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: formatDesc,
+                sampleTiming: &timing,
+                sampleBufferOut: &sampleBufferOut
+            ),
+            noErr
+        )
+        let sourceBuffer = try XCTUnwrap(sampleBufferOut)
+        XCTAssertFalse(isSampleBufferMarkedDisplayImmediately(sourceBuffer))
+
+        // Case 1: Source buffer starts without a sample-attachments array.
+        let copyWithoutPreexistingAttachments = try XCTUnwrap(
+            makeImmediatePreviewSampleBuffer(sourceBuffer)
+        )
+        XCTAssertTrue(isSampleBufferMarkedDisplayImmediately(copyWithoutPreexistingAttachments))
+        XCTAssertFalse(isSampleBufferMarkedDisplayImmediately(sourceBuffer))
+        XCTAssertTrue(CMSampleBufferGetImageBuffer(copyWithoutPreexistingAttachments) === pixelBuffer)
+
+        // Case 2: Source buffer already carries a sample-attachments dictionary (like AVCaptureVideoDataOutput).
+        _ = CMSampleBufferGetSampleAttachmentsArray(sourceBuffer, createIfNecessary: true)
+        let copyWithPreexistingAttachments = try XCTUnwrap(
+            makeImmediatePreviewSampleBuffer(sourceBuffer)
+        )
+        XCTAssertTrue(isSampleBufferMarkedDisplayImmediately(copyWithPreexistingAttachments))
+        XCTAssertFalse(isSampleBufferMarkedDisplayImmediately(sourceBuffer))
+        XCTAssertTrue(CMSampleBufferGetImageBuffer(copyWithPreexistingAttachments) === pixelBuffer)
     }
 }

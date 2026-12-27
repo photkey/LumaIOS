@@ -24,20 +24,10 @@ final class PreviewVideoSink: @unchecked Sendable {
         if activeRenderer.status == .failed || activeRenderer.requiresFlushToResumeDecoding {
             activeRenderer.flush()
         }
-        guard activeRenderer.isReadyForMoreMediaData else { return }
-
-        var copied: CMSampleBuffer?
-        guard CMSampleBufferCreateCopy(
-            allocator: kCFAllocatorDefault,
-            sampleBuffer: sampleBuffer,
-            sampleBufferOut: &copied
-        ) == noErr, let copy = copied else {
+        guard activeRenderer.isReadyForMoreMediaData,
+              let copy = makeImmediatePreviewSampleBuffer(sampleBuffer)
+        else {
             return
-        }
-        if let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(copy, createIfNecessary: true),
-           let first = (rawAttachments as NSArray).firstObject as? NSMutableDictionary
-        {
-            first[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
         }
         activeRenderer.enqueue(copy)
     }
@@ -76,7 +66,7 @@ final class CaptureEngine: NSObject,
     private let client: LumaMobileClient
     private let localLensStateURL: URL
     private let onCapabilitiesRefreshed: @Sendable (DeviceCapabilities) -> Void
-    private let onPipelineReconfigured: @Sendable (UInt64) -> Void
+    private let onPipelineReconfigured: @Sendable () -> Void
     private let configQueue = DispatchQueue(label: "com.luma.capture.config", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "com.luma.capture.video", qos: .userInteractive)
 
@@ -85,6 +75,8 @@ final class CaptureEngine: NSObject,
 
     private var currentInput: AVCaptureDeviceInput?
     private var currentDevice: AVCaptureDevice?
+    private var currentConnection: AVCaptureConnection?
+    private var lastCommittedConnection: AVCaptureConnection?
     private var currentLensId: String = ""
     private var currentWidth: Int32 = 0
     private var currentHeight: Int32 = 0
@@ -101,7 +93,6 @@ final class CaptureEngine: NSObject,
     private var lockedExposureTargetOffset: Float = 0
     private var rebalanceGeneration: UInt64 = 0
     private var focusGeneration: UInt64 = 0
-    private var pipelineRevision: UInt64 = 0
     private var activePointFocusTarget: CGPoint?
     private var lockedPointFocusPoi: CGPoint?
     private var pendingPointFocusRebalanceNs: Int64 = 0
@@ -133,7 +124,7 @@ final class CaptureEngine: NSObject,
         localLensStateURL: URL,
         bluetoothAudio: Bool,
         onCapabilitiesRefreshed: @escaping @Sendable (DeviceCapabilities) -> Void,
-        onPipelineReconfigured: @escaping @Sendable (UInt64) -> Void = { _ in },
+        onPipelineReconfigured: @escaping @Sendable () -> Void = {},
         onHealthChanged: @escaping @Sendable (CameraHealth) -> Void = { _ in }
     ) {
         self.client = client
@@ -259,10 +250,12 @@ final class CaptureEngine: NSObject,
                 LocalLensPersistenceState(lensId: lensId, pendingOverride: true)
             )
             self.client.updateCapabilities(caps: updatedCaps)
-            self.onCapabilitiesRefreshed(updatedCaps)
 
             if self.desiredMode != .standby {
                 self.applyCapturePipelineLocked()
+                self.onCapabilitiesRefreshed(self.readCapabilitiesSnapshot())
+            } else {
+                self.onCapabilitiesRefreshed(updatedCaps)
             }
         }
     }
@@ -633,7 +626,8 @@ final class CaptureEngine: NSObject,
             if session.isRunning {
                 session.stopRunning()
             }
-            setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
+            lastCommittedConnection = nil
+            setRuntimeMeta(device: nil, connection: nil, fallbackExposureSec: 1.0 / 120.0)
         }
     }
 
@@ -694,7 +688,8 @@ final class CaptureEngine: NSObject,
             if session.isRunning {
                 session.stopRunning()
             }
-            setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
+            lastCommittedConnection = nil
+            setRuntimeMeta(device: nil, connection: nil, fallbackExposureSec: 1.0 / 120.0)
             currentWidth = 0
             currentHeight = 0
             currentFps = 0
@@ -769,7 +764,8 @@ final class CaptureEngine: NSObject,
             hasEncoder: currentEncoder() != nil
         ) {
             session.stopRunning()
-            setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
+            lastCommittedConnection = nil
+            setRuntimeMeta(device: nil, connection: nil, fallbackExposureSec: 1.0 / 120.0)
             currentWidth = 0
             currentHeight = 0
             currentFps = 0
@@ -1010,7 +1006,7 @@ final class CaptureEngine: NSObject,
             if let existingInput = currentInput {
                 session.removeInput(existingInput)
                 currentInput = nil
-                setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
+                setRuntimeMeta(device: nil, connection: nil, fallbackExposureSec: 1.0 / 120.0)
                 currentLensId = ""
                 currentWidth = 0
                 currentHeight = 0
@@ -1099,12 +1095,22 @@ final class CaptureEngine: NSObject,
         }
 
         configureVideoConnectionZeroRotationLocked()
+        let nextConnection = videoOutput.connection(with: .video)
+        let switchedConnection = (lastCommittedConnection != nil && lastCommittedConnection !== nextConnection)
+        lastCommittedConnection = nextConnection
+        setRuntimeMeta(
+            device: targetDevice,
+            connection: nextConnection,
+            fallbackExposureSec: 1.0 / Double(max(1, fps))
+        )
+        if switchedConnection {
+            videoQueue.async { [weak self] in
+                self?.currentPreviewSink()?.flushAndRemoveImage()
+            }
+        }
         session.commitConfiguration()
 
-        pipelineRevision &+= 1
-        onPipelineReconfigured(pipelineRevision)
-
-        setRuntimeMeta(device: targetDevice, fallbackExposureSec: 1.0 / Double(max(1, fps)))
+        onPipelineReconfigured()
 
         if emitTrack, let newEncoder {
             guard let (trackParams, desiredTrackKey) = buildTrackDescriptor(
@@ -1113,7 +1119,7 @@ final class CaptureEngine: NSObject,
                 newEncoder.stop()
                 activeTrackKey = nil
                 updateRecordingPipelineActiveLocked()
-                setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
+                setRuntimeMeta(device: nil, connection: nil, fallbackExposureSec: 1.0 / 120.0)
                 failureCodeOut = "invalid_rotation"
                 return false
             }
@@ -1126,7 +1132,7 @@ final class CaptureEngine: NSObject,
                 newEncoder.stop()
                 activeTrackKey = nil
                 updateRecordingPipelineActiveLocked()
-                setRuntimeMeta(device: nil, fallbackExposureSec: 1.0 / 120.0)
+                setRuntimeMeta(device: nil, connection: nil, fallbackExposureSec: 1.0 / 120.0)
                 failureCodeOut = "track_begin_failed"
                 return false
             }
@@ -1660,6 +1666,9 @@ final class CaptureEngine: NSObject,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        let (activeDev, activeConn, fallbackExpSec) = readRuntimeMeta()
+        guard let activeConn, connection === activeConn else { return }
+
         if let sink = currentPreviewSink() {
             sink.enqueue(sampleBuffer)
         }
@@ -1678,7 +1687,6 @@ final class CaptureEngine: NSObject,
         guard hostSec.isFinite, abs(hostSec) < 1e12 else { return }
         let hostUs = Int64((hostSec * 1_000_000.0).rounded())
 
-        let (activeDev, fallbackExpSec) = readRuntimeMeta()
         var expSec = fallbackExpSec
         if let exif = CMGetAttachment(
             sampleBuffer,
@@ -1751,19 +1759,25 @@ final class CaptureEngine: NSObject,
         return cachedCapabilities
     }
 
-    private func setRuntimeMeta(device: AVCaptureDevice?, fallbackExposureSec: Double) {
+    private func setRuntimeMeta(
+        device: AVCaptureDevice?,
+        connection: AVCaptureConnection?,
+        fallbackExposureSec: Double
+    ) {
         runtimeMetaLock.lock()
         currentDevice = device
+        currentConnection = connection
         fallbackExposureDurationSec = fallbackExposureSec
         runtimeMetaLock.unlock()
     }
 
-    private func readRuntimeMeta() -> (AVCaptureDevice?, Double) {
+    private func readRuntimeMeta() -> (AVCaptureDevice?, AVCaptureConnection?, Double) {
         runtimeMetaLock.lock()
         let dev = currentDevice
+        let conn = currentConnection
         let exp = fallbackExposureDurationSec
         runtimeMetaLock.unlock()
-        return (dev, exp)
+        return (dev, conn, exp)
     }
 
     private func setupSessionNotifications() {

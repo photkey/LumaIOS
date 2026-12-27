@@ -83,8 +83,7 @@ struct QrScannerView: View {
             SampleBufferPreviewView(
                 controller: controller,
                 rotation90: controller.activeRotation90,
-                mirrorH: controller.activeMirrorH,
-                pipelineRevision: controller.previewPipelineRevision
+                mirrorH: controller.activeMirrorH
             )
             .aspectRatio(targetAspect, contentMode: .fit)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -276,15 +275,10 @@ private struct SampleBufferPreviewView: UIViewRepresentable {
     let controller: LumaController
     let rotation90: Int
     let mirrorH: Bool
-    let pipelineRevision: UInt64
 
     func makeUIView(context: Context) -> SampleBufferPreviewHostView {
         let view = SampleBufferPreviewHostView()
-        view.applyPresentation(
-            rotation90: rotation90,
-            mirrorH: mirrorH,
-            pipelineRevision: pipelineRevision
-        )
+        view.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
         let sink = view.sink
         let controller = controller
         view.onDetach = { [weak controller] in
@@ -295,11 +289,7 @@ private struct SampleBufferPreviewView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: SampleBufferPreviewHostView, context: Context) {
-        uiView.applyPresentation(
-            rotation90: rotation90,
-            mirrorH: mirrorH,
-            pipelineRevision: pipelineRevision
-        )
+        uiView.applyOrientation(rotation90: rotation90, mirrorH: mirrorH)
     }
 
     static func dismantleUIView(_ uiView: SampleBufferPreviewHostView, coordinator: ()) {
@@ -312,9 +302,9 @@ private final class SampleBufferPreviewHostView: UIView {
     let sink: PreviewVideoSink
     var onDetach: (@MainActor () -> Void)?
 
-    private var desiredRotation90: Int = 1
+    private var desiredRotation90: Int = 0
     private var desiredMirrorH: Bool = false
-    private var lastPipelineRevision: UInt64?
+    private var hasAppliedOrientation: Bool = false
 
     override init(frame: CGRect) {
         let previewLayer = AVSampleBufferDisplayLayer()
@@ -342,19 +332,15 @@ private final class SampleBufferPreviewHostView: UIView {
         nil
     }
 
-    func applyPresentation(rotation90: Int, mirrorH: Bool, pipelineRevision: UInt64) {
+    func applyOrientation(rotation90: Int, mirrorH: Bool) {
         let normalizedRot = ((rotation90 % 4) + 4) % 4
-        let revisionChanged = lastPipelineRevision.map { $0 != pipelineRevision } ?? false
-        lastPipelineRevision = pipelineRevision
-
-        if revisionChanged {
-            sink.flushAndRemoveImage()
-        }
-
-        let orientationChanged = (desiredRotation90 != normalizedRot) || (desiredMirrorH != mirrorH)
+        let changed = !hasAppliedOrientation
+            || (desiredRotation90 != normalizedRot)
+            || (desiredMirrorH != mirrorH)
+        hasAppliedOrientation = true
         desiredRotation90 = normalizedRot
         desiredMirrorH = mirrorH
-        if orientationChanged || revisionChanged {
+        if changed {
             syncDisplayLayerGeometry()
         }
     }

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 
 enum CaptureMode: UInt8, Sendable {
@@ -526,7 +527,49 @@ func shouldSkipCapturePipelineApply(
     if nextMode == .standby {
         return !sessionRunning && !hasEncoder && !hasActiveTrack
     }
-    return sessionRunning && hasInput && (!nextEmitTrack || (hasEncoder && hasActiveTrack))
+    let trackMatches = nextEmitTrack ? (hasEncoder && hasActiveTrack) : (!hasEncoder && !hasActiveTrack)
+    return sessionRunning && hasInput && trackMatches
+}
+
+/// Creates a shallow `CMSampleBuffer` copy sharing the underlying `CVPixelBuffer` IOSurface
+/// without pixel copying, and mutates its CoreFoundation sample-attachment dictionary in place
+/// to mark `kCMSampleAttachmentKey_DisplayImmediately = kCFBooleanTrue` without mutating the source buffer.
+func makeImmediatePreviewSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer? {
+    var copied: CMSampleBuffer?
+    guard CMSampleBufferCreateCopy(
+        allocator: kCFAllocatorDefault,
+        sampleBuffer: sampleBuffer,
+        sampleBufferOut: &copied
+    ) == noErr, let copy = copied else {
+        return nil
+    }
+    guard let attachments = CMSampleBufferGetSampleAttachmentsArray(copy, createIfNecessary: true),
+          CFArrayGetCount(attachments) > 0,
+          let rawDict = CFArrayGetValueAtIndex(attachments, 0)
+    else {
+        return nil
+    }
+    let dict = unsafeBitCast(rawDict, to: CFMutableDictionary.self)
+    let key: CFString = kCMSampleAttachmentKey_DisplayImmediately
+    let trueVal: CFBoolean = kCFBooleanTrue
+    CFDictionarySetValue(
+        dict,
+        Unmanaged.passUnretained(key).toOpaque(),
+        Unmanaged.passUnretained(trueVal).toOpaque()
+    )
+    return copy
+}
+
+func isSampleBufferMarkedDisplayImmediately(_ sampleBuffer: CMSampleBuffer) -> Bool {
+    guard let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(
+        sampleBuffer,
+        createIfNecessary: false
+    ),
+    let first = (rawAttachments as NSArray).firstObject as? NSDictionary
+    else {
+        return false
+    }
+    return (first[kCMSampleAttachmentKey_DisplayImmediately] as? Bool) == true
 }
 
 enum IosCameraPermissionState: Equatable, Sendable {
