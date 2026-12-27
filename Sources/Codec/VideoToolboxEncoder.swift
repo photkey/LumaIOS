@@ -6,17 +6,22 @@ import VideoToolbox
 
 final class VideoToolboxEncoder: @unchecked Sendable {
     private let client: LumaMobileClient
-    private let fps: Int32
     private let onEncoderError: (@Sendable (VideoToolboxEncoder, OSStatus) -> Void)?
 
     private static let pliCooldownSeconds: TimeInterval = 0.12
 
-    // Lock hierarchy: `sessionLock` serializes VTCompressionSession API calls (encode/reconfigure/stop)
-    // and may briefly acquire `stateLock`; VideoToolbox output callbacks only ever acquire `stateLock`
-    // so synchronous `VTCompressionSessionCompleteFrames` cannot deadlock.
+    // Non-nested lock design:
+    // - `stateLock` protects lightweight flags & format/CSD caches (never held across VT calls).
+    // - `sessionLock` serializes `VTCompressionSession` encode/property calls against `stop()`.
+    //   `VTCompressionSessionCompleteFrames` runs outside all locks after detaching `session`.
     private let sessionLock = NSLock()
     private let stateLock = NSLock()
     private var session: VTCompressionSession?
+    private var appliedBitrateBps: Int32
+    private var appliedGopFrames: UInt16
+    private var appliedExpectedFps: Int32
+
+    private var acceptingFrames: Bool = true
     private var forceNextKeyframe: Bool = true
     private var lastKeyFrameRequestUptime: TimeInterval? = nil
     private var isStopped: Bool = false
@@ -27,6 +32,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     private var cachedNalLenSize: UInt8 = 4
     private var cachedInputPixelFormat: OSType = 0
     private var cachedColorSpec: ColorSpec?
+    private var needsTrackColorSpecSync: Bool = true
 
     init(
         client: LumaMobileClient,
@@ -38,8 +44,12 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         onEncoderError: (@Sendable (VideoToolboxEncoder, OSStatus) -> Void)? = nil
     ) throws {
         self.client = client
-        self.fps = fps
         self.onEncoderError = onEncoderError
+        let clampedInitialBps = max(250_000, bitrateBps)
+        let gopFrames = computeGopFrames(mode: mode.rawValue, nominalFps: UInt16(clamping: fps))
+        self.appliedBitrateBps = clampedInitialBps
+        self.appliedGopFrames = gopFrames
+        self.appliedExpectedFps = fps
 
         let spec: [CFString: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any
@@ -62,7 +72,6 @@ final class VideoToolboxEncoder: @unchecked Sendable {
             throw ClientError.Codec(message: "VTCompressionSessionCreate failed: \(status)")
         }
 
-        let gopFrames = computeGopFrames(mode: mode.rawValue, nominalFps: UInt16(clamping: fps))
         VTSessionSetProperty(createdSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(createdSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(
@@ -92,7 +101,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
                 value: NSNumber(value: 0.5)
             )
         }
-        applyBitrateProperties(to: createdSession, bitrateBps: bitrateBps)
+        applyBitrateProperties(to: createdSession, bitrateBps: clampedInitialBps)
         VTSessionSetProperty(
             createdSession,
             key: kVTCompressionPropertyKey_ColorPrimaries,
@@ -118,25 +127,52 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        stop(drain: false)
     }
 
-    func reconfigureDynamic(bitrateBps: Int32, gopFrames: UInt16) {
+    func notifyTrackRestarted() {
+        stateLock.lock()
+        needsTrackColorSpecSync = true
+        stateLock.unlock()
+    }
+
+    func reconfigureDynamic(bitrateBps: Int32, gopFrames: UInt16, expectedFps: Int32? = nil) {
+        let clampedBps = max(250_000, bitrateBps)
         sessionLock.lock()
         defer { sessionLock.unlock() }
         guard let activeSession = session else { return }
 
-        applyBitrateProperties(to: activeSession, bitrateBps: bitrateBps)
-        VTSessionSetProperty(
-            activeSession,
-            key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            value: NSNumber(value: gopFrames)
-        )
-        VTSessionSetProperty(
-            activeSession,
-            key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-            value: NSNumber(value: Double(gopFrames) / Double(max(1, fps)))
-        )
+        let nextFps = expectedFps ?? appliedExpectedFps
+        let bitrateChanged = clampedBps != appliedBitrateBps
+        let gopChanged = gopFrames != appliedGopFrames
+        let fpsChanged = nextFps != appliedExpectedFps
+        guard bitrateChanged || gopChanged || fpsChanged else { return }
+
+        if bitrateChanged {
+            applyBitrateProperties(to: activeSession, bitrateBps: clampedBps)
+            appliedBitrateBps = clampedBps
+        }
+        if fpsChanged {
+            VTSessionSetProperty(
+                activeSession,
+                key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                value: NSNumber(value: nextFps)
+            )
+            appliedExpectedFps = nextFps
+        }
+        if gopChanged || fpsChanged {
+            VTSessionSetProperty(
+                activeSession,
+                key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                value: NSNumber(value: gopFrames)
+            )
+            VTSessionSetProperty(
+                activeSession,
+                key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                value: NSNumber(value: Double(gopFrames) / Double(max(1, nextFps)))
+            )
+            appliedGopFrames = gopFrames
+        }
     }
 
     func requestKeyFrame(force: Bool = false) {
@@ -155,24 +191,26 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let inputPixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer)
 
+        stateLock.lock()
+        guard acceptingFrames && !isStopped else {
+            stateLock.unlock()
+            return
+        }
+        let shouldForceKey = forceNextKeyframe
+        forceNextKeyframe = false
+        stateLock.unlock()
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let duration = CMSampleBufferGetDuration(sampleBuffer)
+        let frameProps: CFDictionary? = shouldForceKey
+            ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
+            : nil
+
         let encodeStatus: OSStatus
         do {
             sessionLock.lock()
             defer { sessionLock.unlock() }
             guard let activeSession = session else { return }
-
-            stateLock.lock()
-            let stopped = isStopped
-            let shouldForceKey = forceNextKeyframe
-            forceNextKeyframe = false
-            stateLock.unlock()
-            guard !stopped else { return }
-
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            let duration = CMSampleBufferGetDuration(sampleBuffer)
-            let frameProps: CFDictionary? = shouldForceKey
-                ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
-                : nil
 
             var infoFlagsOut = VTEncodeInfoFlags()
             encodeStatus = VTCompressionSessionEncodeFrame(
@@ -197,18 +235,46 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         }
     }
 
-    func stop() {
-        stateLock.lock()
-        isStopped = true
-        stateLock.unlock()
+    func stop(drain: Bool = false) {
+        if drain {
+            // Stop accepting new camera frames first, while keeping `isStopped == false`
+            // so `VTCompressionSessionCompleteFrames` flushes the final 1-3 encoded frames
+            // into Rust `MobileEpochSpool` before the session is invalidated.
+            stateLock.lock()
+            acceptingFrames = false
+            stateLock.unlock()
 
-        sessionLock.lock()
-        defer { sessionLock.unlock() }
-        guard let activeSession = session else { return }
-        session = nil
+            sessionLock.lock()
+            let activeSession = session
+            session = nil
+            sessionLock.unlock()
 
-        VTCompressionSessionCompleteFrames(activeSession, untilPresentationTimeStamp: .invalid)
-        VTCompressionSessionInvalidate(activeSession)
+            if let activeSession {
+                VTCompressionSessionCompleteFrames(activeSession, untilPresentationTimeStamp: .invalid)
+                stateLock.lock()
+                isStopped = true
+                stateLock.unlock()
+                VTCompressionSessionInvalidate(activeSession)
+            } else {
+                stateLock.lock()
+                isStopped = true
+                stateLock.unlock()
+            }
+        } else {
+            stateLock.lock()
+            acceptingFrames = false
+            isStopped = true
+            stateLock.unlock()
+
+            sessionLock.lock()
+            let activeSession = session
+            session = nil
+            sessionLock.unlock()
+
+            if let activeSession {
+                VTCompressionSessionInvalidate(activeSession)
+            }
+        }
     }
 
     private func applyBitrateProperties(to session: VTCompressionSession, bitrateBps: Int32) {
@@ -282,52 +348,55 @@ final class VideoToolboxEncoder: @unchecked Sendable {
             return
         }
 
-        stateLock.lock()
-        let stopped = isStopped
-        stateLock.unlock()
-        guard !stopped else { return }
-
-        var isKeyframe = true
-        if let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
-           let first = (rawAttachments as NSArray).firstObject as? NSDictionary,
-           (first[kCMSampleAttachmentKey_NotSync] as? Bool) == true
-        {
-            isKeyframe = false
-        }
+        let isKeyframe = isHevcSampleBufferKeyframe(sampleBuffer)
+        let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer)
 
         var csdData = Data()
         var nalLenSize: UInt8 = 4
         var colorSpecToReport: ColorSpec?
-        if let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
-            stateLock.lock()
-            let formatChanged = cachedFormatDesc.map {
-                !CMFormatDescriptionEqual(formatDesc, otherFormatDescription: $0)
-            } ?? true
+
+        stateLock.lock()
+        if isStopped {
+            stateLock.unlock()
+            return
+        }
+        if let formatDesc {
+            let samePtr = (cachedFormatDesc === formatDesc)
+            let formatChanged: Bool
+            if samePtr {
+                formatChanged = false
+            } else if let prevDesc = cachedFormatDesc {
+                formatChanged = !CMFormatDescriptionEqual(formatDesc, otherFormatDescription: prevDesc)
+            } else {
+                formatChanged = true
+            }
             if formatChanged {
                 let extracted = extractHevcCsd(from: formatDesc)
                 cachedFormatDesc = formatDesc
                 cachedCsdAnnexb = extracted.0
                 cachedNalLenSize = extracted.1
+            } else if !samePtr {
+                cachedFormatDesc = formatDesc
             }
             if formatChanged || inputPixelFormat != cachedInputPixelFormat || cachedColorSpec == nil {
                 let derivedSpec = Self.extractColorSpec(from: formatDesc, inputPixelFormat: inputPixelFormat)
                 cachedInputPixelFormat = inputPixelFormat
                 if derivedSpec != cachedColorSpec {
                     cachedColorSpec = derivedSpec
-                    colorSpecToReport = derivedSpec
+                    needsTrackColorSpecSync = true
                 }
             }
-            if colorSpecToReport == nil && isKeyframe, let spec = cachedColorSpec {
-                // Re-sync Rust track ColorSpec on keyframes so Level 0 track restarts stay race-free;
-                // MediaIngestEngine::update_track_color_spec deduplicates unchanged specs with zero wire traffic.
+            if needsTrackColorSpecSync, let spec = cachedColorSpec {
+                needsTrackColorSpecSync = false
                 colorSpecToReport = spec
             }
             if isKeyframe {
                 csdData = cachedCsdAnnexb
             }
             nalLenSize = cachedNalLenSize
-            stateLock.unlock()
         }
+        stateLock.unlock()
+
         if let colorSpecToReport {
             client.updateTrackColorSpec(colorSpec: colorSpecToReport)
         }

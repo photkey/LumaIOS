@@ -3,7 +3,9 @@ import SwiftUI
 struct BlackoutLockView: View {
     let controller: LumaController
 
+    @State private var hintVisible: Bool = true
     @State private var tapped: Bool = false
+    @State private var lastTapUptime: TimeInterval = 0
     @State private var fadeTask: Task<Void, Never>?
 
     var body: some View {
@@ -14,32 +16,55 @@ struct BlackoutLockView: View {
                 .font(.system(size: 13))
                 .tracking(0.25)
                 .foregroundStyle(tapped ? LumaPalette.blackoutHintTapped : LumaPalette.blackoutHint)
+                .opacity(hintVisible ? 1.0 : 0.0)
                 .padding(.bottom, 26)
+                .allowsHitTesting(false)
         }
         .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            fadeTask?.cancel()
-            controller.exitBlackout()
-        }
-        .onTapGesture(count: 1) {
-            triggerTapFeedback()
+        .gesture(
+            SpatialTapGesture(count: 1)
+                .onEnded { _ in
+                    handleTap()
+                }
+        )
+        .onAppear {
+            hintVisible = true
+            tapped = false
+            scheduleFadeToPureBlack(afterMs: 2000)
         }
         .onDisappear {
             fadeTask?.cancel()
+            fadeTask = nil
         }
     }
 
-    private func triggerTapFeedback() {
-        withAnimation(.easeOut(duration: 0.16)) {
+    private func handleTap() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastTapUptime > 0 && (now - lastTapUptime) <= 0.32 {
+            lastTapUptime = 0
+            fadeTask?.cancel()
+            fadeTask = nil
+            controller.exitBlackout()
+            return
+        }
+        lastTapUptime = now
+        withAnimation(.easeOut(duration: 0.14)) {
+            hintVisible = true
             tapped = true
         }
+        scheduleFadeToPureBlack(afterMs: 2000)
+    }
+
+    private func scheduleFadeToPureBlack(afterMs: Int) {
         fadeTask?.cancel()
-        fadeTask = Task {
-            try? await Task.sleep(for: .milliseconds(1200))
+        fadeTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(afterMs))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(.easeOut(duration: 0.35)) {
                 tapped = false
+                hintVisible = false
             }
         }
     }

@@ -4,9 +4,23 @@ import CoreVideo
 import Foundation
 import LumaCore
 
-private struct SizeKey: Hashable {
+struct CaptureSizeKey: Hashable {
     let width: Int32
     let height: Int32
+}
+
+struct CachedLensFormatCatalog {
+    let device: AVCaptureDevice
+    let descriptor: PhysicalCameraDescriptor
+    let maxFullFov: Float
+    let formatsBySize: [CaptureSizeKey: [AVCaptureDevice.Format]]
+}
+
+struct CapabilityDiscoveryResult {
+    let capabilities: DeviceCapabilities
+    let defaultPrimaryLensId: String
+    let lensCatalogById: [String: CachedLensFormatCatalog]
+    let orderedDevices: [AVCaptureDevice]
 }
 
 private let kMinDynamicDim: Int32 = 240
@@ -241,6 +255,38 @@ extension CaptureEngine {
         return bestMatch
     }
 
+    static func clampFrameDuration(
+        on format: AVCaptureDevice.Format,
+        fps: Int32
+    ) -> CMTime? {
+        let targetFps = Double(max(1, fps))
+        let requestedDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+        guard let matchedRange = format.videoSupportedFrameRateRanges.first(where: { range in
+            range.minFrameRate <= targetFps + 0.01 && range.maxFrameRate >= targetFps - 0.01
+        }) else {
+            return nil
+        }
+        return CMTimeClampToRange(
+            requestedDuration,
+            range: CMTimeRangeFromTimeToTime(
+                start: matchedRange.minFrameDuration,
+                end: matchedRange.maxFrameDuration
+            )
+        )
+    }
+
+    static func selectBestFormat(
+        in catalog: CachedLensFormatCatalog,
+        width: Int32,
+        height: Int32,
+        fps: Int32
+    ) -> (AVCaptureDevice.Format, CMTime)? {
+        guard let bucket = catalog.formatsBySize[CaptureSizeKey(width: width, height: height)] else {
+            return nil
+        }
+        return selectBestFormat(in: bucket, maxFullFov: catalog.maxFullFov, fps: fps)
+    }
+
     static func selectBestFormat(
         device: AVCaptureDevice,
         width: Int32,
@@ -264,10 +310,11 @@ extension CaptureEngine {
     static func discoverCapabilities(
         bluetoothAudio: Bool,
         persistedLocalLens: LocalLensPersistenceState? = nil
-    ) -> (capabilities: DeviceCapabilities, defaultPrimaryLensId: String) {
+    ) -> CapabilityDiscoveryResult {
         let discovered = discoverPhysicalCameras()
 
         var probedHardwareById: [String: ProbedLensHardware] = [:]
+        var lensCatalogById: [String: CachedLensFormatCatalog] = [:]
         var liveProfiles: [MediaProfile] = []
         var recordProfiles: [MediaProfile] = []
 
@@ -279,7 +326,7 @@ extension CaptureEngine {
             var minIso = Self.safeRoundedInt32(Double(device.activeFormat.minISO), fallback: 50, min: 10, max: 100_000)
             var maxIso = Self.safeRoundedInt32(Double(device.activeFormat.maxISO), fallback: 3200, min: 100, max: 1_000_000)
             var maxFullFov: Float = 0
-            var formatsBySize: [SizeKey: [AVCaptureDevice.Format]] = [:]
+            var formatsBySize: [CaptureSizeKey: [AVCaptureDevice.Format]] = [:]
 
             for fmt in device.formats {
                 let fmtMinExp = Self.safeDurationNs(fmt.minExposureDuration, fallback: 0)
@@ -296,9 +343,16 @@ extension CaptureEngine {
                     if fmt.videoFieldOfView > maxFullFov {
                         maxFullFov = fmt.videoFieldOfView
                     }
-                    formatsBySize[SizeKey(width: dims.width, height: dims.height), default: []].append(fmt)
+                    formatsBySize[CaptureSizeKey(width: dims.width, height: dims.height), default: []].append(fmt)
                 }
             }
+
+            lensCatalogById[device.uniqueID] = CachedLensFormatCatalog(
+                device: device,
+                descriptor: entry.descriptor,
+                maxFullFov: maxFullFov,
+                formatsBySize: formatsBySize
+            )
 
             let minZoomX100 = Self.safeRoundedInt32(Double(device.minAvailableVideoZoomFactor) * 100.0, fallback: 100, min: 50, max: 1000)
             let maxZoomX100 = max(
@@ -339,7 +393,7 @@ extension CaptureEngine {
             var fallbackVideoW: Int32 = 0
             var fallbackVideoH: Int32 = 0
             var hasAnyFullFovFormat = false
-            var discoveredSizes: [SizeKey: (fullFov: [AVFrameRateRange], cropped: [AVFrameRateRange])] = [:]
+            var discoveredSizes: [CaptureSizeKey: (fullFov: [AVFrameRateRange], cropped: [AVFrameRateRange])] = [:]
 
             let sortedSizes = formatsBySize.keys.sorted { lhs, rhs in
                 let areaL = Int64(lhs.width) * Int64(lhs.height)
@@ -585,6 +639,11 @@ extension CaptureEngine {
             currentSelection: selection,
             localSelectionOverride: initialLocalOverride
         )
-        return (caps, defaultPrimaryLensId)
+        return CapabilityDiscoveryResult(
+            capabilities: caps,
+            defaultPrimaryLensId: defaultPrimaryLensId,
+            lensCatalogById: lensCatalogById,
+            orderedDevices: visibleEntries.map(\.device)
+        )
     }
 }

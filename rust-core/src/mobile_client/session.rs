@@ -25,7 +25,7 @@ use crate::crypto::{
     derive_secret_key_from_seed, jitter_duration, load_or_create_secret_key, write_file_atomic,
 };
 use crate::mobile_client::spool::{
-    BackfillPoll, MobileEpochSpool, STREAMING_BACKFILL_MIN_AGE_MS, SpoolAppendOutcome,
+    BackfillBatchPoll, MobileEpochSpool, STREAMING_BACKFILL_MIN_AGE_MS, SpoolAppendOutcome,
 };
 use crate::protocol::{
     ALPN_LTP_V2, BACKFILL_INFLIGHT_DRAIN_MAX_BYTES, BACKFILL_INFLIGHT_STREAMING_MAX_BYTES,
@@ -38,7 +38,7 @@ use crate::protocol::{
     TrackBeginParams, TrackStopReason, TransportPolicy, UNI_STREAM_BACKFILL,
     UNI_STREAM_LIVE_FRAME, accept_ctrl_uni, annexb_has_parameter_sets, encode_endpoint_id,
     extract_hevc_sps_max_sub_layers_minus1, extract_hevc_tid, format_protocol_version_mismatch,
-    hvcc_to_annexb, next_conn_gen, normalize_device_code, open_ctrl_uni, parse_endpoint_id,
+    hvcc_to_annexb_bytes, next_conn_gen, normalize_device_code, open_ctrl_uni, parse_endpoint_id,
     read_ctrl_msg, reject_ctrl_uni, write_ctrl_msg,
 };
 use crate::registry::acquire_device_code_udp;
@@ -268,6 +268,8 @@ pub(crate) struct MediaIngest {
     listener: Arc<Box<dyn MobileEventListener>>,
     mode_atomic: AtomicU8,
     epoch_atomic: AtomicU32,
+    drain_active: AtomicBool,
+    drain_state_lock: Mutex<()>,
     live_notify: Arc<Notify>,
     backfill_notify: Arc<Notify>,
     ctrl_forward_tx: RwLock<Option<mpsc::UnboundedSender<ClientMsg>>>,
@@ -287,6 +289,8 @@ impl MediaIngest {
             listener,
             mode_atomic: AtomicU8::new(MODE_STANDBY),
             epoch_atomic: AtomicU32::new(0),
+            drain_active: AtomicBool::new(false),
+            drain_state_lock: Mutex::new(()),
             live_notify: Arc::new(Notify::new()),
             backfill_notify: Arc::new(Notify::new()),
             ctrl_forward_tx: RwLock::new(None),
@@ -332,6 +336,28 @@ impl MediaIngest {
         matches!(self.current_mode(), MODE_LIVE | MODE_RECORD)
     }
 
+    pub(crate) fn sync_backfill_drain_state(&self) {
+        let _g = self
+            .drain_state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mode = self.mode_atomic.load(Ordering::Acquire);
+        let remaining = if mode == MODE_RECORD {
+            0
+        } else {
+            self.spool.unacked_frames()
+        };
+        let want_active = mode != MODE_RECORD && remaining > 0;
+        let was_active = self.drain_active.swap(want_active, Ordering::AcqRel);
+        if was_active != want_active {
+            self.listener
+                .on_event(MobileEvent::BackfillDrainStateChanged {
+                    active: want_active,
+                    remaining_frames: remaining,
+                });
+        }
+    }
+
     fn set_memory_pressure(&self, under_pressure: bool) {
         self.spool.set_memory_pressure(under_pressure);
         let cap = if under_pressure {
@@ -368,10 +394,13 @@ impl MediaIngest {
     }
 
     fn reset_to_standby(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.reset_track_state_locked(&mut g);
-        g.current_epoch = 0;
-        g.configured_live_bitrate_bps = 0;
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.reset_track_state_locked(&mut g);
+            g.current_epoch = 0;
+            g.configured_live_bitrate_bps = 0;
+        }
+        self.sync_backfill_drain_state();
     }
 
     fn set_mode_epoch_hint(&self, hw_mode: u8, epoch: u32) {
@@ -397,6 +426,7 @@ impl MediaIngest {
                 }
             }
         }
+        self.sync_backfill_drain_state();
         self.backfill_notify.notify_waiters();
     }
 
@@ -484,6 +514,7 @@ impl MediaIngest {
         });
         self.mode_atomic.store(params.mode, Ordering::Release);
         self.epoch_atomic.store(params.epoch, Ordering::Release);
+        self.sync_backfill_drain_state();
         self.live_notify.notify_waiters();
         self.backfill_notify.notify_waiters();
         Ok(())
@@ -525,9 +556,9 @@ impl MediaIngest {
         capture_mono_us: i64,
         is_keyframe: bool,
     ) -> Result<(), ClientError> {
-        let out = hvcc_to_annexb(hvcc_data, nal_len_size, csd_annexb, is_keyframe)
+        let out = hvcc_to_annexb_bytes(hvcc_data, nal_len_size, csd_annexb, is_keyframe)
             .map_err(ClientError::Codec)?;
-        self.push_prepared_annexb(Bytes::from(out), capture_mono_us, is_keyframe)
+        self.push_prepared_annexb(out, capture_mono_us, is_keyframe)
     }
 
     fn push_prepared_annexb(
@@ -660,6 +691,7 @@ impl MediaIngest {
                         stop_reason: TrackStopReason::StorageFull,
                     });
                     self.listener.on_event(MobileEvent::StorageFull { epoch });
+                    self.sync_backfill_drain_state();
                     self.backfill_notify.notify_waiters();
                     return Ok(());
                 }
@@ -747,6 +779,7 @@ impl MediaIngest {
             total_frames,
             stop_reason: TrackStopReason::Normal,
         });
+        self.sync_backfill_drain_state();
         self.backfill_notify.notify_waiters();
         Ok(())
     }
@@ -2079,6 +2112,7 @@ impl LumaMobileClient {
         }
         self.shared.ingest.reset_to_standby();
         self.shared.spool.abandon_all();
+        self.shared.ingest.sync_backfill_drain_state();
     }
 }
 
@@ -3456,10 +3490,12 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
             shared
                 .spool
                 .update_watermark(epoch, contiguous_frames, complete);
+            shared.ingest.sync_backfill_drain_state();
             shared.watermark_notify.notify_waiters();
         }
         HostMsg::ArchiveDrained { epoch } => {
             shared.spool.abandon_epoch(epoch);
+            shared.ingest.sync_backfill_drain_state();
             shared.watermark_notify.notify_waiters();
         }
         HostMsg::UpdateTransportPolicy(policy) => {
@@ -3541,7 +3577,7 @@ struct InFlightLiveStream {
     sent_at: Instant,
     is_irap: bool,
     stream: SendStream,
-    stopped: StoppedFuture,
+    stopped: Option<StoppedFuture>,
 }
 
 fn reap_ready_in_flight(in_flight: &mut Vec<InFlightLiveStream>) -> usize {
@@ -3550,7 +3586,11 @@ fn reap_ready_in_flight(in_flight: &mut Vec<InFlightLiveStream>) -> usize {
     let mut reaped = 0usize;
     let mut i = 0;
     while i < in_flight.len() {
-        if in_flight[i].stopped.as_mut().poll(&mut cx).is_ready() {
+        let is_done = match in_flight[i].stopped.as_mut() {
+            Some(fut) => fut.as_mut().poll(&mut cx).is_ready(),
+            None => in_flight[i].stream.priority().is_err(),
+        };
+        if is_done {
             in_flight.swap_remove(i);
             reaped += 1;
         } else {
@@ -3568,7 +3608,23 @@ async fn wait_any_in_flight_done(in_flight: &mut Vec<InFlightLiveStream>) -> usi
             let mut completed = 0usize;
             let mut i = 0;
             while i < in_flight.len() {
-                if in_flight[i].stopped.as_mut().poll(cx).is_ready() {
+                let entry = &mut in_flight[i];
+                if entry.stopped.is_none() && entry.stream.priority().is_err() {
+                    in_flight.swap_remove(i);
+                    completed += 1;
+                    continue;
+                }
+                if entry.stopped.is_none() {
+                    entry.stopped = Some(Box::pin(entry.stream.stopped()));
+                }
+                if entry
+                    .stopped
+                    .as_mut()
+                    .expect("initialized stopped future")
+                    .as_mut()
+                    .poll(cx)
+                    .is_ready()
+                {
                     in_flight.swap_remove(i);
                     completed += 1;
                 } else {
@@ -3828,12 +3884,30 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     }
 }
 
+#[inline]
+fn sample_live_conn_rtt_us(conn: &Connection, shared: &SessionShared) -> u64 {
+    let paths = conn.paths();
+    let live_rtt = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next())
+        .map(|p| p.rtt().as_micros() as u64)
+        .unwrap_or(0);
+    if live_rtt > 0 {
+        live_rtt
+    } else {
+        shared.srtt_us.load(Ordering::Acquire)
+    }
+}
+
 async fn run_live_sender_loop(
     shared: Arc<SessionShared>,
     conn: Connection,
     shutdown: CancellationToken,
 ) {
+    const HDR_WIRE_LEN: usize = 1 + LTP_FRAME_HEADER_LEN;
     let mut state = LiveSenderState::new();
+    let mut hdr_slab = bytes::BytesMut::with_capacity(4096);
 
     loop {
         if shutdown.is_cancelled() {
@@ -3847,7 +3921,7 @@ async fn run_live_sender_loop(
             shared.ingest.current_and_target_live_bitrate();
         let now = Instant::now();
         let (non_irap_timeout, irap_timeout) =
-            compute_live_stall_timeouts(shared.srtt_us.load(Ordering::Acquire));
+            compute_live_stall_timeouts(sample_live_conn_rtt_us(&conn, &shared));
         let oldest_age = state
             .oldest_sent()
             .map(|t| now.saturating_duration_since(t))
@@ -3977,11 +4051,14 @@ async fn run_live_sender_loop(
         let _ = send_stream.set_incremental(false);
         let _ = send_stream.set_priority(prio);
 
-        // Zero-copy vectored write (`[1B kind=0x02 || 32B header]` + shared `Bytes` annexb).
-        let mut hdr_wire = [0u8; 1 + LTP_FRAME_HEADER_LEN];
-        hdr_wire[0] = UNI_STREAM_LIVE_FRAME;
-        hdr_wire[1..].copy_from_slice(&frame.header.encode());
-        let mut chunks = [Bytes::copy_from_slice(&hdr_wire), frame.annexb.clone()];
+        // Zero-copy vectored write (`[1B kind=0x02 || 32B header]` from pooled slab + shared `Bytes` annexb).
+        if hdr_slab.capacity() < HDR_WIRE_LEN {
+            hdr_slab.reserve(4096);
+        }
+        hdr_slab.extend_from_slice(&[UNI_STREAM_LIVE_FRAME]);
+        hdr_slab.extend_from_slice(&frame.header.encode());
+        let hdr_bytes = hdr_slab.split().freeze();
+        let mut chunks = [hdr_bytes, frame.annexb.clone()];
         let write_outcome = drive_live_stream_op(
             &shared,
             &shutdown,
@@ -4014,14 +4091,25 @@ async fn run_live_sender_loop(
         let _ = send_stream.finish();
 
         let sent_at = Instant::now();
-        let stopped: StoppedFuture = Box::pin(send_stream.stopped());
         state.in_flight.push(InFlightLiveStream {
             sent_at,
             is_irap: frame_is_irap,
             stream: send_stream,
-            stopped,
+            stopped: None,
         });
     }
+}
+
+const BACKFILL_CHUNK_MAX_BYTES: usize = 1024 * 1024;
+const BACKFILL_CHUNK_MAX_FRAMES: usize = 32;
+
+struct BackfillStreamWriteDone {
+    stream: Option<SendStream>,
+    epoch: u32,
+    first_frame_id: u32,
+    sent_records: Vec<(u32, usize)>,
+    stalled: bool,
+    fatal_err: bool,
 }
 
 async fn run_backfill_sender_loop(
@@ -4029,9 +4117,11 @@ async fn run_backfill_sender_loop(
     conn: Connection,
     shutdown: CancellationToken,
 ) {
-    let mut streams: Vec<SendStream> = Vec::with_capacity(BACKFILL_DRAIN_STREAMS);
-    let mut rr_cursor: usize = 0;
+    let mut idle_streams: Vec<SendStream> = Vec::with_capacity(BACKFILL_DRAIN_STREAMS);
+    let mut active_writes: tokio::task::JoinSet<BackfillStreamWriteDone> =
+        tokio::task::JoinSet::new();
     let mut sent_in_flight: VecDeque<(u32, u32, usize)> = VecDeque::new();
+    let mut pending_write_bytes: usize = 0;
     let mut in_flight_bytes: usize = 0;
     let mut last_acked_snapshot: HashMap<u32, u32> = HashMap::new();
     let mut last_drain_progress = Instant::now();
@@ -4039,6 +4129,41 @@ async fn run_backfill_sender_loop(
     loop {
         if shutdown.is_cancelled() {
             break;
+        }
+
+        while let Some(joined) = active_writes.try_join_next() {
+            let Ok(done) = joined else {
+                continue;
+            };
+            let chunk_bytes: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
+            pending_write_bytes = pending_write_bytes.saturating_sub(chunk_bytes);
+            if done.fatal_err {
+                active_writes.abort_all();
+                for mut s in idle_streams {
+                    let _ = s.finish();
+                }
+                return;
+            }
+            if done.stalled {
+                if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
+                    active_writes.abort_all();
+                    for mut s in idle_streams {
+                        let _ = s.finish();
+                    }
+                    return;
+                }
+                shared
+                    .spool
+                    .rewind_backfill_cursor(done.epoch, done.first_frame_id);
+                continue;
+            }
+            if let Some(s) = done.stream {
+                idle_streams.push(s);
+            }
+            for (fid, sz) in done.sent_records {
+                in_flight_bytes += sz;
+                sent_in_flight.push_back((done.epoch, fid, sz));
+            }
         }
 
         // Reclaim in-flight bytes acknowledged via HostMsg::ArchiveWatermark.
@@ -4064,7 +4189,8 @@ async fn run_backfill_sender_loop(
         }
 
         let is_streaming = shared.ingest.is_streaming();
-        if is_streaming || ack_advanced || in_flight_bytes == 0 {
+        let total_inflight = in_flight_bytes.saturating_add(pending_write_bytes);
+        if is_streaming || ack_advanced || total_inflight == 0 {
             last_drain_progress = Instant::now();
         }
         let desired_streams = if is_streaming {
@@ -4072,14 +4198,14 @@ async fn run_backfill_sender_loop(
         } else {
             BACKFILL_DRAIN_STREAMS
         };
-        while streams.len() > desired_streams {
-            if let Some(mut extra) = streams.pop() {
-                let _ = extra.finish();
-            }
+        while idle_streams.len() + active_writes.len() > desired_streams
+            && let Some(mut extra) = idle_streams.pop()
+        {
+            let _ = extra.finish();
         }
 
         let cap = compute_backfill_inflight_cap(&conn, is_streaming);
-        if in_flight_bytes >= cap {
+        if total_inflight >= cap || active_writes.len() >= desired_streams {
             if !is_streaming
                 && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
                 && shared.maybe_trigger_cellular_fast_failover("backfill_watermark_stall")
@@ -4090,114 +4216,247 @@ async fn run_backfill_sender_loop(
                 .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
+                    if let Ok(done) = joined {
+                        let chunk_bytes: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
+                        pending_write_bytes = pending_write_bytes.saturating_sub(chunk_bytes);
+                        if done.fatal_err {
+                            break;
+                        }
+                        if done.stalled {
+                            if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
+                                break;
+                            }
+                            shared.spool.rewind_backfill_cursor(done.epoch, done.first_frame_id);
+                            continue;
+                        }
+                        if let Some(s) = done.stream {
+                            idle_streams.push(s);
+                        }
+                        for (fid, sz) in done.sent_records {
+                            in_flight_bytes += sz;
+                            sent_in_flight.push_back((done.epoch, fid, sz));
+                        }
+                    }
+                    continue;
+                }
                 _ = shared.watermark_notify.notified() => continue,
                 _ = shared.ingest.backfill_notify.notified() => continue,
                 _ = sleep_until_opt(failover_deadline) => continue,
             }
         }
 
-        let now_mono_ms = (clock_mono_us() / 1_000).max(0) as u64;
-        let (epoch, frame) =
-            match shared
-                .spool
-                .next_backfill_frame(now_mono_ms, STREAMING_BACKFILL_MIN_AGE_MS)
-            {
-                Ok(BackfillPoll::Frame(ep, f)) => (ep, f),
-                Ok(BackfillPoll::Wait(dur)) => {
-                    let wake = Instant::now() + dur;
-                    tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        _ = shared.ingest.backfill_notify.notified() => continue,
-                        _ = shared.watermark_notify.notified() => continue,
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => continue,
-                    }
-                }
-                Ok(BackfillPoll::Idle) => {
-                    if !is_streaming
-                        && in_flight_bytes > 0
-                        && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
-                        && shared.maybe_trigger_cellular_fast_failover("backfill_tail_stall")
-                    {
-                        break;
-                    }
-                    let failover_deadline = (!is_streaming
-                        && in_flight_bytes > 0
-                        && shared.can_cellular_fast_failover())
-                    .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
-                    tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        _ = shared.ingest.backfill_notify.notified() => continue,
-                        _ = shared.watermark_notify.notified() => continue,
-                        _ = sleep_until_opt(failover_deadline) => continue,
-                    }
-                }
-                Err(err) => {
-                    warn!("spool next_backfill_frame error: {err}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-
-        let Ok(payload_len) = u32::try_from(frame.annexb.len()) else {
-            continue;
+        let chunk_budget = if is_streaming {
+            256 * 1024
+        } else {
+            BACKFILL_CHUNK_MAX_BYTES.min(cap.saturating_sub(total_inflight).max(64 * 1024))
         };
-        let record_len = 4 + LTP_FRAME_HEADER_LEN + frame.annexb.len();
+        let max_frames = if is_streaming {
+            8
+        } else {
+            BACKFILL_CHUNK_MAX_FRAMES
+        };
+        let now_mono_ms = (clock_mono_us() / 1_000).max(0) as u64;
+        let (epoch, first_frame_id, frames) = match shared
+            .spool
+            .next_backfill_batch_async(
+                now_mono_ms,
+                STREAMING_BACKFILL_MIN_AGE_MS,
+                chunk_budget,
+                max_frames,
+            )
+            .await
+        {
+            Ok(BackfillBatchPoll::Batch {
+                epoch,
+                first_frame_id,
+                frames,
+            }) => (epoch, first_frame_id, frames),
+            Ok(BackfillBatchPoll::Wait(dur)) => {
+                let wake = Instant::now() + dur;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
+                        if let Ok(done) = joined {
+                            let cb: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
+                            pending_write_bytes = pending_write_bytes.saturating_sub(cb);
+                            if done.fatal_err {
+                                break;
+                            }
+                            if done.stalled {
+                                if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
+                                    break;
+                                }
+                                shared.spool.rewind_backfill_cursor(done.epoch, done.first_frame_id);
+                            } else {
+                                if let Some(s) = done.stream {
+                                    idle_streams.push(s);
+                                }
+                                for (fid, sz) in done.sent_records {
+                                    in_flight_bytes += sz;
+                                    sent_in_flight.push_back((done.epoch, fid, sz));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ = shared.ingest.backfill_notify.notified() => continue,
+                    _ = shared.watermark_notify.notified() => continue,
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => continue,
+                }
+            }
+            Ok(BackfillBatchPoll::Idle) => {
+                if !is_streaming
+                    && total_inflight > 0
+                    && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
+                    && shared.maybe_trigger_cellular_fast_failover("backfill_tail_stall")
+                {
+                    break;
+                }
+                let failover_deadline = (!is_streaming
+                    && total_inflight > 0
+                    && shared.can_cellular_fast_failover())
+                .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
+                        if let Ok(done) = joined {
+                            let cb: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
+                            pending_write_bytes = pending_write_bytes.saturating_sub(cb);
+                            if done.fatal_err {
+                                break;
+                            }
+                            if done.stalled {
+                                if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
+                                    break;
+                                }
+                                shared.spool.rewind_backfill_cursor(done.epoch, done.first_frame_id);
+                            } else {
+                                if let Some(s) = done.stream {
+                                    idle_streams.push(s);
+                                }
+                                for (fid, sz) in done.sent_records {
+                                    in_flight_bytes += sz;
+                                    sent_in_flight.push_back((done.epoch, fid, sz));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ = shared.ingest.backfill_notify.notified() => continue,
+                    _ = shared.watermark_notify.notified() => continue,
+                    _ = sleep_until_opt(failover_deadline) => continue,
+                }
+            }
+            Err(err) => {
+                warn!("spool next_backfill_batch_async error: {err}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
 
-        while streams.len() < desired_streams {
-            let mut s = match conn.open_uni().await {
-                Ok(s) => s,
-                Err(_) => break,
+        let mut stream = if let Some(s) = idle_streams.pop() {
+            s
+        } else {
+            let Ok(mut s) = conn.open_uni().await else {
+                break;
             };
             let _ = s.set_incremental(false);
             let _ = s.set_priority(PRIO_BACKFILL);
             if s.write_all(&[UNI_STREAM_BACKFILL]).await.is_err() {
                 break;
             }
-            streams.push(s);
+            s
+        };
+
+        // Pack all 36-byte frame headers of the batch into a single contiguous slab and build
+        // a zero-copy vectored chunk list `[hdr_0, annexb_0, hdr_1, annexb_1, ...]`.
+        const REC_HDR_LEN: usize = 4 + LTP_FRAME_HEADER_LEN;
+        let mut hdr_slab = bytes::BytesMut::with_capacity(frames.len() * REC_HDR_LEN);
+        let mut chunks: Vec<Bytes> = Vec::with_capacity(frames.len() * 2);
+        let mut sent_records: Vec<(u32, usize)> = Vec::with_capacity(frames.len());
+        let mut batch_wire_bytes = 0usize;
+
+        for frame in frames {
+            let Ok(payload_len) = u32::try_from(frame.annexb.len()) else {
+                continue;
+            };
+            let rec_len = REC_HDR_LEN + frame.annexb.len();
+            hdr_slab.extend_from_slice(&payload_len.to_le_bytes());
+            hdr_slab.extend_from_slice(&frame.header.encode());
+            let hdr_bytes = hdr_slab.split().freeze();
+            chunks.push(hdr_bytes);
+            chunks.push(frame.annexb);
+            sent_records.push((frame.header.frame_id, rec_len));
+            batch_wire_bytes += rec_len;
         }
-        if streams.is_empty() {
-            break;
+        if chunks.is_empty() {
+            idle_streams.push(stream);
+            continue;
         }
 
-        let slot_idx = rr_cursor % streams.len();
-        rr_cursor = rr_cursor.wrapping_add(1);
-
-        // Zero-copy vectored write (`[4B len || 32B header]` + shared `Bytes` annexb).
-        let mut rec_hdr = [0u8; 4 + LTP_FRAME_HEADER_LEN];
-        rec_hdr[0..4].copy_from_slice(&payload_len.to_le_bytes());
-        rec_hdr[4..].copy_from_slice(&frame.header.encode());
-        let mut chunks = [Bytes::copy_from_slice(&rec_hdr), frame.annexb.clone()];
-        if !is_streaming && shared.can_cellular_fast_failover() {
-            match tokio::time::timeout(
-                CELLULAR_BACKFILL_STALL_TIMEOUT,
-                streams[slot_idx].write_all_chunks(&mut chunks),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
-                        break;
+        pending_write_bytes += batch_wire_bytes;
+        let use_stall_timeout = !is_streaming && shared.can_cellular_fast_failover();
+        active_writes.spawn(async move {
+            if use_stall_timeout {
+                match tokio::time::timeout(
+                    CELLULAR_BACKFILL_STALL_TIMEOUT,
+                    stream.write_all_chunks(&mut chunks),
+                )
+                .await
+                {
+                    Ok(Ok(())) => BackfillStreamWriteDone {
+                        stream: Some(stream),
+                        epoch,
+                        first_frame_id,
+                        sent_records,
+                        stalled: false,
+                        fatal_err: false,
+                    },
+                    Ok(Err(_)) => BackfillStreamWriteDone {
+                        stream: None,
+                        epoch,
+                        first_frame_id,
+                        sent_records,
+                        stalled: false,
+                        fatal_err: true,
+                    },
+                    Err(_) => {
+                        let _ = stream.reset(0u32.into());
+                        BackfillStreamWriteDone {
+                            stream: None,
+                            epoch,
+                            first_frame_id,
+                            sent_records,
+                            stalled: true,
+                            fatal_err: false,
+                        }
                     }
-                    // Failover is on cooldown: reset only the stalled stream slot, rewind the
-                    // spool cursor to this frame, and keep draining instead of exiting forever.
-                    let mut bad = streams.swap_remove(slot_idx);
-                    let _ = bad.reset(0u32.into());
-                    shared
-                        .spool
-                        .rewind_backfill_cursor(epoch, frame.header.frame_id);
-                    continue;
+                }
+            } else if stream.write_all_chunks(&mut chunks).await.is_ok() {
+                BackfillStreamWriteDone {
+                    stream: Some(stream),
+                    epoch,
+                    first_frame_id,
+                    sent_records,
+                    stalled: false,
+                    fatal_err: false,
+                }
+            } else {
+                BackfillStreamWriteDone {
+                    stream: None,
+                    epoch,
+                    first_frame_id,
+                    sent_records,
+                    stalled: false,
+                    fatal_err: true,
                 }
             }
-        } else if streams[slot_idx].write_all_chunks(&mut chunks).await.is_err() {
-            break;
-        }
-        in_flight_bytes += record_len;
-        sent_in_flight.push_back((epoch, frame.header.frame_id, record_len));
+        });
     }
 
-    for mut s in streams {
+    active_writes.abort_all();
+    for mut s in idle_streams {
         let _ = s.finish();
     }
 }
@@ -4266,6 +4525,7 @@ fn apply_remote_unpair(shared: &Arc<SessionShared>, emit_unpaired_ev: bool) {
     shared.teardown_session_only_sync(b"unpaired");
     shared.ingest.reset_to_standby();
     shared.spool.abandon_all();
+    shared.ingest.sync_backfill_drain_state();
     if let Some(ref mut caps) = *shared
         .last_capabilities
         .lock()

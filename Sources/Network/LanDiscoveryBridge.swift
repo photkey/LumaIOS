@@ -14,12 +14,26 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         let gateways: Set<String>
     }
 
+    private struct ProbeKey: Hashable {
+        let endpoint: NWEndpoint
+        let isIPv6: Bool
+    }
+
+    private struct ActiveBonjourProbe {
+        let connection: NWConnection
+        let timeoutItem: DispatchWorkItem
+    }
+
+    private static let pathReconcileDebounceMs: Int = 150
+    private static let bonjourProbeTimeoutSec: Double = 3.0
+
     private let client: LumaMobileClient
     private let onLocalNetworkPermissionChanged: (@Sendable (IosLocalNetworkPermissionState) -> Void)?
     private let queue = DispatchQueue(label: "com.luma.network.discovery", qos: .utility)
 
     private var pathMonitor: NWPathMonitor?
     private var wifiPathMonitor: NWPathMonitor?
+    private var pathReconcileDebounceItem: DispatchWorkItem?
     private var cellularStandbyMonitor: NWPathMonitor?
     private var cellularStandbyConn: NWConnection?
     private var cellularStandbyRetryWorkItem: DispatchWorkItem?
@@ -32,7 +46,8 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     private var browser: NWBrowser?
     private var browserGeneration: UInt64 = 0
     private var browserRetryWorkItem: DispatchWorkItem?
-    private var activeProbes: [NWEndpoint: NWConnection] = [:]
+    private var activeProbes: [ProbeKey: ActiveBonjourProbe] = [:]
+    private var resolvedEndpointsByService: [String: [NWEndpoint]] = [:]
     private var lastPathFingerprint: PathFingerprint?
     private var lastPathSatisfied: Bool = false
     private var lastUsesWiredEthernet: Bool = false
@@ -71,6 +86,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
     }
 
     deinit {
+        pathReconcileDebounceItem?.cancel()
         pathMonitor?.cancel()
         wifiPathMonitor?.cancel()
         cellularStandbyRetryWorkItem?.cancel()
@@ -81,8 +97,9 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         }
         browserRetryWorkItem?.cancel()
         browser?.cancel()
-        for (_, conn) in activeProbes {
-            conn.cancel()
+        for (_, probe) in activeProbes {
+            probe.timeoutItem.cancel()
+            probe.connection.cancel()
         }
     }
 
@@ -117,6 +134,8 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.lastReportedNetworkKind = .unknown
             self.lastReportedLocalNetState = .pending
             self.cellularStandbyEnabled = false
+            self.pathReconcileDebounceItem?.cancel()
+            self.pathReconcileDebounceItem = nil
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
             self.wifiPathMonitor?.cancel()
@@ -309,16 +328,28 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         syncCellularBackupInterface(0)
     }
 
+    private func cancelProbes(for endpoint: NWEndpoint) {
+        for isV6 in [false, true] {
+            let key = ProbeKey(endpoint: endpoint, isIPv6: isV6)
+            if let existing = activeProbes.removeValue(forKey: key) {
+                existing.timeoutItem.cancel()
+                existing.connection.cancel()
+            }
+        }
+    }
+
     private func stopBonjourBrowser() {
         browserGeneration &+= 1
         browserRetryWorkItem?.cancel()
         browserRetryWorkItem = nil
         browser?.cancel()
         browser = nil
-        for (_, conn) in activeProbes {
-            conn.cancel()
+        for (_, probe) in activeProbes {
+            probe.timeoutItem.cancel()
+            probe.connection.cancel()
         }
         activeProbes.removeAll()
+        resolvedEndpointsByService.removeAll()
     }
 
     private func scheduleBonjourRetry() {
@@ -419,6 +450,24 @@ final class LanDiscoveryBridge: @unchecked Sendable {
         }
     }
 
+    private func scheduleReconcileNetworkPathState() {
+        if lastPathFingerprint == nil {
+            reconcileNetworkPathState()
+            return
+        }
+        pathReconcileDebounceItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isStarted else { return }
+            self.pathReconcileDebounceItem = nil
+            self.reconcileNetworkPathState()
+        }
+        pathReconcileDebounceItem = item
+        queue.asyncAfter(
+            deadline: .now() + .milliseconds(Self.pathReconcileDebounceMs),
+            execute: item
+        )
+    }
+
     private func startPathMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -438,7 +487,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
                     .map(\.name)
             )
             self.lastDefaultGateways = Set(path.gateways.map { "\($0)" })
-            self.reconcileNetworkPathState()
+            self.scheduleReconcileNetworkPathState()
         }
         monitor.start(queue: queue)
         self.pathMonitor = monitor
@@ -453,7 +502,7 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             self.lastWifiLanInterfaces = wifiUp
                 ? Set(path.availableInterfaces.filter { $0.type == .wifi }.map(\.name))
                 : []
-            self.reconcileNetworkPathState()
+            self.scheduleReconcileNetworkPathState()
         }
         wifiMonitor.start(queue: queue)
         self.wifiPathMonitor = wifiMonitor
@@ -516,8 +565,9 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             for change in changes {
                 switch change {
                 case .removed(let result):
-                    if let existing = self.activeProbes.removeValue(forKey: result.endpoint) {
-                        existing.cancel()
+                    self.cancelProbes(for: result.endpoint)
+                    if case .service(let serviceName, _, _, _) = result.endpoint {
+                        self.resolvedEndpointsByService.removeValue(forKey: serviceName)
                     }
                 case .added(let result), .changed(old: _, new: let result, flags: _):
                     self.resolveEndpoint(result.endpoint)
@@ -538,31 +588,58 @@ final class LanDiscoveryBridge: @unchecked Sendable {
             return
         }
 
-        if let prev = activeProbes.removeValue(forKey: endpoint) {
-            prev.cancel()
-        }
+        cancelProbes(for: endpoint)
+        resolvedEndpointsByService[serviceName] = []
 
+        // Probe both IPv4 and IPv6 in parallel so dual-stack LAN hosts report all routable IPs,
+        // bounded by a strict 3.0s timeout so stalled mDNS/ARP probes never leak connections.
+        startEndpointFamilyProbe(endpoint: endpoint, serviceName: serviceName, isIPv6: false)
+        startEndpointFamilyProbe(endpoint: endpoint, serviceName: serviceName, isIPv6: true)
+    }
+
+    private func startEndpointFamilyProbe(
+        endpoint: NWEndpoint,
+        serviceName: String,
+        isIPv6: Bool
+    ) {
+        let key = ProbeKey(endpoint: endpoint, isIPv6: isIPv6)
         let params = NWParameters.udp
         params.includePeerToPeer = true
+        if let ipOpts = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            ipOpts.version = isIPv6 ? .v6 : .v4
+        }
+
         let conn = NWConnection(to: endpoint, using: params)
-        activeProbes[endpoint] = conn
+        let timeoutItem = DispatchWorkItem { [weak self, weak conn] in
+            guard let self, let conn else { return }
+            if self.activeProbes[key]?.connection === conn {
+                self.activeProbes.removeValue(forKey: key)
+                conn.cancel()
+            }
+        }
+        activeProbes[key] = ActiveBonjourProbe(connection: conn, timeoutItem: timeoutItem)
+        queue.asyncAfter(deadline: .now() + Self.bonjourProbeTimeoutSec, execute: timeoutItem)
 
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self, let conn else { return }
             switch state {
             case .ready:
-                if let remoteEndpoint = conn.currentPath?.remoteEndpoint,
-                   let socketAddr = formatLanSocketAddress(remoteEndpoint)
-                {
-                    self.client.addLanAddr(hostEndpointId: serviceName, socketAddrsCsv: socketAddr)
+                if let active = self.activeProbes.removeValue(forKey: key), active.connection === conn {
+                    active.timeoutItem.cancel()
+                }
+                if let remoteEndpoint = conn.currentPath?.remoteEndpoint {
+                    var list = self.resolvedEndpointsByService[serviceName] ?? []
+                    list.append(remoteEndpoint)
+                    self.resolvedEndpointsByService[serviceName] = list
+                    if let csv = formatLanSocketAddressesCsv(list) {
+                        self.client.addLanAddr(hostEndpointId: serviceName, socketAddrsCsv: csv)
+                    }
                 }
                 conn.cancel()
-                if self.activeProbes[endpoint] === conn {
-                    self.activeProbes.removeValue(forKey: endpoint)
-                }
             case .failed, .cancelled:
-                if self.activeProbes[endpoint] === conn {
-                    self.activeProbes.removeValue(forKey: endpoint)
+                if let active = self.activeProbes[key], active.connection === conn {
+                    active.timeoutItem.cancel()
+                    self.activeProbes.removeValue(forKey: key)
                 }
             default:
                 break

@@ -2553,6 +2553,8 @@ public enum MobileEvent: Equatable, Hashable {
     )
     case protocolVersionMismatch(reason: String
     )
+    case backfillDrainStateChanged(active: Bool, remainingFrames: UInt32
+    )
 
 
 
@@ -2609,6 +2611,9 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         )
         
         case 13: return .protocolVersionMismatch(reason: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 14: return .backfillDrainStateChanged(active: try FfiConverterBool.read(from: &buf), remainingFrames: try FfiConverterUInt32.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -2687,6 +2692,12 @@ public struct FfiConverterTypeMobileEvent: FfiConverterRustBuffer {
         case let .protocolVersionMismatch(reason):
             writeInt(&buf, Int32(13))
             FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .backfillDrainStateChanged(active,remainingFrames):
+            writeInt(&buf, Int32(14))
+            FfiConverterBool.write(active, into: &buf)
+            FfiConverterUInt32.write(remainingFrames, into: &buf)
             
         }
     }

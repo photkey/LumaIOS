@@ -107,3 +107,29 @@ func extractHevcCsd(from formatDesc: CMFormatDescription) -> (Data, UInt8) {
     let nalSize = UInt8(clamping: max(1, min(4, Int(nalLenSizeOut))))
     return (csd, nalSize)
 }
+
+/// Zero-allocation CoreFoundation sample-attachment check for HEVC sync frames.
+/// Per CoreMedia contract, absence of `kCMSampleAttachmentKey_NotSync` (or `false`) denotes a sync keyframe.
+func isHevcSampleBufferKeyframe(_ sampleBuffer: CMSampleBuffer) -> Bool {
+    guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
+        sampleBuffer,
+        createIfNecessary: false
+    ),
+    CFArrayGetCount(attachments) > 0,
+    let rawDict = CFArrayGetValueAtIndex(attachments, 0)
+    else {
+        return true
+    }
+    let dict = unsafeBitCast(rawDict, to: CFDictionary.self)
+    var rawVal: UnsafeRawPointer?
+    let notSyncKey: CFString = kCMSampleAttachmentKey_NotSync
+    guard CFDictionaryGetValueIfPresent(
+        dict,
+        Unmanaged.passUnretained(notSyncKey).toOpaque(),
+        &rawVal
+    ), let rawVal else {
+        return true
+    }
+    let cfBool = unsafeBitCast(rawVal, to: CFBoolean.self)
+    return !CFBooleanGetValue(cfBool)
+}

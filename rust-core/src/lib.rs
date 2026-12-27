@@ -606,15 +606,19 @@ mod tests {
         let out_dir = out_tmp.path();
         let cancel = AtomicBool::new(false);
         let (mp4_filename, archived_bytes) = store
-            .archive_and_hot_swap_to_mmap(device_id, "", out_dir, &cancel)
-            .expect("archive_and_hot_swap_to_mmap");
+            .archive_track_to_mp4(device_id, "", out_dir, &cancel)
+            .expect("archive_track_to_mp4");
         assert_eq!(mp4_filename, "cam-1.mp4");
         assert!(archived_bytes > 0);
         assert!(store.hot_ram_bytes() <= 128 * 1024);
         assert_eq!(store.hot_ram_bytes(), 4 * 32 * 1024);
-        assert_eq!(store.tempfile_bytes(device_id), 0);
-        assert!(store.is_mmap_backed(device_id));
-        assert!(out_dir.join(&mp4_filename).is_file());
+        assert_eq!(store.tempfile_bytes(device_id), 6 * 32 * 1024);
+        let mp4_path = out_dir.join(&mp4_filename);
+        assert!(mp4_path.is_file());
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&mp4_path).is_ok(),
+            "exported mp4 must have zero open handle locks"
+        );
 
         store
             .with_encoded_frame(device_id, 0, |pkt| {
@@ -623,18 +627,18 @@ mod tests {
                     &pkt.annexb_bytes
                 ));
             })
-            .expect("read mmap frame 0");
+            .expect("read spilled frame 0");
         store
             .with_encoded_frame(device_id, 9, |pkt| {
                 assert_eq!(pkt.annexb_bytes.as_ref(), p_frame.as_slice());
             })
-            .expect("read mmap frame 9");
+            .expect("read hot frame 9");
 
         let cancel_tmp = tempfile::tempdir().expect("cancel tempdir");
         let cancelled = AtomicBool::new(true);
         assert!(
             store
-                .archive_and_hot_swap_to_mmap(device_id, "", cancel_tmp.path(), &cancelled)
+                .archive_track_to_mp4(device_id, "", cancel_tmp.path(), &cancelled)
                 .is_err()
         );
         assert!(

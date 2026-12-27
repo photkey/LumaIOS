@@ -43,14 +43,16 @@ use crate::transport_iroh::{
     collect_conn_ip_addrs, encode_lumaudp2_addr, inspect_connection_path, peer_short_id,
     resolve_relay_map, resolve_socket_addr_async,
 };
-use crate::unified_store::{IngestFrame, UnifiedSessionStore};
+use crate::unified_store::{IngestFrame, UnifiedSessionStore, dispose_session_store_async};
 
 const INBOUND_SILENCE_WATCHDOG: Duration = Duration::from_secs(12);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const UNPAIRED_LAN_HINT_TTL: Duration = Duration::from_secs(120);
 const MAX_UNPAIRED_LAN_HINTS: usize = 64;
 const EXTRA_EVENT_CONTROL_RESERVE: usize = 16;
-const ARCHIVE_WATERMARK_INTERVAL: Duration = Duration::from_millis(250);
+const ARCHIVE_WATERMARK_INTERVAL: Duration = Duration::from_millis(200);
+const ARCHIVE_WATERMARK_IMMEDIATE_BYTES: usize = 512 * 1024;
+const HOST_STREAM_SLAB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MEDIA_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_PENDING_LIVE_UNI_STREAMS: usize = 256;
@@ -113,9 +115,39 @@ impl PairedStoreLoadOutcome {
     }
 }
 
+#[derive(Default)]
+struct PeerProgressTracker {
+    unacked_wm_bytes: AtomicU64,
+    last_emit_mono_ms: AtomicU64,
+}
+
+impl PeerProgressTracker {
+    #[inline]
+    fn note_ingested_and_check_due(&self, added_bytes: usize, force: bool) -> bool {
+        let now_ms = (clock_mono_us().max(0) / 1000) as u64;
+        let accum = self
+            .unacked_wm_bytes
+            .fetch_add(added_bytes as u64, Ordering::AcqRel)
+            .saturating_add(added_bytes as u64);
+        let prev_ms = self.last_emit_mono_ms.load(Ordering::Acquire);
+        let interval_ms = ARCHIVE_WATERMARK_INTERVAL.as_millis() as u64;
+        if force
+            || accum >= ARCHIVE_WATERMARK_IMMEDIATE_BYTES as u64
+            || prev_ms == 0
+            || now_ms.saturating_sub(prev_ms) >= interval_ms
+        {
+            self.unacked_wm_bytes.store(0, Ordering::Release);
+            self.last_emit_mono_ms.store(now_ms.max(1), Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct HostIngestJob {
     store: Arc<UnifiedSessionStore>,
-    device_id: String,
+    device_id: Arc<str>,
     epoch: u32,
     spec: TrackSpec,
     frame_id: u32,
@@ -123,9 +155,9 @@ struct HostIngestJob {
     capture_utc_us: i64,
     flags: u32,
     annexb: Bytes,
-    is_backfill: bool,
     ctrl_tx: mpsc::UnboundedSender<HostMsg>,
-    alive: Arc<AtomicBool>,
+    progress_tracker: Arc<PeerProgressTracker>,
+    ingest_allowed: Arc<AtomicBool>,
 }
 
 enum HostIngestCmd {
@@ -239,6 +271,7 @@ struct PeerHandle {
     ctrl_tx: mpsc::UnboundedSender<HostMsg>,
     conn: Connection,
     alive: Arc<AtomicBool>,
+    ingest_allowed: Arc<AtomicBool>,
     shutdown: CancellationToken,
 }
 
@@ -278,7 +311,6 @@ struct HostShared {
     device_consumers: RwLock<HashMap<String, (bool, bool)>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
     live_frame_sink: RwLock<Option<Arc<dyn LiveFrameSink>>>,
-    last_progress_emit: Mutex<HashMap<(u32, String), Instant>>,
     ingest_tx: mpsc::Sender<HostIngestCmd>,
     event_tx: broadcast::Sender<NetHostEvent>,
     extra_event_tx: Option<mpsc::Sender<NetHostEvent>>,
@@ -303,47 +335,28 @@ impl HostShared {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_ingest_progress(
         &self,
         store: &UnifiedSessionStore,
         epoch: u32,
         device_id: &str,
         progress: TrackDrainProgress,
-        is_backfill: bool,
+        added_bytes: usize,
+        tracker: &PeerProgressTracker,
         ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
     ) {
         let complete = progress.track_finished
             && progress
                 .expected_total_frames
                 .is_some_and(|exp| progress.contiguous_frames >= exp);
-        let now = Instant::now();
-        let key = (epoch, device_id.to_string());
-        let due = {
-            let mut map = self
-                .last_progress_emit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let should_emit = complete
-                || progress.total_received_frames == 1
-                || map
-                    .get(&key)
-                    .is_none_or(|prev| now.saturating_duration_since(*prev) >= ARCHIVE_WATERMARK_INTERVAL);
-            if should_emit {
-                map.insert(key, now);
-            }
-            should_emit
-        };
-        if complete {
+        let force = complete || progress.total_received_frames == 1;
+        let due = tracker.note_ingested_and_check_due(added_bytes, force);
+        if complete || due {
             let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
                 epoch,
                 contiguous_frames: progress.contiguous_frames,
-                complete: true,
-            });
-        } else if is_backfill && due {
-            let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
-                epoch,
-                contiguous_frames: progress.contiguous_frames,
-                complete: false,
+                complete,
             });
         }
         if due {
@@ -809,6 +822,7 @@ impl Drop for LumaHost {
         if let Ok(peers) = self.shared.peers.lock() {
             for p in peers.values() {
                 p.alive.store(false, Ordering::Release);
+                p.ingest_allowed.store(false, Ordering::Release);
                 p.conn.close(0u32.into(), b"host_dropped");
             }
         }
@@ -924,7 +938,6 @@ impl LumaHost {
             device_consumers: RwLock::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             live_frame_sink: RwLock::new(None),
-            last_progress_emit: Mutex::new(HashMap::new()),
             ingest_tx,
             event_tx,
             extra_event_tx,
@@ -1365,29 +1378,31 @@ impl LumaHost {
         let prev_mode = self.shared.active_mode.load(Ordering::Acquire);
         let prev_store = self.shared.current_store();
         let mut epochs_to_drain: Vec<u32> = Vec::with_capacity(2);
+        let mut retired_stores: Vec<Arc<UnifiedSessionStore>> = Vec::with_capacity(2);
         if prev_mode == MODE_RECORD && mode == MODE_LIVE {
             let mut drain_guard = self
                 .shared
                 .draining_record_store
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some((old_dep, _)) = drain_guard.replace((prev_epoch, prev_store))
-                && old_dep != prev_epoch
-                && !epochs_to_drain.contains(&old_dep)
-            {
-                epochs_to_drain.push(old_dep);
+            if let Some((old_dep, old_store)) = drain_guard.replace((prev_epoch, prev_store)) {
+                retired_stores.push(old_store);
+                if old_dep != prev_epoch && !epochs_to_drain.contains(&old_dep) {
+                    epochs_to_drain.push(old_dep);
+                }
             }
         } else if mode == MODE_RECORD {
+            retired_stores.push(prev_store);
             let mut drain_guard = self
                 .shared
                 .draining_record_store
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some((old_dep, _)) = drain_guard.take()
-                && old_dep != new_epoch
-                && !epochs_to_drain.contains(&old_dep)
-            {
-                epochs_to_drain.push(old_dep);
+            if let Some((old_dep, old_store)) = drain_guard.take() {
+                retired_stores.push(old_store);
+                if old_dep != new_epoch && !epochs_to_drain.contains(&old_dep) {
+                    epochs_to_drain.push(old_dep);
+                }
             }
             if prev_mode == MODE_RECORD
                 && prev_epoch != new_epoch
@@ -1395,10 +1410,19 @@ impl LumaHost {
             {
                 epochs_to_drain.push(prev_epoch);
             }
+        } else {
+            retired_stores.push(prev_store);
         }
 
         let new_store = Arc::new(UnifiedSessionStore::new(session_id, new_epoch));
-        *self.shared.store.write().unwrap_or_else(|e| e.into_inner()) = new_store;
+        let displaced = std::mem::replace(
+            &mut *self.shared.store.write().unwrap_or_else(|e| e.into_inner()),
+            new_store,
+        );
+        retired_stores.push(displaced);
+        for st in retired_stores {
+            dispose_session_store_async(st);
+        }
 
         self.shared.active_epoch.store(new_epoch, Ordering::Release);
         self.shared.active_mode.store(mode, Ordering::Release);
@@ -1536,6 +1560,7 @@ impl LumaHost {
             .remove(device_id);
         if let Some(peer) = peer_opt {
             peer.alive.store(false, Ordering::Release);
+            peer.ingest_allowed.store(false, Ordering::Release);
             let _ = peer.ctrl_tx.send(HostMsg::Unpair);
             let shutdown = peer.shutdown.clone();
             let conn = peer.conn.clone();
@@ -1622,6 +1647,7 @@ impl LumaHost {
             let mut peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             for (_, p) in peers.drain() {
                 p.alive.store(false, Ordering::Release);
+                p.ingest_allowed.store(false, Ordering::Release);
                 p.conn.close(0u32.into(), b"host_shutdown");
                 p.shutdown.cancel();
             }
@@ -1813,6 +1839,9 @@ async fn run_active_peer_session(
 ) -> Result<(), String> {
     let conn_gen = next_conn_gen();
     let alive = Arc::new(AtomicBool::new(true));
+    let ingest_allowed = Arc::new(AtomicBool::new(true));
+    let progress_tracker = Arc::new(PeerProgressTracker::default());
+    let device_arc: Arc<str> = Arc::from(device_id.as_str());
     let session_cancel = shared.shutdown.child_token();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<HostMsg>();
 
@@ -1866,6 +1895,7 @@ async fn run_active_peer_session(
                 ctrl_tx: ctrl_tx.clone(),
                 conn: conn.clone(),
                 alive: Arc::clone(&alive),
+                ingest_allowed: Arc::clone(&ingest_allowed),
                 shutdown: session_cancel.clone(),
             },
         )
@@ -1875,6 +1905,7 @@ async fn run_active_peer_session(
         old.alive.store(false, Ordering::Release);
         tokio::spawn(async move {
             tokio::time::sleep(MBB_OLD_DRAIN_TIMEOUT).await;
+            old.ingest_allowed.store(false, Ordering::Release);
             // Close the QUIC connection before cancelling reader tasks so dropping in-flight
             // RecvStreams never emits STOP_SENDING on an active connection.
             old.conn.close(0u32.into(), b"mbb_superseded");
@@ -2017,13 +2048,17 @@ async fn run_active_peer_session(
         let s = Arc::clone(&shared);
         let tok = session_cancel.clone();
         let c = conn.clone();
-        let dev = device_id.clone();
+        let dev = Arc::clone(&device_arc);
         let tx = ctrl_tx.clone();
         let alive_m = Arc::clone(&alive);
+        let ingest_ok_m = Arc::clone(&ingest_allowed);
+        let tracker_m = Arc::clone(&progress_tracker);
         let inbound_ms = Arc::clone(&last_inbound_mono_ms);
         tokio::spawn(async move {
             let mut unclassified: VecDeque<UnclassifiedUni> = VecDeque::with_capacity(16);
             let mut live_streams: VecDeque<LiveUniReader> = VecDeque::with_capacity(16);
+            let mut free_live_bufs: Vec<bytes::BytesMut> = Vec::with_capacity(16);
+            let mut live_payload_slab = bytes::BytesMut::with_capacity(HOST_STREAM_SLAB_BYTES);
             let mut drain_set: JoinSet<()> = JoinSet::new();
             let mut backfill_set: JoinSet<()> = JoinSet::new();
             let mut prelude_check = tokio::time::interval(Duration::from_secs(1));
@@ -2037,15 +2072,16 @@ async fn run_active_peer_session(
                         live_streams.push_back(LiveUniReader {
                             accept_seq: seq,
                             stream: uni,
-                            buf: Vec::with_capacity(4096),
+                            buf: bytes::BytesMut::with_capacity(32 * 1024),
                         });
                     }
                     UNI_STREAM_BACKFILL => {
                         let s2 = Arc::clone(&s);
                         let c2 = c.clone();
-                        let dev2 = dev.clone();
+                        let dev2 = Arc::clone(&dev);
                         let tx2 = tx.clone();
-                        let alive2 = Arc::clone(&alive_m);
+                        let ingest2 = Arc::clone(&ingest_ok_m);
+                        let tracker2 = Arc::clone(&tracker_m);
                         let tok2 = tok.clone();
                         let inbound2 = Arc::clone(&inbound_ms);
                         backfill_set.spawn(async move {
@@ -2054,7 +2090,8 @@ async fn run_active_peer_session(
                                 &c2,
                                 &dev2,
                                 &tx2,
-                                &alive2,
+                                &ingest2,
+                                &tracker2,
                                 &tok2,
                                 &mut uni,
                                 inbound2,
@@ -2073,16 +2110,23 @@ async fn run_active_peer_session(
                     ev = poll_uni_demux(&mut unclassified, &mut live_streams) => {
                         inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
                         match ev {
-                            UniDemuxEvent::LiveFrame(raw_frame) => {
-                                if alive_m.load(Ordering::Acquire) {
+                            UniDemuxEvent::LiveFrame(mut raw_buf) => {
+                                if ingest_ok_m.load(Ordering::Acquire) {
                                     dispatch_live_frame_bytes(
                                         &s,
                                         &dev,
                                         &tx,
                                         &alive_m,
-                                        raw_frame,
+                                        &ingest_ok_m,
+                                        &tracker_m,
+                                        &raw_buf,
+                                        &mut live_payload_slab,
                                     )
                                     .await;
+                                }
+                                raw_buf.clear();
+                                if free_live_bufs.len() < MAX_PENDING_LIVE_UNI_STREAMS {
+                                    free_live_bufs.push(raw_buf);
                                 }
                             }
                             UniDemuxEvent::LiveClassified(accept_seq, uni) => {
@@ -2094,10 +2138,14 @@ async fn run_active_peer_session(
                                         drop(uni);
                                         break;
                                     }
-                                    if let Some(evicted) = live_streams.pop_front() {
+                                    if let Some(mut evicted) = live_streams.pop_front() {
                                         let c_drain = c.clone();
                                         let remaining_budget = (LTP_FRAME_HEADER_LEN + MAX_MEDIA_FRAME_BYTES)
                                             .saturating_sub(evicted.buf.len());
+                                        evicted.buf.clear();
+                                        if free_live_bufs.len() < MAX_PENDING_LIVE_UNI_STREAMS {
+                                            free_live_bufs.push(evicted.buf);
+                                        }
                                         drain_set.spawn(async move {
                                             drain_uni_to_fin_bounded(
                                                 evicted.stream,
@@ -2108,13 +2156,14 @@ async fn run_active_peer_session(
                                         });
                                     }
                                 }
+                                let recycled_buf = free_live_bufs
+                                    .pop()
+                                    .unwrap_or_else(|| bytes::BytesMut::with_capacity(32 * 1024));
                                 let reader = LiveUniReader {
                                     accept_seq,
                                     stream: uni,
-                                    buf: Vec::with_capacity(4096),
+                                    buf: recycled_buf,
                                 };
-                                // Preserve strict accept_seq FIFO order even when a later stream's
-                                // 1-byte prelude arrives before an earlier stream's prelude.
                                 if live_streams
                                     .back()
                                     .is_none_or(|b| b.accept_seq <= accept_seq)
@@ -2131,9 +2180,10 @@ async fn run_active_peer_session(
                             UniDemuxEvent::Backfill(mut uni) => {
                                 let s2 = Arc::clone(&s);
                                 let c2 = c.clone();
-                                let dev2 = dev.clone();
+                                let dev2 = Arc::clone(&dev);
                                 let tx2 = tx.clone();
-                                let alive2 = Arc::clone(&alive_m);
+                                let ingest2 = Arc::clone(&ingest_ok_m);
+                                let tracker2 = Arc::clone(&tracker_m);
                                 let tok2 = tok.clone();
                                 let inbound2 = Arc::clone(&inbound_ms);
                                 backfill_set.spawn(async move {
@@ -2142,7 +2192,8 @@ async fn run_active_peer_session(
                                         &c2,
                                         &dev2,
                                         &tx2,
-                                        &alive2,
+                                        &ingest2,
+                                        &tracker2,
                                         &tok2,
                                         &mut uni,
                                         inbound2,
@@ -2229,6 +2280,7 @@ async fn run_active_peer_session(
     // never emits STOP_SENDING frames on an open QUIC connection.
     conn.close(0u32.into(), b"host_session_ended");
     alive.store(false, Ordering::Release);
+    ingest_allowed.store(false, Ordering::Release);
     session_cancel.cancel();
     writer_handle.abort();
     dgram_handle.abort();
@@ -2261,12 +2313,12 @@ struct UnclassifiedUni {
 struct LiveUniReader {
     accept_seq: u64,
     stream: RecvStream,
-    buf: Vec<u8>,
+    buf: bytes::BytesMut,
 }
 
 enum UniDemuxEvent {
     LiveClassified(u64, RecvStream),
-    LiveFrame(Vec<u8>),
+    LiveFrame(bytes::BytesMut),
     Backfill(RecvStream),
     ProtocolViolation {
         reason: &'static [u8],
@@ -2321,31 +2373,38 @@ async fn poll_uni_demux(
             }
         }
 
-        // 2. Poll classified 0x02 live streams in strict FIFO arrival order until FIN or oversize.
+        // 2. Poll classified 0x02 live streams in strict FIFO arrival order directly into pooled
+        //    `BytesMut::spare_capacity_mut()` (zero 16 KiB intermediate stack buffer copy).
+        const MAX_LIVE_WIRE_LEN: usize = LTP_FRAME_HEADER_LEN + MAX_MEDIA_FRAME_BYTES;
         let mut idx = 0usize;
-        let mut tmp = [0u8; 16 * 1024];
         while idx < live_streams.len() {
             let item = &mut live_streams[idx];
             let mut finished = false;
             let mut oversize = false;
             let mut errored = false;
             loop {
-                let mut rbuf = ReadBuf::new(&mut tmp);
+                if item.buf.capacity() - item.buf.len() < 8 * 1024 {
+                    item.buf.reserve(32 * 1024);
+                }
+                let spare = item.buf.spare_capacity_mut();
+                let mut rbuf = ReadBuf::uninit(spare);
                 match Pin::new(&mut item.stream).poll_read(cx, &mut rbuf) {
                     Poll::Pending => break,
                     Poll::Ready(Ok(())) => {
-                        let filled = rbuf.filled();
-                        if filled.is_empty() {
+                        let n = rbuf.filled().len();
+                        if n == 0 {
                             finished = true;
                             break;
                         }
-                        if item.buf.len().saturating_add(filled.len())
-                            > LTP_FRAME_HEADER_LEN + MAX_MEDIA_FRAME_BYTES
-                        {
+                        let next_len = item.buf.len().saturating_add(n);
+                        // SAFETY: `poll_read` initialized `n` bytes at the start of `spare`.
+                        unsafe {
+                            item.buf.set_len(next_len);
+                        }
+                        if next_len > MAX_LIVE_WIRE_LEN {
                             oversize = true;
                             break;
                         }
-                        item.buf.extend_from_slice(filled);
                     }
                     Poll::Ready(Err(_)) => {
                         errored = true;
@@ -2436,14 +2495,18 @@ fn handle_client_ctrl_msg(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_live_frame_bytes(
     shared: &Arc<HostShared>,
-    device_id: &str,
+    device_id: &Arc<str>,
     ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
-    alive: &Arc<AtomicBool>,
-    raw_frame: Vec<u8>,
+    peer_active: &Arc<AtomicBool>,
+    ingest_allowed: &Arc<AtomicBool>,
+    tracker: &Arc<PeerProgressTracker>,
+    raw_frame: &[u8],
+    payload_slab: &mut bytes::BytesMut,
 ) {
-    if raw_frame.len() < LTP_FRAME_HEADER_LEN || !alive.load(Ordering::Acquire) {
+    if raw_frame.len() < LTP_FRAME_HEADER_LEN || !ingest_allowed.load(Ordering::Acquire) {
         return;
     }
     let Ok(hdr) = LtpFrameHeader::decode(&raw_frame[..LTP_FRAME_HEADER_LEN]) else {
@@ -2452,7 +2515,14 @@ async fn dispatch_live_frame_bytes(
     let Ok(spec) = hdr.track_spec() else {
         return;
     };
-    let payload_bytes = Bytes::from(raw_frame).slice(LTP_FRAME_HEADER_LEN..);
+    let payload_slice = &raw_frame[LTP_FRAME_HEADER_LEN..];
+    let payload_len = payload_slice.len();
+    if payload_slab.capacity() < payload_len {
+        payload_slab.reserve(payload_len.max(HOST_STREAM_SLAB_BYTES));
+    }
+    payload_slab.extend_from_slice(payload_slice);
+    let payload_bytes = payload_slab.split().freeze();
+
     let active_epoch = shared.active_epoch.load(Ordering::Acquire);
     let frame_epoch = hdr.epoch;
     let record_store = if hdr.is_mode_record() {
@@ -2461,17 +2531,14 @@ async fn dispatch_live_frame_bytes(
         None
     };
 
-    // Publish directly into the 2 GiB in-memory UnifiedSessionStore BEFORE notifying `live_frame_sink`
-    // so Window 2's editable frame index & DVR live head advance in exact 0ms lockstep with Window 1.
-    // Falls back to the background disk-spill worker ONLY if the 2 GiB RAM budget overflows.
     let mut deferred_spill_store: Option<Arc<UnifiedSessionStore>> = None;
     if let Some(st) = record_store
-        && alive.load(Ordering::Acquire)
+        && ingest_allowed.load(Ordering::Acquire)
     {
         let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
         match st.try_append_frame_in_memory_fast(
             IngestFrame {
-                device_id,
+                device_id: device_id.as_ref(),
                 frame_id: hdr.frame_id,
                 gop_idr_frame_id: hdr.gop_idr_frame_id,
                 capture_utc_us: hdr.capture_utc_us,
@@ -2485,9 +2552,10 @@ async fn dispatch_live_frame_bytes(
                     shared.emit_ingest_progress(
                         st.as_ref(),
                         frame_epoch,
-                        device_id,
+                        device_id.as_ref(),
                         progress,
-                        false,
+                        payload_len,
+                        tracker.as_ref(),
                         ctrl_tx,
                     );
                 }
@@ -2498,8 +2566,7 @@ async fn dispatch_live_frame_bytes(
         }
     }
 
-    // Gate live display strictly to the host's authoritative active_epoch and live session.
-    if frame_epoch == active_epoch && alive.load(Ordering::Acquire) {
+    if frame_epoch == active_epoch && peer_active.load(Ordering::Acquire) {
         let sink_opt = shared
             .live_frame_sink
             .read()
@@ -2522,11 +2589,11 @@ async fn dispatch_live_frame_bytes(
     }
 
     if let Some(st) = deferred_spill_store
-        && alive.load(Ordering::Acquire)
+        && ingest_allowed.load(Ordering::Acquire)
     {
         let job = HostIngestCmd::Frame(Box::new(HostIngestJob {
             store: st,
-            device_id: device_id.to_string(),
+            device_id: Arc::clone(device_id),
             epoch: frame_epoch,
             spec,
             frame_id: hdr.frame_id,
@@ -2534,9 +2601,9 @@ async fn dispatch_live_frame_bytes(
             capture_utc_us: hdr.capture_utc_us,
             flags: if hdr.is_irap() { FLAG_KEYFRAME } else { 0 },
             annexb: payload_bytes,
-            is_backfill: false,
             ctrl_tx: ctrl_tx.clone(),
-            alive: Arc::clone(alive),
+            progress_tracker: Arc::clone(tracker),
+            ingest_allowed: Arc::clone(ingest_allowed),
         }));
         if let Err(tokio::sync::mpsc::error::TrySendError::Full(job)) =
             shared.ingest_tx.try_send(job)
@@ -2546,13 +2613,45 @@ async fn dispatch_live_frame_bytes(
     }
 }
 
+async fn read_exact_into_slab(
+    uni: &mut RecvStream,
+    slab: &mut bytes::BytesMut,
+    len: usize,
+) -> Result<Bytes, ()> {
+    if slab.capacity() < len {
+        slab.reserve(len.max(HOST_STREAM_SLAB_BYTES));
+    }
+    let mut got = 0usize;
+    while got < len {
+        let spare = &mut slab.spare_capacity_mut()[..len - got];
+        let mut rbuf = ReadBuf::uninit(spare);
+        let read_res = std::future::poll_fn(|cx| Pin::new(&mut *uni).poll_read(cx, &mut rbuf)).await;
+        if read_res.is_err() {
+            slab.clear();
+            return Err(());
+        }
+        let n = rbuf.filled().len();
+        if n == 0 {
+            slab.clear();
+            return Err(());
+        }
+        got += n;
+        // SAFETY: `poll_read` initialized `n` additional bytes in `slab`'s spare capacity.
+        unsafe {
+            slab.set_len(got);
+        }
+    }
+    Ok(slab.split_to(len).freeze())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_backfill_stream(
     shared: &Arc<HostShared>,
     conn: &Connection,
-    device_id: &str,
+    device_id: &Arc<str>,
     ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
-    alive: &Arc<AtomicBool>,
+    ingest_allowed: &Arc<AtomicBool>,
+    tracker: &Arc<PeerProgressTracker>,
     session_cancel: &CancellationToken,
     uni: &mut RecvStream,
     inbound_ms: Arc<AtomicU64>,
@@ -2560,11 +2659,10 @@ async fn handle_backfill_stream(
     let mut last_drained_sent: HashMap<u32, Instant> = HashMap::new();
     let mut len_buf = [0u8; 4];
     let mut hdr_buf = [0u8; LTP_FRAME_HEADER_LEN];
+    let mut payload_slab = bytes::BytesMut::with_capacity(HOST_STREAM_SLAB_BYTES);
 
     loop {
-        if !alive.load(Ordering::Acquire) {
-            // Keep RecvStream alive until MBB drain closes the superseded connection so dropping
-            // this stream never emits STOP_SENDING on an active connection.
+        if !ingest_allowed.load(Ordering::Acquire) {
             session_cancel.cancelled().await;
             break;
         }
@@ -2588,16 +2686,15 @@ async fn handle_backfill_stream(
         if read_hdr.is_err() {
             break;
         }
-        let mut payload = vec![0u8; payload_len];
         let read_payload = tokio::select! {
             _ = session_cancel.cancelled() => break,
-            res = uni.read_exact(&mut payload) => res,
+            res = read_exact_into_slab(uni, &mut payload_slab, payload_len) => res,
         };
-        if read_payload.is_err() {
+        let Ok(backfill_bytes) = read_payload else {
             break;
-        }
+        };
         inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
-        if !alive.load(Ordering::Acquire) {
+        if !ingest_allowed.load(Ordering::Acquire) {
             session_cancel.cancelled().await;
             break;
         }
@@ -2621,11 +2718,10 @@ async fn handle_backfill_stream(
             continue;
         };
 
-        let backfill_bytes = Bytes::from(payload);
         let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
-        if let Some((_meta, _inserted, progress)) = st.try_append_frame_in_memory_fast(
+        if let Some((_meta, inserted, progress)) = st.try_append_frame_in_memory_fast(
             IngestFrame {
-                device_id,
+                device_id: device_id.as_ref(),
                 frame_id: hdr.frame_id,
                 gop_idr_frame_id: hdr.gop_idr_frame_id,
                 capture_utc_us: hdr.capture_utc_us,
@@ -2634,13 +2730,22 @@ async fn handle_backfill_stream(
             },
             Some(spec),
         ) {
-            shared.emit_ingest_progress(st.as_ref(), epoch, device_id, progress, true, ctrl_tx);
+            let added = if inserted { payload_len } else { 0 };
+            shared.emit_ingest_progress(
+                st.as_ref(),
+                epoch,
+                device_id.as_ref(),
+                progress,
+                added,
+                tracker.as_ref(),
+                ctrl_tx,
+            );
             continue;
         }
 
         let job = HostIngestCmd::Frame(Box::new(HostIngestJob {
             store: st,
-            device_id: device_id.to_string(),
+            device_id: Arc::clone(device_id),
             epoch,
             spec,
             frame_id: hdr.frame_id,
@@ -2648,9 +2753,9 @@ async fn handle_backfill_stream(
             capture_utc_us: hdr.capture_utc_us,
             flags,
             annexb: backfill_bytes,
-            is_backfill: true,
             ctrl_tx: ctrl_tx.clone(),
-            alive: Arc::clone(alive),
+            progress_tracker: Arc::clone(tracker),
+            ingest_allowed: Arc::clone(ingest_allowed),
         }));
         tokio::select! {
             _ = session_cancel.cancelled() => break,
@@ -2663,9 +2768,6 @@ async fn handle_backfill_stream(
     }
 }
 
-/// Dedicated blocking OS worker executing host tempfile writes outside the Tokio async executor,
-/// throttling live `SessionWriteAdvanced` to 250ms, and surfacing disk write errors via
-/// `NetHostEvent::HostStorageError`.
 fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<HostIngestCmd>) {
     let mut storage_err_epochs: HashSet<u32> = HashSet::new();
 
@@ -2676,12 +2778,13 @@ fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<
         let Some(shared) = shared_weak.upgrade() else {
             break;
         };
-        if !job.alive.load(Ordering::Acquire) {
+        if !job.ingest_allowed.load(Ordering::Acquire) {
             continue;
         }
+        let payload_len = job.annexb.len();
         match job.store.append_frame_with_status(
             IngestFrame {
-                device_id: &job.device_id,
+                device_id: job.device_id.as_ref(),
                 frame_id: job.frame_id,
                 gop_idr_frame_id: job.gop_idr_frame_id,
                 capture_utc_us: job.capture_utc_us,
@@ -2691,15 +2794,14 @@ fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<
             Some(job.spec),
         ) {
             Ok((_, inserted, progress)) => {
-                if !inserted && !job.is_backfill {
-                    continue;
-                }
+                let added = if inserted { payload_len } else { 0 };
                 shared.emit_ingest_progress(
                     job.store.as_ref(),
                     job.epoch,
-                    &job.device_id,
+                    job.device_id.as_ref(),
                     progress,
-                    job.is_backfill,
+                    added,
+                    job.progress_tracker.as_ref(),
                     &job.ctrl_tx,
                 );
             }

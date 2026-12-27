@@ -421,10 +421,69 @@ struct ProfilePriorityKey: Equatable, Sendable {
 func shouldEnableCellularHotStandby(
     mode: CaptureMode,
     isPaired: Bool,
-    postStopDraining: Bool
+    postStopDraining: Bool,
+    holdHysteresisActive: Bool = false
 ) -> Bool {
     guard isPaired else { return false }
-    return mode == .record || postStopDraining
+    return mode == .record || postStopDraining || holdHysteresisActive
+}
+
+struct LiveFormatPreAlignmentPlan: Equatable, Sendable {
+    let sensorFps: Int32
+    let decimationStride: Int
+}
+
+/// Guardrail #1: Pre-aligns the `120/240fps` record sensor format during `MODE_LIVE` ONLY when
+/// the selected record profile on the same lens is `>= 120fps`, not blacklisted, and matches
+/// the live profile's aspect ratio within 5%. `<= 60fps` record profiles NEVER pre-align.
+func shouldPreAlignHighFpsRecordFormat(
+    mode: CaptureMode,
+    liveLensId: String,
+    liveWidth: Int32,
+    liveHeight: Int32,
+    liveFps: Int32,
+    recordLensId: String,
+    recordWidth: Int32,
+    recordHeight: Int32,
+    recordFps: Int32,
+    isRecordProfileUnsupported: Bool
+) -> Bool {
+    guard mode == .live,
+          recordFps >= 120,
+          !isRecordProfileUnsupported,
+          !liveLensId.isEmpty,
+          liveLensId == recordLensId,
+          liveWidth > 0, liveHeight > 0,
+          recordWidth > 0, recordHeight > 0,
+          liveFps > 0
+    else {
+        return false
+    }
+    let liveAspect = Double(liveWidth) / Double(liveHeight)
+    let recAspect = Double(recordWidth) / Double(recordHeight)
+    return abs(liveAspect - recAspect) / recAspect <= 0.05
+}
+
+/// Resolves the low-rate sensor frame rate and frame-decimation stride when running a
+/// pre-aligned `120/240fps` format during `MODE_LIVE`.
+func resolvePreAlignedLiveSensorTiming(
+    desiredLiveFps: Int32,
+    supportedRanges: [(minFps: Double, maxFps: Double)]
+) -> LiveFormatPreAlignmentPlan? {
+    guard desiredLiveFps > 0, !supportedRanges.isEmpty else { return nil }
+    let target = Double(desiredLiveFps)
+    if supportedRanges.contains(where: { $0.minFps <= target + 0.01 && $0.maxFps >= target - 0.01 }) {
+        return LiveFormatPreAlignmentPlan(sensorFps: desiredLiveFps, decimationStride: 1)
+    }
+    guard let lowestAbove = supportedRanges
+        .filter({ $0.maxFps >= target - 0.01 })
+        .min(by: { $0.minFps < $1.minFps })
+    else {
+        return nil
+    }
+    let sensorFps = Int32(max(target, lowestAbove.minFps).rounded())
+    let stride = max(1, Int((Double(sensorFps) / target).rounded()))
+    return LiveFormatPreAlignmentPlan(sensorFps: sensorFps, decimationStride: stride)
 }
 
 struct EffectivePipelineTarget: Equatable, Sendable {
@@ -639,13 +698,6 @@ func resolveIosRunLedMode(captureMode: CaptureMode) -> IosBreathingLedMode {
 
 func canIosTapReconnect(isPaired: Bool, isConnected: Bool) -> Bool {
     isPaired && !isConnected
-}
-
-func shouldRunIosDrainMonitor(
-    postStopDraining: Bool,
-    hasDrainBackgroundTask: Bool
-) -> Bool {
-    postStopDraining || hasDrainBackgroundTask
 }
 
 func formatDeviceCodeDisplay(_ raw: String) -> String {

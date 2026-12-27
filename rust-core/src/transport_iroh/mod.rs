@@ -18,8 +18,10 @@ pub use custom::{
     encode_lumaudp2_reg_ack_with_key, encode_lumaudp2_reg_challenge,
     encode_lumaudp2_reg_challenge_with_key, encode_lumaudp2_reg_req, encode_lumaudp2_wake_knock,
     encode_lumaudp2_wake_knock_with_key, encode_sim_addr, is_lumaudp2_rebind, peer_short_id,
-    send_target_addr, set_lan_network_handle,
+    disable_windows_udp_connreset, send_target_addr, set_lan_network_handle,
 };
+#[cfg(feature = "host")]
+pub use custom::RelayUdpBatchIo;
 pub use endpoint::{
     EndpointBindOptions, MdnsHandle, apply_endpoint_relay_map, bind_client_endpoint_with_opts,
     bind_endpoint_with_opts, build_quic_transport_config, filter_candidate_addrs,

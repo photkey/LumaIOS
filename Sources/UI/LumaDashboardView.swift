@@ -647,54 +647,12 @@ private struct BreathingLedView: View {
             .frame(width: 18, height: 18)
         } else {
             let spec = ledSpec(for: mode)
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                let elapsed = context.date.timeIntervalSinceReferenceDate + (stagger ? 0.9 : 0.0)
-                let norm = (elapsed.truncatingRemainder(dividingBy: spec.period) + spec.period)
-                    .truncatingRemainder(dividingBy: spec.period) / spec.period
-                let phase = 0.5 - 0.5 * cos(norm * 2.0 * .pi)
-
-                let haloAlpha = spec.minHaloAlpha + (spec.maxHaloAlpha - spec.minHaloAlpha) * phase
-                let haloScale = spec.minHaloScale + (spec.maxHaloScale - spec.minHaloScale) * phase
-                let coreAlpha = spec.minCoreAlpha + (1.0 - spec.minCoreAlpha) * phase
-
-                ZStack {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                stops: [
-                                    .init(color: spec.glowColor.opacity(spec.glowBaseAlpha * haloAlpha), location: 0.0),
-                                    .init(color: .clear, location: 0.72),
-                                ],
-                                center: .center,
-                                startRadius: 0,
-                                endRadius: 9
-                            )
-                        )
-                        .frame(width: 18, height: 18)
-                        .scaleEffect(haloScale)
-
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                stops: [
-                                    .init(color: spec.hiColor, location: 0.0),
-                                    .init(color: spec.coreColor, location: 0.64),
-                                    .init(color: spec.edgeColor, location: 1.0),
-                                ],
-                                center: UnitPoint(x: 0.34, y: 0.32),
-                                startRadius: 0,
-                                endRadius: 5.5
-                            )
-                        )
-                        .frame(width: 8, height: 8)
-                        .opacity(coreAlpha)
-                }
-                .frame(width: 18, height: 18)
-            }
+            ActiveBreathingLedBody(spec: spec, stagger: stagger)
+                .id(mode)
         }
     }
 
-    private struct ActiveLedSpec {
+    fileprivate struct ActiveLedSpec {
         let period: Double
         let hiColor: Color
         let coreColor: Color
@@ -752,6 +710,64 @@ private struct BreathingLedView: View {
                 maxHaloScale: 1.26,
                 minCoreAlpha: 0.72
             )
+        }
+    }
+}
+
+private struct ActiveBreathingLedBody: View {
+    let spec: BreathingLedView.ActiveLedSpec
+    let stagger: Bool
+
+    @State private var expanded: Bool = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: spec.glowColor.opacity(spec.glowBaseAlpha), location: 0.0),
+                            .init(color: .clear, location: 0.72),
+                        ],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: 9
+                    )
+                )
+                .frame(width: 18, height: 18)
+                .scaleEffect(expanded ? spec.maxHaloScale : spec.minHaloScale)
+                .opacity(expanded ? spec.maxHaloAlpha : spec.minHaloAlpha)
+
+            Circle()
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: spec.hiColor, location: 0.0),
+                            .init(color: spec.coreColor, location: 0.64),
+                            .init(color: spec.edgeColor, location: 1.0),
+                        ],
+                        center: UnitPoint(x: 0.34, y: 0.32),
+                        startRadius: 0,
+                        endRadius: 5.5
+                    )
+                )
+                .frame(width: 8, height: 8)
+                .opacity(expanded ? 1.0 : spec.minCoreAlpha)
+        }
+        .frame(width: 18, height: 18)
+        .onAppear {
+            let halfPeriod = max(0.2, spec.period * 0.5)
+            let anim = Animation.easeInOut(duration: halfPeriod)
+                .repeatForever(autoreverses: true)
+            if stagger {
+                withAnimation(anim.delay(0.45)) {
+                    expanded = true
+                }
+            } else {
+                withAnimation(anim) {
+                    expanded = true
+                }
+            }
         }
     }
 }

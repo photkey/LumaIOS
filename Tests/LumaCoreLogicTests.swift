@@ -252,23 +252,105 @@ final class LumaCoreLogicTests: XCTestCase {
 
     func testShouldEnableCellularHotStandby() {
         XCTAssertFalse(shouldEnableCellularHotStandby(
-            mode: .standby, isPaired: true, postStopDraining: false
+            mode: .standby, isPaired: true, postStopDraining: false, holdHysteresisActive: false
         ))
         XCTAssertFalse(shouldEnableCellularHotStandby(
-            mode: .live, isPaired: true, postStopDraining: false
+            mode: .live, isPaired: true, postStopDraining: false, holdHysteresisActive: false
         ))
         XCTAssertTrue(shouldEnableCellularHotStandby(
-            mode: .record, isPaired: true, postStopDraining: false
+            mode: .record, isPaired: true, postStopDraining: false, holdHysteresisActive: false
         ))
         XCTAssertTrue(shouldEnableCellularHotStandby(
-            mode: .standby, isPaired: true, postStopDraining: true
+            mode: .standby, isPaired: true, postStopDraining: true, holdHysteresisActive: false
         ))
         XCTAssertTrue(shouldEnableCellularHotStandby(
-            mode: .live, isPaired: true, postStopDraining: true
+            mode: .live, isPaired: true, postStopDraining: false, holdHysteresisActive: true
         ))
         XCTAssertFalse(shouldEnableCellularHotStandby(
-            mode: .record, isPaired: false, postStopDraining: true
+            mode: .live, isPaired: false, postStopDraining: false, holdHysteresisActive: true
         ))
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: .record, isPaired: false, postStopDraining: true, holdHysteresisActive: true
+        ))
+    }
+
+    func testAdaptiveHighFpsPreAlignmentGuardrailAndTiming() {
+        // Guardrail #1: <= 60fps record profiles NEVER pre-align sensor format in MODE_LIVE.
+        XCTAssertFalse(shouldPreAlignHighFpsRecordFormat(
+            mode: .live,
+            liveLensId: "back-wide", liveWidth: 1440, liveHeight: 1080, liveFps: 60,
+            recordLensId: "back-wide", recordWidth: 1440, recordHeight: 1080, recordFps: 60,
+            isRecordProfileUnsupported: false
+        ))
+        XCTAssertFalse(shouldPreAlignHighFpsRecordFormat(
+            mode: .live,
+            liveLensId: "back-wide", liveWidth: 1440, liveHeight: 1080, liveFps: 30,
+            recordLensId: "back-wide", recordWidth: 1440, recordHeight: 1080, recordFps: 30,
+            isRecordProfileUnsupported: false
+        ))
+
+        // >= 120fps same-lens same-aspect (4:3 or 16:9) pre-aligns in MODE_LIVE.
+        XCTAssertTrue(shouldPreAlignHighFpsRecordFormat(
+            mode: .live,
+            liveLensId: "back-wide", liveWidth: 1440, liveHeight: 1080, liveFps: 60,
+            recordLensId: "back-wide", recordWidth: 1440, recordHeight: 1080, recordFps: 120,
+            isRecordProfileUnsupported: false
+        ))
+        XCTAssertTrue(shouldPreAlignHighFpsRecordFormat(
+            mode: .live,
+            liveLensId: "back-wide", liveWidth: 1440, liveHeight: 1080, liveFps: 60,
+            recordLensId: "back-wide", recordWidth: 1920, recordHeight: 1440, recordFps: 240,
+            isRecordProfileUnsupported: false
+        ))
+
+        // Mismatched aspect (4:3 live vs 16:9 cropped 240fps), cross-lens, unsupported, or non-live rejected.
+        XCTAssertFalse(shouldPreAlignHighFpsRecordFormat(
+            mode: .live,
+            liveLensId: "back-wide", liveWidth: 1440, liveHeight: 1080, liveFps: 60,
+            recordLensId: "back-wide", recordWidth: 1920, recordHeight: 1080, recordFps: 240,
+            isRecordProfileUnsupported: false
+        ))
+        XCTAssertFalse(shouldPreAlignHighFpsRecordFormat(
+            mode: .live,
+            liveLensId: "back-wide", liveWidth: 1440, liveHeight: 1080, liveFps: 60,
+            recordLensId: "back-ultra", recordWidth: 1440, recordHeight: 1080, recordFps: 120,
+            isRecordProfileUnsupported: false
+        ))
+        XCTAssertFalse(shouldPreAlignHighFpsRecordFormat(
+            mode: .live,
+            liveLensId: "back-wide", liveWidth: 1440, liveHeight: 1080, liveFps: 60,
+            recordLensId: "back-wide", recordWidth: 1440, recordHeight: 1080, recordFps: 120,
+            isRecordProfileUnsupported: true
+        ))
+        XCTAssertFalse(shouldPreAlignHighFpsRecordFormat(
+            mode: .record,
+            liveLensId: "back-wide", liveWidth: 1440, liveHeight: 1080, liveFps: 60,
+            recordLensId: "back-wide", recordWidth: 1440, recordHeight: 1080, recordFps: 120,
+            isRecordProfileUnsupported: false
+        ))
+
+        // Timing resolution: direct 60fps range uses stride 1; HFR-only range uses 1:2 / 1:4 decimation.
+        XCTAssertEqual(
+            resolvePreAlignedLiveSensorTiming(
+                desiredLiveFps: 60,
+                supportedRanges: [(minFps: 3.0, maxFps: 240.0)]
+            ),
+            LiveFormatPreAlignmentPlan(sensorFps: 60, decimationStride: 1)
+        )
+        XCTAssertEqual(
+            resolvePreAlignedLiveSensorTiming(
+                desiredLiveFps: 60,
+                supportedRanges: [(minFps: 120.0, maxFps: 240.0)]
+            ),
+            LiveFormatPreAlignmentPlan(sensorFps: 120, decimationStride: 2)
+        )
+        XCTAssertEqual(
+            resolvePreAlignedLiveSensorTiming(
+                desiredLiveFps: 60,
+                supportedRanges: [(minFps: 240.0, maxFps: 240.0)]
+            ),
+            LiveFormatPreAlignmentPlan(sensorFps: 240, decimationStride: 4)
+        )
     }
 
     func testResolveEffectivePipelineTarget() {
@@ -372,6 +454,12 @@ final class LumaCoreLogicTests: XCTestCase {
         for filtered in [loopbackV4, linkLocalV4, multicastV4, anyV4, loopbackV6, linkLocalV6, multicastV6, anyV6, hostName, zeroPort] {
             XCTAssertNil(formatLanSocketAddress(filtered))
         }
+
+        XCTAssertEqual(
+            formatLanSocketAddressesCsv([lanV4, loopbackV4, ulaV6, lanV4, linkLocalV6]),
+            "192.168.1.42:39410,[fd12:3456::1]:39410"
+        )
+        XCTAssertNil(formatLanSocketAddressesCsv([loopbackV4, linkLocalV6, hostName]))
     }
 
     func testShouldStopCaptureSessionOnFailure() {
@@ -978,13 +1066,7 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertTrue(switchedHostConn.invalidateClientTrack)
     }
 
-    func testIosDrainMonitorPermissionsAndBreathingLedContracts() {
-        // Drain monitor ONLY runs while post-stop spool draining or background drain task is active.
-        XCTAssertFalse(shouldRunIosDrainMonitor(postStopDraining: false, hasDrainBackgroundTask: false))
-        XCTAssertTrue(shouldRunIosDrainMonitor(postStopDraining: true, hasDrainBackgroundTask: false))
-        XCTAssertTrue(shouldRunIosDrainMonitor(postStopDraining: false, hasDrainBackgroundTask: true))
-        XCTAssertTrue(shouldRunIosDrainMonitor(postStopDraining: true, hasDrainBackgroundTask: true))
-
+    func testIosPermissionsAndBreathingLedContracts() {
         // Camera permission status mapping
         XCTAssertEqual(
             classifyCameraAuthorizationStatus(isAuthorized: true, isNotDetermined: false),
@@ -1516,5 +1598,27 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertTrue(isSampleBufferMarkedDisplayImmediately(copyWithPreexistingAttachments))
         XCTAssertFalse(isSampleBufferMarkedDisplayImmediately(sourceBuffer))
         XCTAssertTrue(CMSampleBufferGetImageBuffer(copyWithPreexistingAttachments) === pixelBuffer)
+
+        // Case 3: Zero-allocation HEVC sync-frame attachment check (`isHevcSampleBufferKeyframe`)
+        XCTAssertTrue(isHevcSampleBufferKeyframe(sourceBuffer))
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sourceBuffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0,
+           let rawDict = CFArrayGetValueAtIndex(attachments, 0)
+        {
+            let dict = unsafeBitCast(rawDict, to: CFMutableDictionary.self)
+            let notSyncKey: CFString = kCMSampleAttachmentKey_NotSync
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(notSyncKey).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+            XCTAssertFalse(isHevcSampleBufferKeyframe(sourceBuffer))
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(notSyncKey).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanFalse).toOpaque()
+            )
+            XCTAssertTrue(isHevcSampleBufferKeyframe(sourceBuffer))
+        }
     }
 }

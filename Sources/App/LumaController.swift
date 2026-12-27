@@ -52,10 +52,14 @@ final class LumaController {
     var isAlignmentPreviewActive: Bool = false
     var isBlackoutActive: Bool = false
 
+    @ObservationIgnored private static let cellularPostStopHoldDuration: Duration = .seconds(45)
+    @ObservationIgnored private let telemetryQueue = DispatchQueue(label: "com.luma.telemetry", qos: .utility)
+
     @ObservationIgnored private var boundHostId: String = ""
     @ObservationIgnored private var hostRequestedMode: CaptureMode = .standby
     @ObservationIgnored private var epoch: UInt32 = 1
     @ObservationIgnored private var postStopDraining: Bool = false
+    @ObservationIgnored private var cellularHoldHysteresisActive: Bool = false
     @ObservationIgnored private var lastCellularStandbyWanted: Bool?
     @ObservationIgnored private var batteryPercent: UInt8 = 100
 
@@ -64,7 +68,8 @@ final class LumaController {
     @ObservationIgnored private var lanBridge: LanDiscoveryBridge?
     @ObservationIgnored private var currentCapabilities: DeviceCapabilities?
 
-    @ObservationIgnored private var drainMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var startupTask: Task<Void, Never>?
+    @ObservationIgnored private var cellularHysteresisTask: Task<Void, Never>?
     @ObservationIgnored private var bindCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
     @ObservationIgnored private var memoryPressureResetTask: Task<Void, Never>?
@@ -85,99 +90,112 @@ final class LumaController {
         UIDevice.current.isBatteryMonitoringEnabled = true
 
         refreshCameraPermissionStatus()
-        refreshLocalHealthMetrics()
-
-        do {
-            let config = try Self.makeClientConfig()
-            let bridge = MobileEventBridge { [weak self] event in
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.handleMobileEvent(event)
-                    }
-                }
-            }
-            let mobileClient = try LumaMobileClient(config: config, listener: bridge)
-            self.client = mobileClient
-
-            let localLensStateURL = URL(fileURLWithPath: config.storageDir, isDirectory: true)
-                .appendingPathComponent("local_lens_state.json")
-            let engine = CaptureEngine(
-                client: mobileClient,
-                localLensStateURL: localLensStateURL,
-                bluetoothAudio: bluetoothAudio,
-                onCapabilitiesRefreshed: { [weak self] refreshedCaps in
-                    DispatchQueue.main.async { [weak self] in
-                        MainActor.assumeIsolated {
-                            guard let self else { return }
-                            self.currentCapabilities = refreshedCaps
-                            self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: refreshedCaps)
-                        }
-                    }
-                },
-                onPipelineReconfigured: { [weak self] in
-                    DispatchQueue.main.async { [weak self] in
-                        MainActor.assumeIsolated {
-                            guard let self, let caps = self.currentCapabilities else { return }
-                            self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: caps)
-                        }
-                    }
-                },
-                onHealthChanged: { [weak self] nextHealth in
-                    DispatchQueue.main.async { [weak self] in
-                        MainActor.assumeIsolated {
-                            guard let self else { return }
-                            self.pushHealthToClient(health: nextHealth)
-                        }
-                    }
-                }
-            )
-            self.captureEngine = engine
-            engine.recoverIfNeeded()
-            pushHealthToClient()
-            let caps = engine.capabilities(bluetoothAudio: bluetoothAudio)
-            self.currentCapabilities = caps
-            self.updateResolutionSummary(mode: resolutionSummaryMode, caps: caps)
-
-            let discovery = LanDiscoveryBridge(
-                client: mobileClient
-            ) { [weak self] nextPerm in
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.localNetworkStatus = nextPerm
-                    }
-                }
-            }
-            self.lanBridge = discovery
-            discovery.start()
-
-            let paired = mobileClient.isPaired()
-            self.isPaired = paired
-            self.connState = paired ? .idle : .unpaired
-            self.deviceCode = mobileClient.deviceCode()
-
-            Task.detached(priority: .userInitiated) { [weak self] in
-                do {
-                    try mobileClient.start(capabilities: caps)
-                } catch {
-                    await MainActor.run {
-                        guard let self else { return }
-                        self.statusMessage = "服务启动失败: \(error.localizedDescription)"
-                    }
-                }
-            }
-        } catch {
-            statusMessage = "初始化失败: \(error.localizedDescription)"
-        }
-
+        refreshFastDeviceMetricsOnMain()
         setupLifecycleObservers()
-        syncDrainMonitorLoop()
+
+        let initialVendorId = UIDevice.current.identifierForVendor?.uuidString
+        startupTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let initialBt = Self.detectBluetoothAudioConnected()
+            do {
+                let config = try Self.makeClientConfig(vendorIdFallback: initialVendorId)
+                let bridge = MobileEventBridge { [weak self] event in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.handleMobileEvent(event)
+                        }
+                    }
+                }
+                let mobileClient = try LumaMobileClient(config: config, listener: bridge)
+                let localLensStateURL = URL(fileURLWithPath: config.storageDir, isDirectory: true)
+                    .appendingPathComponent("local_lens_state.json")
+                let engine = CaptureEngine(
+                    client: mobileClient,
+                    localLensStateURL: localLensStateURL,
+                    bluetoothAudio: initialBt,
+                    onCapabilitiesRefreshed: { [weak self] refreshedCaps in
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self else { return }
+                                self.currentCapabilities = refreshedCaps
+                                self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: refreshedCaps)
+                            }
+                        }
+                    },
+                    onPipelineReconfigured: { [weak self] in
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self, let caps = self.currentCapabilities else { return }
+                                self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: caps)
+                            }
+                        }
+                    },
+                    onHealthChanged: { [weak self] nextHealth in
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self else { return }
+                                self.pushHealthToClient(health: nextHealth)
+                            }
+                        }
+                    }
+                )
+                let discovery = LanDiscoveryBridge(
+                    client: mobileClient
+                ) { [weak self] nextPerm in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.localNetworkStatus = nextPerm
+                        }
+                    }
+                }
+
+                let caps = engine.capabilities(bluetoothAudio: initialBt)
+                let camHealth = engine.currentCameraHealth
+                let paired = mobileClient.isPaired()
+                let code = mobileClient.deviceCode()
+
+                let attached = await MainActor.run { () -> Bool in
+                    guard let self, self.isStarted, !Task.isCancelled else {
+                        return false
+                    }
+                    self.client = mobileClient
+                    self.captureEngine = engine
+                    self.lanBridge = discovery
+                    self.bluetoothAudio = initialBt
+                    self.currentCapabilities = caps
+                    self.isPaired = paired
+                    self.connState = paired ? .idle : .unpaired
+                    self.deviceCode = code
+                    self.updateResolutionSummary(mode: self.resolutionSummaryMode, caps: caps)
+                    self.pushHealthToClient(health: camHealth)
+                    self.syncEffectiveCapturePipeline()
+                    self.syncCellularHotStandbyGating()
+                    return true
+                }
+                guard attached else {
+                    discovery.stop()
+                    engine.shutdown()
+                    mobileClient.disconnect()
+                    return
+                }
+
+                engine.recoverIfNeeded()
+                discovery.start()
+                try mobileClient.start(capabilities: caps)
+            } catch {
+                await MainActor.run {
+                    guard let self, self.isStarted else { return }
+                    self.statusMessage = "初始化失败: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private func shutdown() {
         guard isStarted else { return }
         isStarted = false
-        drainMonitorTask?.cancel()
-        drainMonitorTask = nil
+        startupTask?.cancel()
+        startupTask = nil
+        cancelCellularPostStopHoldHysteresis()
         bindCountdownTask?.cancel()
         bindCountdownTask = nil
         copiedResetTask?.cancel()
@@ -340,12 +358,31 @@ final class LumaController {
     func exitBlackout() {
         if let screen = activeWindowScreen(), let previous = savedScreenBrightness {
             screen.brightness = previous
-            savedScreenBrightness = nil
         }
+        savedScreenBrightness = nil
         isBlackoutActive = false
     }
 
     // MARK: - Private Event & Lifecycle Handling
+
+    private func startCellularPostStopHoldHysteresis() {
+        guard isPaired && connState != .unpaired else { return }
+        cellularHoldHysteresisActive = true
+        cellularHysteresisTask?.cancel()
+        cellularHysteresisTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.cellularPostStopHoldDuration)
+            guard !Task.isCancelled, let self else { return }
+            self.cellularHoldHysteresisActive = false
+            self.cellularHysteresisTask = nil
+            self.syncCellularHotStandbyGating()
+        }
+    }
+
+    private func cancelCellularPostStopHoldHysteresis() {
+        cellularHysteresisTask?.cancel()
+        cellularHysteresisTask = nil
+        cellularHoldHysteresisActive = false
+    }
 
     private func refreshCameraPermissionStatus() {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
@@ -358,6 +395,8 @@ final class LumaController {
     private func resetToUnpairedState() {
         isPaired = false
         postStopDraining = false
+        cancelCellularPostStopHoldHysteresis()
+        endDrainBackgroundTask()
         connState = .unpaired
         boundHostId = ""
         hostRequestedMode = .standby
@@ -368,7 +407,6 @@ final class LumaController {
         captureEngine?.invalidateClientTrack()
         syncEffectiveCapturePipeline()
         syncCellularHotStandbyGating()
-        syncDrainMonitorLoop()
     }
 
     private func startBindCountdown(requestId: UInt64, hostName: String, timeoutSec: UInt32) {
@@ -479,17 +517,26 @@ final class LumaController {
             epoch = newEpoch
             if newMode == .record {
                 postStopDraining = false
+                cancelCellularPostStopHoldHysteresis()
                 if statusMessage.contains("存储空间不足") {
                     statusMessage = ""
                 }
                 closeAlignmentPreview()
             } else if previousMode == .record {
-                // Hold 5G drain until CaptureEngine finishes exiting .record and unackedFrames == 0.
-                postStopDraining = (isPaired && connState != .unpaired)
+                // Keep 5G `pdp_ip0` hot-standby active across backfill drain AND a 45s post-stop
+                // hysteresis window so back-to-back hands never pay PDP bring-up latency.
+                let pairedNow = isPaired && connState != .unpaired
+                let hasUnacked = (client?.getTelemetry().unackedFrames ?? 0) > 0
+                postStopDraining = pairedNow && hasUnacked
+                if pairedNow {
+                    startCellularPostStopHoldHysteresis()
+                }
+                if !postStopDraining {
+                    endDrainBackgroundTask()
+                }
             }
             syncEffectiveCapturePipeline()
             syncCellularHotStandbyGating()
-            syncDrainMonitorLoop()
 
         case let .applyMediaSelection(selection):
             if var caps = currentCapabilities {
@@ -537,18 +584,34 @@ final class LumaController {
             hostRequestedMode = .standby
             captureEngine?.invalidateClientTrack()
             syncEffectiveCapturePipeline()
-            postStopDraining = (isPaired && connState != .unpaired)
+            let pairedNow = isPaired && connState != .unpaired
+            let hasUnacked = (client?.getTelemetry().unackedFrames ?? 0) > 0
+            postStopDraining = pairedNow && hasUnacked
+            if pairedNow {
+                startCellularPostStopHoldHysteresis()
+            }
+            if !postStopDraining {
+                endDrainBackgroundTask()
+            }
             syncCellularHotStandbyGating()
-            syncDrainMonitorLoop()
             statusMessage = "存储空间不足 (<512MB)，已自动切回待命"
 
         case let .protocolVersionMismatch(reason):
             hostRequestedMode = .standby
             postStopDraining = false
+            cancelCellularPostStopHoldHysteresis()
+            endDrainBackgroundTask()
             statusMessage = reason
             syncEffectiveCapturePipeline()
             syncCellularHotStandbyGating()
-            syncDrainMonitorLoop()
+
+        case let .backfillDrainStateChanged(active, remainingFrames):
+            let draining = active && remainingFrames > 0
+            postStopDraining = draining
+            if !draining && activeCaptureMode != .record {
+                endDrainBackgroundTask()
+            }
+            syncCellularHotStandbyGating()
         }
     }
 
@@ -556,7 +619,8 @@ final class LumaController {
         let wanted = shouldEnableCellularHotStandby(
             mode: activeCaptureMode,
             isPaired: isPaired && connState != .unpaired,
-            postStopDraining: postStopDraining
+            postStopDraining: postStopDraining,
+            holdHysteresisActive: cellularHoldHysteresisActive
         )
         if lastCellularStandbyWanted != wanted {
             lastCellularStandbyWanted = wanted
@@ -604,58 +668,23 @@ final class LumaController {
         }
     }
 
-    private func syncDrainMonitorLoop() {
-        let shouldRun = shouldRunIosDrainMonitor(
-            postStopDraining: postStopDraining,
-            hasDrainBackgroundTask: backgroundTaskId != .invalid
-        )
-        if !shouldRun {
-            drainMonitorTask?.cancel()
-            drainMonitorTask = nil
-            return
-        }
-        guard drainMonitorTask == nil else { return }
-        drainMonitorTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
-                guard !Task.isCancelled, let self else { break }
-                self.pollDrainTick()
-            }
-        }
-    }
-
-    private func pollDrainTick() {
-        guard let client else {
-            postStopDraining = false
-            endDrainBackgroundTask()
-            syncCellularHotStandbyGating()
-            syncDrainMonitorLoop()
-            return
-        }
-        let snap = client.getTelemetry()
-        let pipelineRecording = captureEngine?.isRecordingPipelineActive ?? false
-        if activeCaptureMode != .record && !pipelineRecording && snap.unackedFrames == 0 {
-            postStopDraining = false
-            if backgroundTaskId != .invalid {
-                endDrainBackgroundTask()
-            }
-        }
-        syncCellularHotStandbyGating()
-        syncDrainMonitorLoop()
-    }
-
     private func pushHealthToClient(health: CameraHealth? = nil) {
         guard let client else { return }
         let resolved = health ?? captureEngine?.currentCameraHealth ?? .ok
-        client.updateHealth(
-            batteryPercent: batteryPercent,
-            thermalState: thermalState,
-            bluetoothAudio: bluetoothAudio,
-            cameraHealth: resolved
-        )
+        let batt = batteryPercent
+        let therm = thermalState
+        let bt = bluetoothAudio
+        telemetryQueue.async {
+            client.updateHealth(
+                batteryPercent: batt,
+                thermalState: therm,
+                bluetoothAudio: bt,
+                cameraHealth: resolved
+            )
+        }
     }
 
-    private func refreshLocalHealthMetrics() {
+    private func refreshFastDeviceMetricsOnMain() {
         let rawLevel = UIDevice.current.batteryLevel
         if rawLevel >= 0 {
             batteryPercent = UInt8(clamping: Int((rawLevel * 100.0).rounded()))
@@ -671,23 +700,50 @@ final class LumaController {
         @unknown default:
             thermalState = .nominal
         }
+    }
 
+    nonisolated private static func detectBluetoothAudioConnected() -> Bool {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        let hasBt = outputs.contains { output in
+        return outputs.contains { output in
             output.portType == .bluetoothA2DP
                 || output.portType == .bluetoothHFP
                 || output.portType == .bluetoothLE
         }
-        if hasBt != bluetoothAudio {
-            bluetoothAudio = hasBt
-            if let engine = captureEngine, let client {
-                let updatedCaps = engine.capabilities(bluetoothAudio: hasBt)
-                currentCapabilities = updatedCaps
-                client.updateCapabilities(caps: updatedCaps)
+    }
+
+    private func refreshLocalHealthMetrics() {
+        refreshFastDeviceMetricsOnMain()
+
+        let activeClient = client
+        let activeEngine = captureEngine
+        let batt = batteryPercent
+        let therm = thermalState
+        let prevBt = bluetoothAudio
+        let camHealth = activeEngine?.currentCameraHealth ?? .ok
+
+        telemetryQueue.async { [weak self] in
+            let hasBt = Self.detectBluetoothAudioConnected()
+            activeClient?.updateHealth(
+                batteryPercent: batt,
+                thermalState: therm,
+                bluetoothAudio: hasBt,
+                cameraHealth: camHealth
+            )
+            guard hasBt != prevBt else { return }
+            let updatedCaps = activeEngine?.capabilities(bluetoothAudio: hasBt)
+            if let updatedCaps {
+                activeClient?.updateCapabilities(caps: updatedCaps)
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.bluetoothAudio = hasBt
+                    if let updatedCaps {
+                        self.currentCapabilities = updatedCaps
+                    }
+                }
             }
         }
-
-        pushHealthToClient()
     }
 
     private func setupLifecycleObservers() {
@@ -719,11 +775,16 @@ final class LumaController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.closeAlignmentPreview()
+                if self.isBlackoutActive,
+                   let screen = self.activeWindowScreen(),
+                   let previous = self.savedScreenBrightness
+                {
+                    screen.brightness = previous
+                }
                 let pending = self.client?.getTelemetry().unackedFrames ?? 0
-                if pending > 0 || self.activeCaptureMode == .record {
+                if self.activeCaptureMode == .record || self.postStopDraining || pending > 0 {
                     self.beginDrainBackgroundTask()
                 }
-                self.syncDrainMonitorLoop()
             }
         }
 
@@ -738,26 +799,18 @@ final class LumaController {
                 self.memoryPressureResetTask?.cancel()
                 self.memoryPressureResetTask = nil
                 self.client?.setMemoryPressure(underPressure: false)
+                if self.isBlackoutActive, let screen = self.activeWindowScreen() {
+                    if self.savedScreenBrightness == nil {
+                        self.savedScreenBrightness = screen.brightness
+                    }
+                    screen.brightness = 0.01
+                }
                 let prevAuth = self.cameraAuthStatus
                 self.refreshCameraPermissionStatus()
                 let newlyAuthorized = (prevAuth != .authorized && self.cameraAuthStatus == .authorized)
                 self.captureEngine?.recoverIfNeeded(forceCapabilityRefresh: newlyAuthorized)
                 self.lanBridge?.recheckLocalNetworkIfNeeded()
                 self.refreshLocalHealthMetrics()
-                self.syncDrainMonitorLoop()
-            }
-        }
-
-        let resignToken = center.addObserver(
-            forName: UIApplication.willResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if self.isBlackoutActive {
-                    self.exitBlackout()
-                }
             }
         }
 
@@ -805,7 +858,6 @@ final class LumaController {
             memToken,
             bgToken,
             fgToken,
-            resignToken,
             routeToken,
             thermalToken,
             batteryToken,
@@ -835,7 +887,7 @@ final class LumaController {
             .screen
     }
 
-    private static func makeClientConfig() throws -> ClientConfig {
+    nonisolated private static func makeClientConfig(vendorIdFallback: String?) throws -> ClientConfig {
         let fm = FileManager.default
         let appSupport = try fm.url(
             for: .applicationSupportDirectory,
@@ -850,12 +902,12 @@ final class LumaController {
         try? lumaDir.setResourceValues(resourceValues)
 
         return ClientConfig(
-            deviceSeed: resolveDeviceSeed(fallbackDir: lumaDir),
+            deviceSeed: resolveDeviceSeed(fallbackDir: lumaDir, vendorIdFallback: vendorIdFallback),
             storageDir: lumaDir.path
         )
     }
 
-    private static func resolveDeviceSeed(fallbackDir: URL) -> String {
+    nonisolated private static func resolveDeviceSeed(fallbackDir: URL, vendorIdFallback: String?) -> String {
         let service = "com.luma.app.device-seed"
         let account = "v1"
         let fallbackFile = fallbackDir.appendingPathComponent("device_seed")
@@ -899,7 +951,7 @@ final class LumaController {
             return "ios:\(fileSeed)"
         }
 
-        let seed = fileSeed ?? UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        let seed = fileSeed ?? vendorIdFallback ?? UUID().uuidString
         if let data = seed.data(using: .utf8) {
             try? data.write(to: fallbackFile, options: .atomic)
             let addQuery: [String: Any] = [

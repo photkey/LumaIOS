@@ -671,17 +671,21 @@ pub const BIND_CONFIRM_TIMEOUT_SECS: u32 = 30;
 
 /// Minimum required free storage (512 MiB) on mobile `spool_dir` during `MODE_RECORD`.
 pub const MIN_SPOOL_FREE_BYTES: u64 = 512 << 20;
-/// Mobile `MODE_RECORD` hot tail RAM ring capacity (16 MiB, halved to 8 MiB under OS memory pressure).
-pub const MOBILE_HOT_TAIL_RING_BYTES: usize = 16 << 20;
+/// Mobile `MODE_RECORD` RAM-first ring capacity (192 MiB, contracted to 64 MiB under OS memory pressure).
+pub const MOBILE_HOT_TAIL_RING_BYTES: usize = 192 << 20;
+/// Mobile `MODE_RECORD` contracted RAM ring capacity under OS memory pressure (64 MiB).
+pub const MOBILE_PRESSURE_RING_BYTES: usize = 64 << 20;
 /// Mobile `MODE_LIVE` / `MODE_STANDBY` bounded in-memory send queue cap (4 MiB).
 pub const LIVE_MOBILE_RAM_BUDGET_BYTES: u64 = 4 << 20;
 /// Minimum dynamic encoder target bitrate during `MODE_LIVE` cellular congestion adaptation (350 kbps).
 pub const MIN_LIVE_ABR_BITRATE_BPS: u32 = 350_000;
-/// Default global host in-memory video session budget (2 GiB; shared dynamically across active tracks, spilling to tempfile only on overflow).
-pub const DEFAULT_HOST_RAM_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Default global host in-memory video session budget (8 GiB; shared dynamically across active tracks, spilling to tempfile only on overflow).
+pub const DEFAULT_HOST_RAM_BUDGET_BYTES: usize = 8 * 1024 * 1024 * 1024;
+/// Clustered sequential batch size (64 MiB) when host RAM exceeds `DEFAULT_HOST_RAM_BUDGET_BYTES`.
+pub const HOST_TEMPFILE_SPILL_CLUSTER_BYTES: usize = 64 << 20;
 /// Post-stop backfill in-flight cap during live streaming vs post-stop drain.
-pub const BACKFILL_INFLIGHT_STREAMING_MAX_BYTES: usize = 2 << 20;
-pub const BACKFILL_INFLIGHT_DRAIN_MAX_BYTES: usize = 8 << 20;
+pub const BACKFILL_INFLIGHT_STREAMING_MAX_BYTES: usize = 8 << 20;
+pub const BACKFILL_INFLIGHT_DRAIN_MAX_BYTES: usize = 32 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1263,6 +1267,10 @@ pub enum MobileEvent {
     },
     ProtocolVersionMismatch {
         reason: String,
+    },
+    BackfillDrainStateChanged {
+        active: bool,
+        remaining_frames: u32,
     },
 }
 
@@ -1955,18 +1963,18 @@ pub fn validate_hvcc(hvcc_data: &[u8], nal_len_size: u8) -> Result<ValidatedHvcc
     })
 }
 
-/// Single-pass converter from length-prefixed HEVC (`hvcC` / `hvc1`) to Annex-B (`0x00000001` start codes).
-pub fn hvcc_to_annexb(
+/// Single-pass zero-slack converter from length-prefixed HEVC (`hvcC` / `hvc1`) directly into [`Bytes`].
+pub fn hvcc_to_annexb_bytes(
     hvcc_data: &[u8],
     nal_len_size: u8,
     annexb_csd: &[u8],
     is_keyframe: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Bytes, String> {
     let info = validate_hvcc(hvcc_data, nal_len_size)?;
     let len_bytes = nal_len_size as usize;
     let prepend_csd = is_keyframe && !annexb_csd.is_empty() && !info.has_sps_pps;
     let csd_len = if prepend_csd { annexb_csd.len() } else { 0 };
-    let mut out = Vec::with_capacity(csd_len + info.total_nal_bytes + info.nalu_count * 4);
+    let mut out = bytes::BytesMut::with_capacity(csd_len + info.total_nal_bytes + info.nalu_count * 4);
     if prepend_csd {
         out.extend_from_slice(annexb_csd);
     }
@@ -1984,7 +1992,17 @@ pub fn hvcc_to_annexb(
         }
         offset += nal_len;
     }
-    Ok(out)
+    Ok(out.freeze())
+}
+
+/// Single-pass converter from length-prefixed HEVC (`hvcC` / `hvc1`) to Annex-B (`0x00000001` start codes).
+pub fn hvcc_to_annexb(
+    hvcc_data: &[u8],
+    nal_len_size: u8,
+    annexb_csd: &[u8],
+    is_keyframe: bool,
+) -> Result<Vec<u8>, String> {
+    hvcc_to_annexb_bytes(hvcc_data, nal_len_size, annexb_csd, is_keyframe).map( Vec::from )
 }
 
 /// Extracted HEVC parameter sets (raw NAL units without start codes).
@@ -2019,12 +2037,17 @@ pub fn annexb_to_hvc1_sample_into(annexb: &[u8], out: &mut Vec<u8>) -> HevcParam
     ps
 }
 
-/// Converts an MP4 `hvc1` 4-byte BE length-prefixed sample back to Annex-B (`0x00000001` start codes).
+/// Zero-allocation Annex-B to MP4 `hvc1` 4-byte big-endian length-prefixed sample converter
+/// for steady-state sample muxing once track parameter sets have already been collected.
 #[cfg(feature = "host")]
-pub fn hvc1_sample_to_annexb(
-    sample: &[u8],
-    csd_annexb: &[u8],
-    is_idr: bool,
-) -> Result<Vec<u8>, String> {
-    hvcc_to_annexb(sample, 4, csd_annexb, is_idr)
+pub fn annexb_to_hvc1_sample_no_ps_into(annexb: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(annexb.len());
+    let mut cursor = Cursor::new(annexb);
+    while let Ok(nalu) = kodecs_h265::Nalu::next(&mut cursor, annexb.len()) {
+        let raw = nalu.as_ref();
+        let len = raw.len() as u32;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(raw);
+    }
 }

@@ -122,16 +122,17 @@ pub fn filter_candidate_addrs(addrs: &Vec<TransportAddr>) -> Cow<'_, Vec<Transpo
 #[inline]
 pub(crate) fn build_quic_congestion_factory() -> Arc<dyn ControllerFactory + Send + Sync> {
     let mut bbr3 = Bbr3Config::default();
-    bbr3.initial_window(65_536);
+    bbr3.initial_window(262_144);
     Arc::new(bbr3)
 }
 
-/// Builds the canonical LTP v2 `QuicTransportConfig` using BBR3 (`initial_window = 65_536`),
-/// per-path PMTUD from 1200B, 1s keep-alive, 3s path idle, 30s conn idle, 1024 uni streams,
-/// 4 MiB stream receive window, 32 MiB connection receive window, and 8 MiB send window.
+/// Builds the canonical LTP v2 `QuicTransportConfig` using BBR3 (`initial_window = 262_144`),
+/// 80ms initial RTT, per-path PMTUD from 1200B, 1s keep-alive, 3s path idle, 30s conn idle,
+/// 1024 uni streams, 16 MiB stream receive window, 64 MiB connection receive window, and 32 MiB send window.
 pub fn build_quic_transport_config() -> QuicTransportConfig {
     let builder = QuicTransportConfig::builder()
         .congestion_controller_factory(build_quic_congestion_factory())
+        .initial_rtt(Duration::from_millis(80))
         .initial_mtu(1200)
         .min_mtu(1200)
         .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
@@ -143,9 +144,9 @@ pub fn build_quic_transport_config() -> QuicTransportConfig {
         ))
         .max_concurrent_uni_streams(VarInt::from_u32(1024))
         .max_concurrent_bidi_streams(VarInt::from_u32(128))
-        .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(32 * 1024 * 1024))
-        .send_window(8 * 1024 * 1024);
+        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(64 * 1024 * 1024))
+        .send_window(32 * 1024 * 1024);
     #[cfg(feature = "qlog")]
     let builder = builder.qlog_from_env("luma");
     builder.build()
@@ -701,9 +702,10 @@ mod tests {
         let cfg = build_quic_transport_config();
         let dbg = format!("{cfg:?}");
         assert!(
-            dbg.contains("send_window: 8388608")
-                && dbg.contains("receive_window: 33554432")
-                && dbg.contains("stream_receive_window: 4194304"),
+            dbg.contains("send_window: 33554432")
+                && dbg.contains("receive_window: 67108864")
+                && dbg.contains("stream_receive_window: 16777216")
+                && dbg.contains("initial_rtt: 80ms"),
             "unexpected QuicTransportConfig settings: {dbg}"
         );
     }

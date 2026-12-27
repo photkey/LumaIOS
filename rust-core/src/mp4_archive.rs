@@ -1,11 +1,10 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use memmap2::Mmap;
+use bytes::Bytes;
 use shiguredo_mp4::boxes::{
     Hvc1Box, HvccBox, HvccNalUintArray, SampleEntry, VisualSampleEntryFields,
 };
@@ -16,8 +15,10 @@ use shiguredo_mp4::{TrackKind, Uint};
 
 use crate::protocol::{
     FLAG_KEYFRAME, HevcParameterSets, Rotation90, TrackSpec, annexb_to_hvc1_sample_into,
-    hvc1_sample_to_annexb,
+    annexb_to_hvc1_sample_no_ps_into,
 };
+
+const MP4_MUX_BUF_WRITER_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ArchiveSampleMeta {
@@ -29,105 +30,27 @@ pub struct ArchiveSampleMeta {
 pub struct ArchiveResult {
     pub mp4_path: PathBuf,
     pub total_bytes: u64,
-    pub sample_ranges: Vec<(u64, usize)>,
-    pub csd_annexb: Vec<u8>,
-}
-
-/// Read-only memory-mapped MP4 track backing hot-swapped archived sessions.
-pub struct MmapMp4Track {
-    mp4_path: PathBuf,
-    mmap: Arc<Mmap>,
-    sample_ranges: Vec<(u64, usize)>,
-    csd_annexb: Vec<u8>,
-}
-
-impl MmapMp4Track {
-    pub fn from_ranges(
-        mp4_path: &Path,
-        sample_ranges: Vec<(u64, usize)>,
-        csd_annexb: Vec<u8>,
-    ) -> Result<Self, String> {
-        let file = open_readonly_with_retry(mp4_path)?;
-        // Safety: The MP4 file was written to a staging file, fsynced, and atomically renamed;
-        // once archived it is never mutated in-place by luma-net.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|e| format!("mmap archived mp4 '{}': {e}", mp4_path.display()))?;
-        Ok(Self {
-            mp4_path: mp4_path.to_path_buf(),
-            mmap: Arc::new(mmap),
-            sample_ranges,
-            csd_annexb,
-        })
-    }
-
-    pub(crate) fn reopen_parts(&self) -> (PathBuf, Vec<(u64, usize)>, Vec<u8>) {
-        (
-            self.mp4_path.clone(),
-            self.sample_ranges.clone(),
-            self.csd_annexb.clone(),
-        )
-    }
-
-    pub fn read_frame_annexb(&self, sample_index: usize, is_idr: bool) -> Result<Vec<u8>, String> {
-        let &(offset, len) = self
-            .sample_ranges
-            .get(sample_index)
-            .ok_or_else(|| format!("sample_index {sample_index} out of bounds"))?;
-        let start =
-            usize::try_from(offset).map_err(|_| "mp4 sample offset overflow".to_string())?;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| "mp4 sample end overflow".to_string())?;
-        let slice = self
-            .mmap
-            .get(start..end)
-            .ok_or_else(|| format!("mp4 sample slice {start}..{end} exceeds mapped file"))?;
-        hvc1_sample_to_annexb(slice, &self.csd_annexb, is_idr)
-    }
-
-    pub fn byte_len(&self) -> usize {
-        self.mmap.len()
-    }
 }
 
 pub(crate) fn commit_faststart_mp4_tmp(tmp_path: &Path, mp4_path: &Path) -> Result<(), String> {
     crate::crypto::rename_file_with_retry(tmp_path, mp4_path)
 }
 
-fn open_readonly_with_retry(mp4_path: &Path) -> Result<File, String> {
-    let mut last_err = None;
-    for attempt in 0..6u64 {
-        match OpenOptions::new().read(true).open(mp4_path) {
-            Ok(file) => return Ok(file),
-            Err(e) if crate::crypto::is_transient_fs_lock_error(&e) && attempt < 5 => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
-            }
-            Err(e) => {
-                last_err = Some(e);
-                break;
-            }
-        }
-    }
-    Err(format!(
-        "open archived mp4 '{}': {}",
-        mp4_path.display(),
-        last_err.expect("open loop sets error on failure")
-    ))
-}
-
-/// Streams HEVC samples frame-by-frame into a Faststart `.mp4.tmp` using a single reusable
-/// scratch buffer and 256 KiB buffered disk writer (zero whole-session RAM duplication).
-pub(crate) fn write_faststart_mp4_streaming_to_tmp<F>(
+/// Streams HEVC samples frame-by-frame into a Faststart `.mp4.tmp` using zero-copy `Bytes`
+/// borrowing for in-memory frames, a single cold-frame scratch buffer for spilled frames,
+/// and a 4 MiB buffered disk writer, closing the file handle immediately upon completion.
+pub(crate) fn write_faststart_mp4_streaming_to_tmp<F, P>(
     tmp_path: &Path,
     mp4_path: &Path,
     spec: TrackSpec,
     metas: &[ArchiveSampleMeta],
     read_annexb: F,
+    on_progress: P,
     cancel: &AtomicBool,
 ) -> Result<ArchiveResult, String>
 where
-    F: FnMut(usize, &mut Vec<u8>) -> Result<(), String>,
+    F: FnMut(usize, &mut Vec<u8>) -> Result<Option<Bytes>, String>,
+    P: FnMut(u32),
 {
     if metas.is_empty() {
         return Err("cannot archive empty track to MP4".to_string());
@@ -140,27 +63,37 @@ where
             .map_err(|e| format!("create archive dir '{}': {e}", parent.display()))?;
     }
 
-    let res = write_faststart_mp4_inner(tmp_path, mp4_path, spec, metas, read_annexb, cancel);
+    let res = write_faststart_mp4_inner(
+        tmp_path,
+        mp4_path,
+        spec,
+        metas,
+        read_annexb,
+        on_progress,
+        cancel,
+    );
     if res.is_err() {
         let _ = std::fs::remove_file(tmp_path);
     }
     res
 }
 
-fn write_faststart_mp4_inner<F>(
+fn write_faststart_mp4_inner<F, P>(
     tmp_path: &Path,
     mp4_path: &Path,
     spec: TrackSpec,
     metas: &[ArchiveSampleMeta],
     mut read_annexb: F,
+    mut on_progress: P,
     cancel: &AtomicBool,
 ) -> Result<ArchiveResult, String>
 where
-    F: FnMut(usize, &mut Vec<u8>) -> Result<(), String>,
+    F: FnMut(usize, &mut Vec<u8>) -> Result<Option<Bytes>, String>,
+    P: FnMut(u32),
 {
     let raw_file = File::create(tmp_path)
         .map_err(|e| format!("create tmp mp4 '{}': {e}", tmp_path.display()))?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, raw_file);
+    let mut writer = BufWriter::with_capacity(MP4_MUX_BUF_WRITER_BYTES, raw_file);
 
     let reserved_moov_box_size = estimate_maximum_moov_box_size(&[metas.len()]) + 256;
     let options = Mp4FileMuxerOptions {
@@ -176,8 +109,8 @@ where
         .map_err(|e| format!("write mp4 initial boxes: {e}"))?;
     let mut cursor_pos = initial_bytes.len() as u64;
 
-    let mut scratch_annexb = Vec::with_capacity(128 * 1024);
-    let mut scratch_hvc1 = Vec::with_capacity(128 * 1024);
+    let mut scratch_cold_annexb = Vec::new();
+    let mut scratch_hvc1 = Vec::with_capacity(256 * 1024);
 
     let mut collected_ps = HevcParameterSets::default();
     let mut scanned_keyframes = 0usize;
@@ -188,8 +121,9 @@ where
         if cancel.load(Ordering::Acquire) {
             return Err("archive cancelled".to_string());
         }
-        read_annexb(idx, &mut scratch_annexb)?;
-        let ps = annexb_to_hvc1_sample_into(&scratch_annexb, &mut scratch_hvc1);
+        let shared = read_annexb(idx, &mut scratch_cold_annexb)?;
+        let annexb_slice = shared.as_deref().unwrap_or(&scratch_cold_annexb);
+        let ps = annexb_to_hvc1_sample_into(annexb_slice, &mut scratch_hvc1);
         if collected_ps.vps.is_empty() && !ps.vps.is_empty() {
             collected_ps.vps = ps.vps;
         }
@@ -213,8 +147,9 @@ where
             if cancel.load(Ordering::Acquire) {
                 return Err("archive cancelled".to_string());
             }
-            read_annexb(idx, &mut scratch_annexb)?;
-            let ps = annexb_to_hvc1_sample_into(&scratch_annexb, &mut scratch_hvc1);
+            let shared = read_annexb(idx, &mut scratch_cold_annexb)?;
+            let annexb_slice = shared.as_deref().unwrap_or(&scratch_cold_annexb);
+            let ps = annexb_to_hvc1_sample_into(annexb_slice, &mut scratch_hvc1);
             if collected_ps.vps.is_empty() && !ps.vps.is_empty() {
                 collected_ps.vps = ps.vps;
             }
@@ -230,7 +165,6 @@ where
         }
     }
 
-    let csd_annexb = parameter_sets_to_annexb(&collected_ps);
     let sample_entry = build_hevc_sample_entry(spec, &collected_ps);
 
     let timescale = NonZeroU32::new(1_000_000).expect("non-zero");
@@ -240,13 +174,14 @@ where
         16_666
     };
 
-    let mut sample_ranges = Vec::with_capacity(metas.len());
+    let mut reported_frames = 0usize;
     for (idx, s) in metas.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err("archive cancelled".to_string());
         }
-        read_annexb(idx, &mut scratch_annexb)?;
-        let _ = annexb_to_hvc1_sample_into(&scratch_annexb, &mut scratch_hvc1);
+        let shared = read_annexb(idx, &mut scratch_cold_annexb)?;
+        let annexb_slice = shared.as_deref().unwrap_or(&scratch_cold_annexb);
+        annexb_to_hvc1_sample_no_ps_into(annexb_slice, &mut scratch_hvc1);
         let duration = if idx + 1 < metas.len() {
             let delta = metas[idx + 1]
                 .capture_utc_us
@@ -265,7 +200,6 @@ where
             .write_all(&scratch_hvc1)
             .map_err(|e| format!("write mp4 sample {idx}: {e}"))?;
         cursor_pos += scratch_hvc1.len() as u64;
-        sample_ranges.push((data_offset, scratch_hvc1.len()));
 
         let mux_sample = MuxSample {
             track_kind: TrackKind::Video,
@@ -284,6 +218,13 @@ where
         muxer
             .append_sample(&mux_sample)
             .map_err(|e| format!("append mp4 sample {idx}: {e}"))?;
+
+        if ((idx + 1) & 63) == 0 || idx + 1 == metas.len() {
+            let done_now = idx + 1;
+            let delta = (done_now - reported_frames) as u32;
+            reported_frames = done_now;
+            on_progress(delta);
+        }
     }
 
     if cancel.load(Ordering::Acquire) {
@@ -299,6 +240,7 @@ where
         .map_err(|e| format!("finalize mp4 muxer: {e}"))?;
 
     let tkhd_matrix = orientation_matrix(spec.rotation_90, spec.mirror_h);
+    let mut final_end_bytes = cursor_pos;
     for (offset, bytes) in finalized.offset_and_bytes_pairs() {
         if cancel.load(Ordering::Acquire) {
             return Err("archive cancelled".to_string());
@@ -309,6 +251,7 @@ where
             .map_err(|e| format!("seek mp4 finalize patch at {offset}: {e}"))?;
         file.write_all(&owned)
             .map_err(|e| format!("write mp4 finalize patch at {offset}: {e}"))?;
+        final_end_bytes = final_end_bytes.max(offset.saturating_add(owned.len() as u64));
     }
     tracing::info!(
         path = %mp4_path.display(),
@@ -327,19 +270,8 @@ where
 
     Ok(ArchiveResult {
         mp4_path: mp4_path.to_path_buf(),
-        total_bytes: cursor_pos,
-        sample_ranges,
-        csd_annexb,
+        total_bytes: final_end_bytes,
     })
-}
-
-fn parameter_sets_to_annexb(ps: &HevcParameterSets) -> Vec<u8> {
-    let mut out = Vec::new();
-    for nal in ps.vps.iter().chain(&ps.sps).chain(&ps.pps) {
-        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-        out.extend_from_slice(nal);
-    }
-    out
 }
 
 /// Unescapes up to `limit` RBSP payload bytes from an HEVC NAL unit (`raw[2..]`),

@@ -1,10 +1,11 @@
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -44,8 +45,130 @@ const WAKE_KNOCK_REPLAY_WINDOW: usize = 32;
 const REBIND_CLIENT_COOLDOWN_US: u64 = 200_000; // 200ms
 const REG_INFLIGHT_COOLDOWN_US: u64 = 250_000; // 250ms (> 100ms relay CHALLENGE_RATE_LIMIT)
 const UDP_RELAY_LEASE_US: u64 = 60_000_000; // 60s registration lease
-const CUSTOM_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+const CUSTOM_UDP_SOCKET_BUF_BYTES: usize = 16 * 1024 * 1024;
+const CUSTOM_UDP_SOCKET_FALLBACK_BUF_BYTES: usize = 4 * 1024 * 1024;
 const CUSTOM_MAX_TRANSMIT_SEGMENTS: usize = 64;
+
+const WAKER_IDLE: u8 = 0;
+const WAKER_REGISTERING: u8 = 1;
+const WAKER_WAKING: u8 = 2;
+
+/// Lock-free single-waiter `AtomicWaker` that skips `Waker::clone()` when `will_wake` matches.
+struct AtomicWaker {
+    state: AtomicU8,
+    waker: UnsafeCell<Option<Waker>>,
+}
+
+// SAFETY: `state` transitions serialize exclusive access to `waker`, and `Waker: Send + Sync`.
+unsafe impl Send for AtomicWaker {}
+unsafe impl Sync for AtomicWaker {}
+
+impl std::fmt::Debug for AtomicWaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtomicWaker").finish_non_exhaustive()
+    }
+}
+
+impl AtomicWaker {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(WAKER_IDLE),
+            waker: UnsafeCell::new(None),
+        }
+    }
+
+    #[inline]
+    fn register(&self, waker: &Waker) {
+        match self.state.compare_exchange(
+            WAKER_IDLE,
+            WAKER_REGISTERING,
+            Ordering::Acquire,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: `WAKER_IDLE -> WAKER_REGISTERING` gives exclusive access to `self.waker`.
+                unsafe {
+                    let slot = &mut *self.waker.get();
+                    if !slot.as_ref().is_some_and(|prev| prev.will_wake(waker)) {
+                        *slot = Some(waker.clone());
+                    }
+                }
+                if let Err(WAKER_WAKING) = self.state.compare_exchange(
+                    WAKER_REGISTERING,
+                    WAKER_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    let taken = unsafe { (*self.waker.get()).take() };
+                    self.state.store(WAKER_IDLE, Ordering::Release);
+                    if let Some(w) = taken {
+                        w.wake();
+                    }
+                }
+            }
+            Err(WAKER_WAKING) => {
+                waker.wake_by_ref();
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn wake(&self) {
+        if self.state.fetch_or(WAKER_WAKING, Ordering::AcqRel) == WAKER_IDLE {
+            // SAFETY: `WAKER_IDLE -> WAKER_WAKING` gives exclusive access to `self.waker`.
+            let taken = unsafe { (*self.waker.get()).take() };
+            self.state.store(WAKER_IDLE, Ordering::Release);
+            if let Some(w) = taken {
+                w.wake();
+            }
+        }
+    }
+}
+
+/// Disables Windows `WSAECONNRESET` (`10054`) wakeups on unconnected UDP sockets caused by
+/// transient ICMP Port Unreachable packets when a peer restarts.
+pub fn disable_windows_udp_connreset(sock: &std::net::UdpSocket) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const IOC_IN: u32 = 0x8000_0000;
+        const IOC_VENDOR: u32 = 0x1800_0000;
+        const SIO_UDP_CONNRESET: u32 = IOC_IN | IOC_VENDOR | 12;
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn WSAIoctl(
+                s: usize,
+                dwIoControlCode: u32,
+                lpvInBuffer: *const u32,
+                cbInBuffer: u32,
+                lpvOutBuffer: *mut core::ffi::c_void,
+                cbOutBuffer: u32,
+                lpcbBytesReturned: *mut u32,
+                lpOverlapped: *mut core::ffi::c_void,
+                lpCompletionRoutine: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+        let enable: u32 = 0;
+        let mut bytes_returned: u32 = 0;
+        let _ = unsafe {
+            WSAIoctl(
+                sock.as_raw_socket() as usize,
+                SIO_UDP_CONNRESET,
+                &raw const enable,
+                core::mem::size_of::<u32>() as u32,
+                core::ptr::null_mut(),
+                0,
+                &raw mut bytes_returned,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sock;
+    }
+}
 
 const HYSTERESIS_NS: i128 = 5_000_000; // 5ms
 const UDP_RELAY_BIAS_NS: i128 = 15_000_000; // +15ms
@@ -267,8 +390,12 @@ fn bind_nonblocking_udp(
     if is_v6 {
         let _ = sock.set_only_v6(false);
     }
-    let _ = sock.set_recv_buffer_size(CUSTOM_UDP_SOCKET_BUF_BYTES);
-    let _ = sock.set_send_buffer_size(CUSTOM_UDP_SOCKET_BUF_BYTES);
+    if sock.set_recv_buffer_size(CUSTOM_UDP_SOCKET_BUF_BYTES).is_err() {
+        let _ = sock.set_recv_buffer_size(CUSTOM_UDP_SOCKET_FALLBACK_BUF_BYTES);
+    }
+    if sock.set_send_buffer_size(CUSTOM_UDP_SOCKET_BUF_BYTES).is_err() {
+        let _ = sock.set_send_buffer_size(CUSTOM_UDP_SOCKET_FALLBACK_BUF_BYTES);
+    }
     sock.set_nonblocking(true)?;
     let bind_addr: SocketAddr = if loopback_only {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
@@ -279,6 +406,7 @@ fn bind_nonblocking_udp(
     };
     sock.bind(&bind_addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
+    disable_windows_udp_connreset(&std_sock);
     let tokio_sock = {
         let _rt_guard = rt.enter();
         tokio::net::UdpSocket::from_std(std_sock)?
@@ -295,7 +423,9 @@ struct LanSocketState {
     rt_handle: tokio::runtime::Handle,
     socket: RwLock<(Arc<tokio::net::UdpSocket>, bool, u64)>,
     local_addrs: Watchable<Vec<CustomAddr>>,
-    recv_waker: Mutex<Option<std::task::Waker>>,
+    cached_local_addrs: RwLock<Arc<[CustomAddr]>>,
+    local_addr_gen: AtomicU64,
+    recv_waker: AtomicWaker,
     loopback_only: bool,
 }
 
@@ -322,17 +452,15 @@ impl LanSocketState {
         let (new_sock, local_sa, is_v6) =
             bind_nonblocking_udp(&self.rt_handle, self.loopback_only, desired)?;
         *self.socket.write().unwrap_or_else(|e| e.into_inner()) = (new_sock, is_v6, desired);
-        let _ = self
-            .local_addrs
-            .set(vec![encode_lumalan0_addr(local_sa, desired as u32)]);
-        if let Some(waker) = self
-            .recv_waker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            waker.wake();
-        }
+        let addr = encode_lumalan0_addr(local_sa, desired as u32);
+        let arc_addrs: Arc<[CustomAddr]> = Arc::from([addr.clone()]);
+        *self
+            .cached_local_addrs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = arc_addrs;
+        self.local_addr_gen.fetch_add(1, Ordering::Release);
+        let _ = self.local_addrs.set(vec![addr]);
+        self.recv_waker.wake();
         Ok(())
     }
 }
@@ -370,21 +498,30 @@ impl CustomTransport for LumaLanTransport {
         let handle = current_lan_network_handle();
         let (sock, local_sa, is_v6) = bind_nonblocking_udp(&rt_handle, self.loopback_only, handle)?;
         let custom_local = encode_lumalan0_addr(local_sa, handle as u32);
+        let cached_arc: Arc<[CustomAddr]> = Arc::from([custom_local.clone()]);
         let state = Arc::new(LanSocketState {
             rt_handle,
             socket: RwLock::new((sock, is_v6, handle)),
-            local_addrs: Watchable::new(vec![custom_local]),
-            recv_waker: Mutex::new(None),
+            local_addrs: Watchable::new(vec![custom_local.clone()]),
+            cached_local_addrs: RwLock::new(cached_arc),
+            local_addr_gen: AtomicU64::new(1),
+            recv_waker: AtomicWaker::new(),
             loopback_only: self.loopback_only,
         });
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state));
-        Ok(Box::new(LumaLanEndpoint { state }))
+        Ok(Box::new(LumaLanEndpoint {
+            state,
+            cached_gen: 1,
+            cached_local: Some(custom_local),
+        }))
     }
 }
 
 #[derive(Debug)]
 struct LumaLanEndpoint {
     state: Arc<LanSocketState>,
+    cached_gen: u64,
+    cached_local: Option<CustomAddr>,
 }
 
 impl CustomEndpoint for LumaLanEndpoint {
@@ -414,13 +551,20 @@ impl CustomEndpoint for LumaLanEndpoint {
         }
         // Register the recv waker BEFORE sampling `current_socket` so a concurrent `rebind()` can
         // never slip between socket acquisition and `Poll::Pending` without waking us.
-        *self
-            .state
-            .recv_waker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        self.state.recv_waker.register(cx.waker());
         let (sock, _) = self.state.current_socket();
-        let local_custom = self.state.local_addrs.get().into_iter().next();
+        let cur_gen = self.state.local_addr_gen.load(Ordering::Acquire);
+        if self.cached_gen != cur_gen {
+            self.cached_local = self
+                .state
+                .cached_local_addrs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .first()
+                .cloned();
+            self.cached_gen = cur_gen;
+        }
+        let local_custom = &self.cached_local;
         let max_attempts = bufs.len().saturating_mul(4).max(16);
         let mut attempts = 0usize;
         let mut count = 0usize;
@@ -850,8 +994,10 @@ struct UdpRelayInner {
     relay_token: RwLock<String>,
     derived_token_key: RwLock<[u8; 32]>,
     socket: RwLock<Option<(Arc<tokio::net::UdpSocket>, bool)>>,
-    recv_waker: Mutex<Option<std::task::Waker>>,
+    recv_waker: AtomicWaker,
     local_addrs: Watchable<Vec<CustomAddr>>,
+    cached_local_addrs: RwLock<Arc<[CustomAddr]>>,
+    local_addr_gen: AtomicU64,
     cellular_bind_target: AtomicU64,
     reg_state: Mutex<UdpRegState>,
     last_ack_mono_us: AtomicU64,
@@ -902,14 +1048,7 @@ impl UdpRelayInner {
         }
         self.invalidate_lease();
         *self.socket.write().unwrap_or_else(|e| e.into_inner()) = Some((sock, is_v6));
-        if let Some(waker) = self
-            .recv_waker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            waker.wake();
-        }
+        self.recv_waker.wake();
         Ok(())
     }
 
@@ -1077,6 +1216,7 @@ impl LumaUdpRelayTransport {
         let initial_addrs = relay_addr
             .map(|sa| vec![encode_lumaudp2_addr(sa, peer_short_id(&secret_key.public()))])
             .unwrap_or_default();
+        let cached_arc: Arc<[CustomAddr]> = Arc::from(initial_addrs.as_slice());
         let derived_key = derive_lumaudp2_token_key(&relay_token);
         Self {
             inner: Arc::new(UdpRelayInner {
@@ -1086,8 +1226,10 @@ impl LumaUdpRelayTransport {
                 relay_token: RwLock::new(relay_token),
                 derived_token_key: RwLock::new(derived_key),
                 socket: RwLock::new(None),
-                recv_waker: Mutex::new(None),
+                recv_waker: AtomicWaker::new(),
                 local_addrs: Watchable::new(initial_addrs),
+                cached_local_addrs: RwLock::new(cached_arc),
+                local_addr_gen: AtomicU64::new(1),
                 cellular_bind_target: AtomicU64::new(0),
                 reg_state: Mutex::new(UdpRegState::default()),
                 last_ack_mono_us: AtomicU64::new(0),
@@ -1147,6 +1289,12 @@ impl LumaUdpRelayTransport {
                 )]
             })
             .unwrap_or_default();
+        *self
+            .inner
+            .cached_local_addrs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::from(next_addrs.as_slice());
+        self.inner.local_addr_gen.fetch_add(1, Ordering::Release);
         let _ = self.inner.local_addrs.set(next_addrs);
         if canon.is_some() {
             self.inner.send_register_fresh();
@@ -1305,10 +1453,20 @@ impl CustomTransport for LumaUdpRelayTransport {
         let target = self.inner.cellular_bind_target.load(Ordering::Acquire);
         self.inner.bind_fresh_socket(target)?;
         self.inner.send_register_fresh();
+        let cur_gen = self.inner.local_addr_gen.load(Ordering::Acquire);
+        let init_local = self
+            .inner
+            .cached_local_addrs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .cloned();
         Ok(Box::new(LumaUdpRelayEndpoint {
             inner: Arc::clone(&self.inner),
             scratch: vec![0u8; 4096],
             wake_knock_replay: WakeKnockReplayCache::default(),
+            cached_gen: cur_gen,
+            cached_local: init_local,
         }))
     }
 }
@@ -1350,6 +1508,8 @@ struct LumaUdpRelayEndpoint {
     inner: Arc<UdpRelayInner>,
     scratch: Vec<u8>,
     wake_knock_replay: WakeKnockReplayCache,
+    cached_gen: u64,
+    cached_local: Option<CustomAddr>,
 }
 
 impl CustomEndpoint for LumaUdpRelayEndpoint {
@@ -1379,11 +1539,7 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
         }
         // Register the recv waker BEFORE sampling `socket` so a concurrent cellular rebind never
         // misses waking `poll_recv`.
-        *self
-            .inner
-            .recv_waker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        self.inner.recv_waker.register(cx.waker());
         let Some((sock, _)) = self
             .inner
             .socket
@@ -1403,7 +1559,18 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
             .derived_token_key
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let local_custom = self.inner.local_addrs.get().into_iter().next();
+        let cur_gen = self.inner.local_addr_gen.load(Ordering::Acquire);
+        if self.cached_gen != cur_gen {
+            self.cached_local = self
+                .inner
+                .cached_local_addrs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .first()
+                .cloned();
+            self.cached_gen = cur_gen;
+        }
+        let local_custom = &self.cached_local;
         let max_attempts = bufs.len().saturating_mul(4).max(16);
         let mut attempts = 0usize;
         let mut count = 0usize;
@@ -2078,6 +2245,298 @@ impl CustomSender for SimImpairedSender {
             }
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+/// High-throughput 64-datagram batch UDP receive/send engine for `luma-relay`.
+/// Uses kernel `recvmmsg` / `sendmmsg` syscalls on Linux and non-blocking multi-packet
+/// drain loops on Windows/macOS while keeping `luma-relay` `#![forbid(unsafe_code)]`.
+#[cfg(feature = "host")]
+pub struct RelayUdpBatchIo {
+    recv_slab: Box<[u8]>,
+    recv_meta: Vec<(usize, SocketAddr)>,
+    out_targets: Vec<SocketAddr>,
+    out_ranges: Vec<(usize, usize)>,
+    out_inline: Vec<u8>,
+}
+
+#[cfg(feature = "host")]
+impl RelayUdpBatchIo {
+    pub const BATCH_SIZE: usize = 64;
+    pub const MAX_DGRAM_LEN: usize = 65_536;
+
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            recv_slab: vec![0u8; Self::BATCH_SIZE * Self::MAX_DGRAM_LEN].into_boxed_slice(),
+            recv_meta: Vec::with_capacity(Self::BATCH_SIZE),
+            out_targets: Vec::with_capacity(Self::BATCH_SIZE),
+            out_ranges: Vec::with_capacity(Self::BATCH_SIZE),
+            out_inline: Vec::with_capacity(Self::BATCH_SIZE * 160),
+        }
+    }
+
+    pub async fn recv_batch(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
+        loop {
+            socket.readable().await?;
+            self.recv_meta.clear();
+            self.out_targets.clear();
+            self.out_ranges.clear();
+            self.out_inline.clear();
+
+            #[cfg(target_os = "linux")]
+            let res = socket.try_io(tokio::io::Interest::READABLE, || {
+                self.try_recvmmsg_linux(socket)
+            });
+
+            #[cfg(not(target_os = "linux"))]
+            let res = self.try_recv_loop_portable(socket);
+
+            match res {
+                Ok(n) if n > 0 => return Ok(n),
+                Ok(_) => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_recv_loop_portable(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
+        for slot in 0..Self::BATCH_SIZE {
+            let start = slot * Self::MAX_DGRAM_LEN;
+            let buf = &mut self.recv_slab[start..start + Self::MAX_DGRAM_LEN];
+            match socket.try_recv_from(buf) {
+                Ok((n, addr)) => {
+                    self.recv_meta.push((n, addr));
+                }
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if self.recv_meta.is_empty() {
+                        return Err(err);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    if self.recv_meta.is_empty() {
+                        return Err(err);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(self.recv_meta.len())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_recvmmsg_linux(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
+        use std::os::unix::io::AsRawFd;
+        let fd = socket.as_raw_fd();
+        let mut iovecs: [libc::iovec; Self::BATCH_SIZE] = unsafe { std::mem::zeroed() };
+        let mut addrs: [libc::sockaddr_storage; Self::BATCH_SIZE] = unsafe { std::mem::zeroed() };
+        let mut hdrs: [libc::mmsghdr; Self::BATCH_SIZE] = unsafe { std::mem::zeroed() };
+
+        for i in 0..Self::BATCH_SIZE {
+            let ptr = unsafe { self.recv_slab.as_mut_ptr().add(i * Self::MAX_DGRAM_LEN) };
+            iovecs[i] = libc::iovec {
+                iov_base: ptr.cast(),
+                iov_len: Self::MAX_DGRAM_LEN,
+            };
+            hdrs[i].msg_hdr.msg_name = (&raw mut addrs[i]).cast();
+            hdrs[i].msg_hdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            hdrs[i].msg_hdr.msg_iov = &raw mut iovecs[i];
+            hdrs[i].msg_hdr.msg_iovlen = 1;
+        }
+
+        let rc = unsafe {
+            libc::recvmmsg(
+                fd,
+                hdrs.as_mut_ptr(),
+                Self::BATCH_SIZE as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = rc as usize;
+        for i in 0..count {
+            let len = (hdrs[i].msg_len as usize).min(Self::MAX_DGRAM_LEN);
+            if let Some(sa) = sockaddr_storage_to_std(&addrs[i]) {
+                self.recv_meta.push((len, sa));
+            } else {
+                self.recv_meta
+                    .push((0, SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))));
+            }
+        }
+        Ok(self.recv_meta.len())
+    }
+
+    #[inline]
+    pub fn packet_mut(&mut self, index: usize) -> (&mut [u8], SocketAddr) {
+        let (len, addr) = self.recv_meta[index];
+        let start = index * Self::MAX_DGRAM_LEN;
+        (&mut self.recv_slab[start..start + len], addr)
+    }
+
+    #[inline]
+    pub fn queue_forward_slot(&mut self, index: usize, dst: SocketAddr) {
+        let (len, _) = self.recv_meta[index];
+        let start = index * Self::MAX_DGRAM_LEN;
+        self.out_targets.push(dst);
+        self.out_ranges.push((start, len));
+    }
+
+    #[inline]
+    pub fn queue_inline_reply(&mut self, bytes: &[u8], dst: SocketAddr) {
+        const INLINE_TAG: usize = 1usize << (usize::BITS - 1);
+        let start = self.out_inline.len();
+        self.out_inline.extend_from_slice(bytes);
+        self.out_targets.push(dst);
+        self.out_ranges.push((start | INLINE_TAG, bytes.len()));
+    }
+
+    #[inline]
+    fn out_slice(&self, encoded_start: usize, len: usize) -> &[u8] {
+        const INLINE_TAG: usize = 1usize << (usize::BITS - 1);
+        if (encoded_start & INLINE_TAG) != 0 {
+            let off = encoded_start & !INLINE_TAG;
+            &self.out_inline[off..off + len]
+        } else {
+            &self.recv_slab[encoded_start..encoded_start + len]
+        }
+    }
+
+    pub async fn flush_sends(&mut self, socket: &tokio::net::UdpSocket) {
+        if self.out_targets.is_empty() {
+            return;
+        }
+        let mut cursor = 0usize;
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(sent) = socket.try_io(tokio::io::Interest::WRITABLE, || {
+                self.try_sendmmsg_linux(socket)
+            }) {
+                cursor = sent;
+            }
+        }
+        while cursor < self.out_targets.len() {
+            let dst = self.out_targets[cursor];
+            let (enc_start, len) = self.out_ranges[cursor];
+            let bytes = self.out_slice(enc_start, len);
+            match socket.try_send_to(bytes, dst) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let _ = socket.send_to(bytes, dst).await;
+                }
+                Err(_) => {}
+            }
+            cursor += 1;
+        }
+        self.out_targets.clear();
+        self.out_ranges.clear();
+        self.out_inline.clear();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_sendmmsg_linux(&self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
+        use std::os::unix::io::AsRawFd;
+        let count = self.out_targets.len().min(Self::BATCH_SIZE);
+        let mut iovecs: [libc::iovec; Self::BATCH_SIZE] = unsafe { std::mem::zeroed() };
+        let mut addrs: [libc::sockaddr_storage; Self::BATCH_SIZE] = unsafe { std::mem::zeroed() };
+        let mut addr_lens = [0 as libc::socklen_t; Self::BATCH_SIZE];
+        let mut hdrs: [libc::mmsghdr; Self::BATCH_SIZE] = unsafe { std::mem::zeroed() };
+
+        for i in 0..count {
+            let (enc_start, len) = self.out_ranges[i];
+            let slice = self.out_slice(enc_start, len);
+            iovecs[i] = libc::iovec {
+                iov_base: slice.as_ptr().cast_mut().cast(),
+                iov_len: slice.len(),
+            };
+            addr_lens[i] = std_to_sockaddr_storage(self.out_targets[i], &mut addrs[i]);
+            hdrs[i].msg_hdr.msg_name = (&raw mut addrs[i]).cast();
+            hdrs[i].msg_hdr.msg_namelen = addr_lens[i];
+            hdrs[i].msg_hdr.msg_iov = &raw mut iovecs[i];
+            hdrs[i].msg_hdr.msg_iovlen = 1;
+        }
+
+        let rc = unsafe {
+            libc::sendmmsg(
+                socket.as_raw_fd(),
+                hdrs.as_mut_ptr(),
+                count as libc::c_uint,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    }
+}
+
+#[cfg(feature = "host")]
+impl Default for RelayUdpBatchIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(feature = "host", target_os = "linux"))]
+fn sockaddr_storage_to_std(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            let sin: &libc::sockaddr_in = unsafe { &*(storage as *const _ as *const _) };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                ip,
+                u16::from_be(sin.sin_port),
+            )))
+        }
+        libc::AF_INET6 => {
+            let sin6: &libc::sockaddr_in6 = unsafe { &*(storage as *const _ as *const _) };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                ip,
+                u16::from_be(sin6.sin6_port),
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(all(feature = "host", target_os = "linux"))]
+fn std_to_sockaddr_storage(addr: SocketAddr, out: &mut libc::sockaddr_storage) -> libc::socklen_t {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let sin = unsafe { &mut *(out as *mut _ as *mut libc::sockaddr_in) };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+        }
+        SocketAddr::V6(v6) => {
+            let sin6 = unsafe { &mut *(out as *mut _ as *mut libc::sockaddr_in6) };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = v6.port().to_be();
+            sin6.sin6_flowinfo = v6.flowinfo();
+            sin6.sin6_addr.s6_addr = v6.ip().octets();
+            sin6.sin6_scope_id = v6.scope_id();
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+        }
     }
 }
 

@@ -108,3 +108,14 @@ func formatLanSocketAddress(_ endpoint: NWEndpoint) -> String? {
         return nil
     }
 }
+
+func formatLanSocketAddressesCsv(_ endpoints: [NWEndpoint]) -> String? {
+    var seen: Set<String> = []
+    var ordered: [String] = []
+    for ep in endpoints {
+        if let formatted = formatLanSocketAddress(ep), seen.insert(formatted).inserted {
+            ordered.append(formatted)
+        }
+    }
+    return ordered.isEmpty ? nil : ordered.joined(separator: ",")
+}
