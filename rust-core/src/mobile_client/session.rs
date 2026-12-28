@@ -26,6 +26,7 @@ use crate::crypto::{
 };
 use crate::mobile_client::spool::{
     BackfillBatchPoll, MobileEpochSpool, STREAMING_BACKFILL_MIN_AGE_MS, SpoolAppendOutcome,
+    SpooledFrame,
 };
 use crate::protocol::{
     ALPN_LTP_V2, BACKFILL_INFLIGHT_DRAIN_MAX_BYTES, BACKFILL_INFLIGHT_STREAMING_MAX_BYTES,
@@ -1323,6 +1324,24 @@ impl SessionShared {
         }
     }
 
+    /// Rebuilds the persistent endpoint from scratch under `ForceRelay` so `iroh`'s append-only
+    /// `RemoteStateActor` drops any cached direct/LAN IP paths from unpaired presence or prior
+    /// `Auto` sessions, then ensures `LUMAUDP2` registration is warm before redialing.
+    async fn prepare_clean_force_relay_endpoint(self: &Arc<Self>) {
+        self.reset_persistent_endpoint().await;
+        if self.ensure_persistent_endpoint().await.is_ok()
+            && self.udp_relay_transport.relay_addr().is_some()
+        {
+            for _ in 0..35 {
+                if self.udp_relay_transport.is_connected() {
+                    break;
+                }
+                self.udp_relay_transport.refresh_registration();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
     fn record_verified_host_addrs(
         &self,
         host_id: EndpointId,
@@ -2487,7 +2506,12 @@ async fn handle_incoming_ltp_v2(
             if !effective_device_code.is_empty() && shared.current_device_code().is_empty() {
                 shared.set_device_code_and_emit(effective_device_code.clone(), false);
             }
-            let host_addrs = collect_conn_ip_addrs(&conn);
+            let host_addrs = if policy.routing_mode == LumaRoutingMode::ForceRelay {
+                Vec::new()
+            } else {
+                collect_conn_ip_addrs(&conn)
+            };
+            let force_relay_bind = policy.routing_mode == LumaRoutingMode::ForceRelay;
             let rec = SavedPairingRecord {
                 device_code: effective_device_code,
                 host_name,
@@ -2550,7 +2574,15 @@ async fn handle_incoming_ltp_v2(
                 let _ = write_ctrl_msg(&mut ctrl_send, &ClientMsg::Capabilities(caps)).await;
             }
             finish_and_drain_ctrl(ctrl_send, &conn, 0, b"bind_complete").await;
-            spawn_reconnect_supervisor(Arc::clone(&shared));
+            if force_relay_bind {
+                let s = Arc::clone(&shared);
+                shared.rt_handle.spawn(async move {
+                    s.prepare_clean_force_relay_endpoint().await;
+                    spawn_reconnect_supervisor(s);
+                });
+            } else {
+                spawn_reconnect_supervisor(Arc::clone(&shared));
+            }
             Ok(())
         }
         other => {
@@ -3528,21 +3560,7 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                         shared.teardown_session_only_sync(b"routing_policy_change");
                         let s = Arc::clone(shared);
                         shared.rt_handle.spawn(async move {
-                            // Drop cached direct/LAN addresses from iroh 1.7.0's append-only
-                            // RemoteStateActor so QUIC Initial dials LUMAUDP2 directly instead of
-                            // racing a faster LAN IP and falling back to TCP iroh-relay.
-                            s.reset_persistent_endpoint().await;
-                            if s.ensure_persistent_endpoint().await.is_ok()
-                                && s.udp_relay_transport.relay_addr().is_some()
-                            {
-                                for _ in 0..35 {
-                                    if s.udp_relay_transport.is_connected() {
-                                        break;
-                                    }
-                                    s.udp_relay_transport.refresh_registration();
-                                    tokio::time::sleep(Duration::from_millis(10)).await;
-                                }
-                            }
+                            s.prepare_clean_force_relay_endpoint().await;
                             s.signal_reconnect_trigger(true, true);
                         });
                     } else if routing_mode == LumaRoutingMode::Auto
@@ -4106,10 +4124,107 @@ const BACKFILL_CHUNK_MAX_FRAMES: usize = 32;
 struct BackfillStreamWriteDone {
     stream: Option<SendStream>,
     epoch: u32,
-    first_frame_id: u32,
     sent_records: Vec<(u32, usize)>,
+    unsent_frames: Option<Vec<SpooledFrame>>,
     stalled: bool,
     fatal_err: bool,
+}
+
+fn reclaim_acked_backfill_inflight(
+    sent_in_flight: &mut VecDeque<(u32, u32, usize)>,
+    in_flight_bytes: &mut usize,
+    last_acked_snapshot: &mut HashMap<u32, u32>,
+    watermarks: &[(u32, u32)],
+) -> bool {
+    let mut ack_advanced = false;
+    for &(ep, wm) in watermarks {
+        let prev = last_acked_snapshot.get(&ep).copied().unwrap_or(0);
+        if wm > prev {
+            last_acked_snapshot.insert(ep, wm);
+            ack_advanced = true;
+        }
+    }
+    sent_in_flight.retain(|&(ep, fid, sz)| {
+        let acked = last_acked_snapshot.get(&ep).copied().unwrap_or(0);
+        let still_exists = watermarks.iter().any(|&(w_ep, _)| w_ep == ep);
+        if !still_exists || fid < acked {
+            *in_flight_bytes = in_flight_bytes.saturating_sub(sz);
+            ack_advanced = true;
+            false
+        } else {
+            true
+        }
+    });
+    ack_advanced
+}
+
+fn pop_next_retry_backfill_batch(
+    retry_batches: &mut VecDeque<(u32, Vec<SpooledFrame>)>,
+    watermarks: &[(u32, u32)],
+) -> Option<(u32, Vec<SpooledFrame>)> {
+    while let Some((epoch, mut frames)) = retry_batches.pop_front() {
+        let Some(&(_, acked)) = watermarks.iter().find(|&&(w_ep, _)| w_ep == epoch) else {
+            continue;
+        };
+        frames.retain(|f| f.header.frame_id >= acked);
+        if !frames.is_empty() {
+            return Some((epoch, frames));
+        }
+    }
+    None
+}
+
+struct BackfillSenderState {
+    idle_streams: Vec<SendStream>,
+    sent_in_flight: VecDeque<(u32, u32, usize)>,
+    retry_batches: VecDeque<(u32, Vec<SpooledFrame>)>,
+    pending_write_bytes: usize,
+    in_flight_bytes: usize,
+    last_acked_snapshot: HashMap<u32, u32>,
+}
+
+impl BackfillSenderState {
+    fn new() -> Self {
+        Self {
+            idle_streams: Vec::with_capacity(BACKFILL_DRAIN_STREAMS),
+            sent_in_flight: VecDeque::new(),
+            retry_batches: VecDeque::new(),
+            pending_write_bytes: 0,
+            in_flight_bytes: 0,
+            last_acked_snapshot: HashMap::new(),
+        }
+    }
+
+    fn apply_write_done(
+        &mut self,
+        done: BackfillStreamWriteDone,
+        shared: &Arc<SessionShared>,
+    ) -> bool {
+        let chunk_bytes: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
+        self.pending_write_bytes = self.pending_write_bytes.saturating_sub(chunk_bytes);
+        if done.fatal_err {
+            return false;
+        }
+        if done.stalled {
+            if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
+                return false;
+            }
+            if let Some(frames) = done.unsent_frames
+                && !frames.is_empty()
+            {
+                self.retry_batches.push_front((done.epoch, frames));
+            }
+            return true;
+        }
+        if let Some(s) = done.stream {
+            self.idle_streams.push(s);
+        }
+        for (fid, sz) in done.sent_records {
+            self.in_flight_bytes += sz;
+            self.sent_in_flight.push_back((done.epoch, fid, sz));
+        }
+        true
+    }
 }
 
 async fn run_backfill_sender_loop(
@@ -4117,13 +4232,9 @@ async fn run_backfill_sender_loop(
     conn: Connection,
     shutdown: CancellationToken,
 ) {
-    let mut idle_streams: Vec<SendStream> = Vec::with_capacity(BACKFILL_DRAIN_STREAMS);
+    let mut st = BackfillSenderState::new();
     let mut active_writes: tokio::task::JoinSet<BackfillStreamWriteDone> =
         tokio::task::JoinSet::new();
-    let mut sent_in_flight: VecDeque<(u32, u32, usize)> = VecDeque::new();
-    let mut pending_write_bytes: usize = 0;
-    let mut in_flight_bytes: usize = 0;
-    let mut last_acked_snapshot: HashMap<u32, u32> = HashMap::new();
     let mut last_drain_progress = Instant::now();
 
     loop {
@@ -4135,61 +4246,26 @@ async fn run_backfill_sender_loop(
             let Ok(done) = joined else {
                 continue;
             };
-            let chunk_bytes: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
-            pending_write_bytes = pending_write_bytes.saturating_sub(chunk_bytes);
-            if done.fatal_err {
+            if !st.apply_write_done(done, &shared) {
                 active_writes.abort_all();
-                for mut s in idle_streams {
+                for mut s in st.idle_streams {
                     let _ = s.finish();
                 }
                 return;
             }
-            if done.stalled {
-                if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
-                    active_writes.abort_all();
-                    for mut s in idle_streams {
-                        let _ = s.finish();
-                    }
-                    return;
-                }
-                shared
-                    .spool
-                    .rewind_backfill_cursor(done.epoch, done.first_frame_id);
-                continue;
-            }
-            if let Some(s) = done.stream {
-                idle_streams.push(s);
-            }
-            for (fid, sz) in done.sent_records {
-                in_flight_bytes += sz;
-                sent_in_flight.push_back((done.epoch, fid, sz));
-            }
         }
 
-        // Reclaim in-flight bytes acknowledged via HostMsg::ArchiveWatermark.
+        // Reclaim in-flight bytes acknowledged via HostMsg::ArchiveWatermark across all streams.
         let watermarks = shared.spool.acked_watermarks();
-        let mut ack_advanced = false;
-        for &(ep, wm) in &watermarks {
-            let prev = last_acked_snapshot.get(&ep).copied().unwrap_or(0);
-            if wm > prev {
-                last_acked_snapshot.insert(ep, wm);
-                ack_advanced = true;
-            }
-        }
-        while let Some(&(ep, fid, sz)) = sent_in_flight.front() {
-            let acked = last_acked_snapshot.get(&ep).copied().unwrap_or(0);
-            let still_exists = watermarks.iter().any(|&(w_ep, _)| w_ep == ep);
-            if !still_exists || fid < acked {
-                sent_in_flight.pop_front();
-                in_flight_bytes = in_flight_bytes.saturating_sub(sz);
-                ack_advanced = true;
-            } else {
-                break;
-            }
-        }
+        let ack_advanced = reclaim_acked_backfill_inflight(
+            &mut st.sent_in_flight,
+            &mut st.in_flight_bytes,
+            &mut st.last_acked_snapshot,
+            &watermarks,
+        );
 
         let is_streaming = shared.ingest.is_streaming();
-        let total_inflight = in_flight_bytes.saturating_add(pending_write_bytes);
+        let total_inflight = st.in_flight_bytes.saturating_add(st.pending_write_bytes);
         if is_streaming || ack_advanced || total_inflight == 0 {
             last_drain_progress = Instant::now();
         }
@@ -4198,8 +4274,8 @@ async fn run_backfill_sender_loop(
         } else {
             BACKFILL_DRAIN_STREAMS
         };
-        while idle_streams.len() + active_writes.len() > desired_streams
-            && let Some(mut extra) = idle_streams.pop()
+        while st.idle_streams.len() + active_writes.len() > desired_streams
+            && let Some(mut extra) = st.idle_streams.pop()
         {
             let _ = extra.finish();
         }
@@ -4217,26 +4293,10 @@ async fn run_backfill_sender_loop(
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
-                    if let Ok(done) = joined {
-                        let chunk_bytes: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
-                        pending_write_bytes = pending_write_bytes.saturating_sub(chunk_bytes);
-                        if done.fatal_err {
-                            break;
-                        }
-                        if done.stalled {
-                            if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
-                                break;
-                            }
-                            shared.spool.rewind_backfill_cursor(done.epoch, done.first_frame_id);
-                            continue;
-                        }
-                        if let Some(s) = done.stream {
-                            idle_streams.push(s);
-                        }
-                        for (fid, sz) in done.sent_records {
-                            in_flight_bytes += sz;
-                            sent_in_flight.push_back((done.epoch, fid, sz));
-                        }
+                    if let Ok(done) = joined
+                        && !st.apply_write_done(done, &shared)
+                    {
+                        break;
                     }
                     continue;
                 }
@@ -4246,116 +4306,90 @@ async fn run_backfill_sender_loop(
             }
         }
 
-        let chunk_budget = if is_streaming {
-            256 * 1024
-        } else {
-            BACKFILL_CHUNK_MAX_BYTES.min(cap.saturating_sub(total_inflight).max(64 * 1024))
-        };
-        let max_frames = if is_streaming {
-            8
-        } else {
-            BACKFILL_CHUNK_MAX_FRAMES
-        };
-        let now_mono_ms = (clock_mono_us() / 1_000).max(0) as u64;
-        let (epoch, first_frame_id, frames) = match shared
-            .spool
-            .next_backfill_batch_async(
-                now_mono_ms,
-                STREAMING_BACKFILL_MIN_AGE_MS,
-                chunk_budget,
-                max_frames,
-            )
-            .await
+        let (epoch, frames) = if let Some(retry) =
+            pop_next_retry_backfill_batch(&mut st.retry_batches, &watermarks)
         {
-            Ok(BackfillBatchPoll::Batch {
-                epoch,
-                first_frame_id,
-                frames,
-            }) => (epoch, first_frame_id, frames),
-            Ok(BackfillBatchPoll::Wait(dur)) => {
-                let wake = Instant::now() + dur;
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
-                        if let Ok(done) = joined {
-                            let cb: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
-                            pending_write_bytes = pending_write_bytes.saturating_sub(cb);
-                            if done.fatal_err {
+            retry
+        } else {
+            let chunk_budget = if is_streaming {
+                256 * 1024
+            } else {
+                BACKFILL_CHUNK_MAX_BYTES.min(cap.saturating_sub(total_inflight).max(64 * 1024))
+            };
+            let max_frames = if is_streaming {
+                8
+            } else {
+                BACKFILL_CHUNK_MAX_FRAMES
+            };
+            let now_mono_ms = (clock_mono_us() / 1_000).max(0) as u64;
+            match shared
+                .spool
+                .next_backfill_batch_async(
+                    now_mono_ms,
+                    STREAMING_BACKFILL_MIN_AGE_MS,
+                    chunk_budget,
+                    max_frames,
+                )
+                .await
+            {
+                Ok(BackfillBatchPoll::Batch {
+                    epoch,
+                    frames,
+                    ..
+                }) => (epoch, frames),
+                Ok(BackfillBatchPoll::Wait(dur)) => {
+                    let wake = Instant::now() + dur;
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
+                            if let Ok(done) = joined
+                                && !st.apply_write_done(done, &shared)
+                            {
                                 break;
                             }
-                            if done.stalled {
-                                if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
-                                    break;
-                                }
-                                shared.spool.rewind_backfill_cursor(done.epoch, done.first_frame_id);
-                            } else {
-                                if let Some(s) = done.stream {
-                                    idle_streams.push(s);
-                                }
-                                for (fid, sz) in done.sent_records {
-                                    in_flight_bytes += sz;
-                                    sent_in_flight.push_back((done.epoch, fid, sz));
-                                }
-                            }
+                            continue;
                         }
-                        continue;
+                        _ = shared.ingest.backfill_notify.notified() => continue,
+                        _ = shared.watermark_notify.notified() => continue,
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => continue,
                     }
-                    _ = shared.ingest.backfill_notify.notified() => continue,
-                    _ = shared.watermark_notify.notified() => continue,
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => continue,
                 }
-            }
-            Ok(BackfillBatchPoll::Idle) => {
-                if !is_streaming
-                    && total_inflight > 0
-                    && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
-                    && shared.maybe_trigger_cellular_fast_failover("backfill_tail_stall")
-                {
-                    break;
-                }
-                let failover_deadline = (!is_streaming
-                    && total_inflight > 0
-                    && shared.can_cellular_fast_failover())
-                .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
-                        if let Ok(done) = joined {
-                            let cb: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
-                            pending_write_bytes = pending_write_bytes.saturating_sub(cb);
-                            if done.fatal_err {
+                Ok(BackfillBatchPoll::Idle) => {
+                    if !is_streaming
+                        && total_inflight > 0
+                        && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
+                        && shared.maybe_trigger_cellular_fast_failover("backfill_tail_stall")
+                    {
+                        break;
+                    }
+                    let failover_deadline = (!is_streaming
+                        && total_inflight > 0
+                        && shared.can_cellular_fast_failover())
+                    .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
+                            if let Ok(done) = joined
+                                && !st.apply_write_done(done, &shared)
+                            {
                                 break;
                             }
-                            if done.stalled {
-                                if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
-                                    break;
-                                }
-                                shared.spool.rewind_backfill_cursor(done.epoch, done.first_frame_id);
-                            } else {
-                                if let Some(s) = done.stream {
-                                    idle_streams.push(s);
-                                }
-                                for (fid, sz) in done.sent_records {
-                                    in_flight_bytes += sz;
-                                    sent_in_flight.push_back((done.epoch, fid, sz));
-                                }
-                            }
+                            continue;
                         }
-                        continue;
+                        _ = shared.ingest.backfill_notify.notified() => continue,
+                        _ = shared.watermark_notify.notified() => continue,
+                        _ = sleep_until_opt(failover_deadline) => continue,
                     }
-                    _ = shared.ingest.backfill_notify.notified() => continue,
-                    _ = shared.watermark_notify.notified() => continue,
-                    _ = sleep_until_opt(failover_deadline) => continue,
                 }
-            }
-            Err(err) => {
-                warn!("spool next_backfill_batch_async error: {err}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+                Err(err) => {
+                    warn!("spool next_backfill_batch_async error: {err}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             }
         };
 
-        let mut stream = if let Some(s) = idle_streams.pop() {
+        let mut stream = if let Some(s) = st.idle_streams.pop() {
             s
         } else {
             let Ok(mut s) = conn.open_uni().await else {
@@ -4377,7 +4411,7 @@ async fn run_backfill_sender_loop(
         let mut sent_records: Vec<(u32, usize)> = Vec::with_capacity(frames.len());
         let mut batch_wire_bytes = 0usize;
 
-        for frame in frames {
+        for frame in &frames {
             let Ok(payload_len) = u32::try_from(frame.annexb.len()) else {
                 continue;
             };
@@ -4386,16 +4420,16 @@ async fn run_backfill_sender_loop(
             hdr_slab.extend_from_slice(&frame.header.encode());
             let hdr_bytes = hdr_slab.split().freeze();
             chunks.push(hdr_bytes);
-            chunks.push(frame.annexb);
+            chunks.push(frame.annexb.clone());
             sent_records.push((frame.header.frame_id, rec_len));
             batch_wire_bytes += rec_len;
         }
         if chunks.is_empty() {
-            idle_streams.push(stream);
+            st.idle_streams.push(stream);
             continue;
         }
 
-        pending_write_bytes += batch_wire_bytes;
+        st.pending_write_bytes += batch_wire_bytes;
         let use_stall_timeout = !is_streaming && shared.can_cellular_fast_failover();
         active_writes.spawn(async move {
             if use_stall_timeout {
@@ -4408,16 +4442,16 @@ async fn run_backfill_sender_loop(
                     Ok(Ok(())) => BackfillStreamWriteDone {
                         stream: Some(stream),
                         epoch,
-                        first_frame_id,
                         sent_records,
+                        unsent_frames: None,
                         stalled: false,
                         fatal_err: false,
                     },
                     Ok(Err(_)) => BackfillStreamWriteDone {
                         stream: None,
                         epoch,
-                        first_frame_id,
                         sent_records,
+                        unsent_frames: None,
                         stalled: false,
                         fatal_err: true,
                     },
@@ -4426,8 +4460,8 @@ async fn run_backfill_sender_loop(
                         BackfillStreamWriteDone {
                             stream: None,
                             epoch,
-                            first_frame_id,
                             sent_records,
+                            unsent_frames: Some(frames),
                             stalled: true,
                             fatal_err: false,
                         }
@@ -4437,8 +4471,8 @@ async fn run_backfill_sender_loop(
                 BackfillStreamWriteDone {
                     stream: Some(stream),
                     epoch,
-                    first_frame_id,
                     sent_records,
+                    unsent_frames: None,
                     stalled: false,
                     fatal_err: false,
                 }
@@ -4446,8 +4480,8 @@ async fn run_backfill_sender_loop(
                 BackfillStreamWriteDone {
                     stream: None,
                     epoch,
-                    first_frame_id,
                     sent_records,
+                    unsent_frames: None,
                     stalled: false,
                     fatal_err: true,
                 }
@@ -4456,7 +4490,7 @@ async fn run_backfill_sender_loop(
     }
 
     active_writes.abort_all();
-    for mut s in idle_streams {
+    for mut s in st.idle_streams {
         let _ = s.finish();
     }
 }
@@ -5156,5 +5190,64 @@ mod tests {
         assert_eq!(client.shared.reconnect_trigger_gen.load(Ordering::Acquire), 2);
 
         client.disconnect();
+    }
+
+    #[test]
+    fn multi_stream_out_of_order_backfill_reclaims_inflight_and_filters_retries() {
+        // Stream 1 finishes frames 32..64 BEFORE stream 0 finishes frames 0..32,
+        // placing higher frame IDs at `sent_in_flight.front()`.
+        let mut sent_in_flight = VecDeque::from([
+            (7u32, 32u32, 1024usize),
+            (7u32, 33u32, 1024usize),
+            (7u32, 0u32, 2048usize),
+            (7u32, 1u32, 2048usize),
+        ]);
+        let mut in_flight_bytes = 1024 * 2 + 2048 * 2;
+        let mut last_acked = HashMap::new();
+
+        // Host watermark acknowledges contiguous 0..2 while 32..34 remain unacked at the front.
+        let advanced = reclaim_acked_backfill_inflight(
+            &mut sent_in_flight,
+            &mut in_flight_bytes,
+            &mut last_acked,
+            &[(7, 2)],
+        );
+        assert!(advanced);
+        assert_eq!(in_flight_bytes, 2048);
+        assert_eq!(
+            sent_in_flight.iter().map(|x| x.1).collect::<Vec<_>>(),
+            vec![32, 33],
+            "acked lower frame_ids behind an out-of-order front entry must be reclaimed"
+        );
+
+        // Retry batch filtering skips already-acked frames and completed epochs without cursor rewind.
+        let mk_frame = |fid: u32| SpooledFrame {
+            header: LtpFrameHeader {
+                epoch: 7,
+                frame_id: fid,
+                gop_idr_frame_id: 0,
+                base_seq: fid,
+                capture_utc_us: 0,
+                width: 1280,
+                height: 720,
+                nominal_fps: 60,
+                flags: 0,
+                color_spec: 0,
+                reserved: 0,
+            },
+            annexb: Bytes::from_static(&[1, 2, 3]),
+            appended_mono_ms: 0,
+        };
+        let mut retry_batches = VecDeque::from([
+            (6u32, vec![mk_frame(0)]),
+            (7u32, vec![mk_frame(0), mk_frame(1), mk_frame(2), mk_frame(3)]),
+        ]);
+        let (ep, remaining) =
+            pop_next_retry_backfill_batch(&mut retry_batches, &[(7, 2)]).expect("retry batch");
+        assert_eq!(ep, 7);
+        assert_eq!(
+            remaining.iter().map(|f| f.header.frame_id).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
     }
 }

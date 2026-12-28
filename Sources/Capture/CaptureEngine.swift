@@ -144,6 +144,7 @@ final class CaptureEngine: NSObject,
     private var lastReportedHealth: CameraHealth = .ok
     private var recordingPipelineActive: Bool = false
     private let onHealthChanged: @Sendable (CameraHealth) -> Void
+    private let onRecordTrackEnded: @Sendable () -> Void
 
     private var notificationTokens: [NSObjectProtocol] = []
 
@@ -153,13 +154,15 @@ final class CaptureEngine: NSObject,
         bluetoothAudio: Bool,
         onCapabilitiesRefreshed: @escaping @Sendable (DeviceCapabilities) -> Void,
         onPipelineReconfigured: @escaping @Sendable () -> Void = {},
-        onHealthChanged: @escaping @Sendable (CameraHealth) -> Void = { _ in }
+        onHealthChanged: @escaping @Sendable (CameraHealth) -> Void = { _ in },
+        onRecordTrackEnded: @escaping @Sendable () -> Void = {}
     ) {
         self.client = client
         self.localLensStateURL = localLensStateURL
         self.onCapabilitiesRefreshed = onCapabilitiesRefreshed
         self.onPipelineReconfigured = onPipelineReconfigured
         self.onHealthChanged = onHealthChanged
+        self.onRecordTrackEnded = onRecordTrackEnded
         let persisted = Self.loadLocalLensState(from: localLensStateURL)
         let discovery = Self.discoverCapabilities(
             bluetoothAudio: bluetoothAudio,
@@ -877,6 +880,9 @@ final class CaptureEngine: NSObject,
         swapEncoder(nil)?.stop(drain: shouldDrain)
         if hadTrack {
             try? client.endTrack()
+            if shouldDrain {
+                onRecordTrackEnded()
+            }
         }
         updateRecordingPipelineActiveLocked()
     }
@@ -1401,6 +1407,9 @@ final class CaptureEngine: NSObject,
         if shouldEndTrack {
             activeTrackKey = nil
             try? client.endTrack()
+            if leavingRecord {
+                onRecordTrackEnded()
+            }
             updateRecordingPipelineActiveLocked()
         }
 

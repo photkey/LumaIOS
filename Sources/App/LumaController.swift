@@ -136,6 +136,13 @@ final class LumaController {
                                 self.pushHealthToClient(health: nextHealth)
                             }
                         }
+                    },
+                    onRecordTrackEnded: { [weak self] in
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                self?.reconcilePostStopDrainAfterEncoderFlush()
+                            }
+                        }
                     }
                 )
                 let discovery = LanDiscoveryBridge(
@@ -384,6 +391,26 @@ final class LumaController {
         cellularHoldHysteresisActive = false
     }
 
+    private func beginPostRecordDrainHold() {
+        let pairedNow = isPaired && connState != .unpaired
+        postStopDraining = pairedNow
+        if pairedNow {
+            startCellularPostStopHoldHysteresis()
+        } else {
+            endDrainBackgroundTask()
+        }
+    }
+
+    private func reconcilePostStopDrainAfterEncoderFlush() {
+        guard postStopDraining, activeCaptureMode != .record else { return }
+        let hasUnacked = (client?.getTelemetry().unackedFrames ?? 0) > 0
+        if !hasUnacked {
+            postStopDraining = false
+            endDrainBackgroundTask()
+            syncCellularHotStandbyGating()
+        }
+    }
+
     private func refreshCameraPermissionStatus() {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         cameraAuthStatus = classifyCameraAuthorizationStatus(
@@ -523,17 +550,9 @@ final class LumaController {
                 }
                 closeAlignmentPreview()
             } else if previousMode == .record {
-                // Keep 5G `pdp_ip0` hot-standby active across backfill drain AND a 45s post-stop
-                // hysteresis window so back-to-back hands never pay PDP bring-up latency.
-                let pairedNow = isPaired && connState != .unpaired
-                let hasUnacked = (client?.getTelemetry().unackedFrames ?? 0) > 0
-                postStopDraining = pairedNow && hasUnacked
-                if pairedNow {
-                    startCellularPostStopHoldHysteresis()
-                }
-                if !postStopDraining {
-                    endDrainBackgroundTask()
-                }
+                // Hold 5G `pdp_ip0` and drain keepalive across `configQueue`'s async hardware
+                // encoder tail flush (`stop(drain: true)` -> `endTrack()`) plus 45s hysteresis.
+                beginPostRecordDrainHold()
             }
             syncEffectiveCapturePipeline()
             syncCellularHotStandbyGating()
@@ -583,16 +602,8 @@ final class LumaController {
             }
             hostRequestedMode = .standby
             captureEngine?.invalidateClientTrack()
+            beginPostRecordDrainHold()
             syncEffectiveCapturePipeline()
-            let pairedNow = isPaired && connState != .unpaired
-            let hasUnacked = (client?.getTelemetry().unackedFrames ?? 0) > 0
-            postStopDraining = pairedNow && hasUnacked
-            if pairedNow {
-                startCellularPostStopHoldHysteresis()
-            }
-            if !postStopDraining {
-                endDrainBackgroundTask()
-            }
             syncCellularHotStandbyGating()
             statusMessage = "存储空间不足 (<512MB)，已自动切回待命"
 

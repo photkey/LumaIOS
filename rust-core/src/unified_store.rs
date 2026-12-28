@@ -28,24 +28,6 @@ const FRAME_PAGE_LEN: usize = 1 << FRAME_PAGE_SHIFT;
 /// spill into `high_frames` without allocating empty dense page slots.
 const MAX_DENSE_FRAME_ID: u32 = 16 * 1024 * 1024;
 
-/// Offloads `Arc<UnifiedSessionStore>` destruction onto a dedicated background thread so
-/// releasing multi-gigabyte `Bytes` frame pools and anonymous `tempfile`s never stalls UI or Tokio threads.
-pub fn dispose_session_store_async(store: Arc<UnifiedSessionStore>) {
-    static DISPOSER: OnceLock<std::sync::mpsc::Sender<Arc<UnifiedSessionStore>>> = OnceLock::new();
-    let tx = DISPOSER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Arc<UnifiedSessionStore>>();
-        let _ = std::thread::Builder::new()
-            .name("luma-store-drop".to_string())
-            .spawn(move || {
-                while let Ok(retired) = rx.recv() {
-                    drop(retired);
-                }
-            });
-        tx
-    });
-    let _ = tx.send(store);
-}
-
 #[derive(Debug, Clone)]
 pub struct IngestFrame<'a> {
     pub device_id: &'a str,
@@ -577,6 +559,33 @@ pub struct UnifiedSessionStore {
     progress_notifier: (Mutex<u64>, Condvar),
 }
 
+impl Drop for UnifiedSessionStore {
+    fn drop(&mut self) {
+        let tracks = std::mem::take(
+            self.tracks
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if tracks.is_empty() {
+            return;
+        }
+        static DISPOSER: OnceLock<std::sync::mpsc::Sender<HashMap<String, Arc<DeviceTrack>>>> =
+            OnceLock::new();
+        let tx = DISPOSER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<HashMap<String, Arc<DeviceTrack>>>();
+            let _ = std::thread::Builder::new()
+                .name("luma-store-drop".to_string())
+                .spawn(move || {
+                    while let Ok(retired_tracks) = rx.recv() {
+                        drop(retired_tracks);
+                    }
+                });
+            tx
+        });
+        let _ = tx.send(tracks);
+    }
+}
+
 impl UnifiedSessionStore {
     pub fn new(session_id: impl Into<String>, epoch: u32) -> Self {
         Self::with_limits(session_id, epoch, DEFAULT_HOT_RAM_LIMIT_BYTES)
@@ -806,7 +815,7 @@ impl UnifiedSessionStore {
         Ok(self.try_reserve_hot_bytes(needed))
     }
 
-    /// Zero-disk, sub-microsecond fast path publishing `frame` directly into the shared `2 GiB`
+    /// Zero-disk, sub-microsecond fast path publishing `frame` directly into the shared `8 GiB`
     /// in-memory session pool whenever global RAM headroom permits (no rigid `1/N` per-camera cap).
     /// Returns `None` without mutating state if cold-frame tempfile spilling is required.
     pub fn try_append_frame_in_memory_fast(
@@ -880,7 +889,7 @@ impl UnifiedSessionStore {
             .map(|(meta, _, _)| meta)
     }
 
-    /// Stores `frame` primarily in the shared `2 GiB` in-memory RAM pool (`0` disk I/O while within
+    /// Stores `frame` primarily in the shared `8 GiB` in-memory RAM pool (`0` disk I/O while within
     /// `global_hot_ram_limit`), lazily spilling oldest cold frames from the heaviest RAM track only
     /// when the global RAM budget overflows.
     pub fn append_frame_with_status(
@@ -1277,6 +1286,30 @@ impl UnifiedSessionStore {
     where
         P: FnMut(u32),
     {
+        self.stage_track_to_mp4_tmp_with_progress(
+            device_id,
+            alias,
+            session_dir,
+            cancel,
+            on_progress,
+        )?
+        .commit()
+    }
+
+    /// Stages a track into a flushed `.mp4.tmp` file without renaming it to `.mp4` yet.
+    /// Dropping the returned `StagedMp4Archive` without calling `commit()` automatically
+    /// unlinks `.mp4.tmp`, enabling all-or-nothing multi-camera two-phase commit.
+    pub fn stage_track_to_mp4_tmp_with_progress<P>(
+        &self,
+        device_id: &str,
+        alias: &str,
+        session_dir: &Path,
+        cancel: &AtomicBool,
+        on_progress: P,
+    ) -> Result<StagedMp4Archive, String>
+    where
+        P: FnMut(u32),
+    {
         if cancel.load(Ordering::Acquire) {
             return Err("archive cancelled".to_string());
         }
@@ -1335,15 +1368,53 @@ impl UnifiedSessionStore {
         )?;
         drop(tf_snapshot);
 
-        let _write_guard = track.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let staged = StagedMp4Archive {
+            track,
+            mp4_filename,
+            tmp_path,
+            mp4_path,
+            total_bytes: archived.total_bytes as usize,
+            committed: false,
+        };
         if cancel.load(Ordering::Acquire) {
-            let _ = std::fs::remove_file(&tmp_path);
             return Err("archive cancelled".to_string());
         }
-        commit_faststart_mp4_tmp(&tmp_path, &mp4_path)?;
-        drop(_write_guard);
+        Ok(staged)
+    }
+}
 
-        Ok((mp4_filename, archived.total_bytes as usize))
+pub struct StagedMp4Archive {
+    track: Arc<DeviceTrack>,
+    mp4_filename: String,
+    tmp_path: PathBuf,
+    mp4_path: PathBuf,
+    total_bytes: usize,
+    committed: bool,
+}
+
+impl StagedMp4Archive {
+    pub fn commit(mut self) -> Result<(String, usize), String> {
+        let _write_guard = self
+            .track
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        commit_faststart_mp4_tmp(&self.tmp_path, &self.mp4_path)?;
+        self.committed = true;
+        Ok((std::mem::take(&mut self.mp4_filename), self.total_bytes))
+    }
+
+    #[must_use]
+    pub fn mp4_path(&self) -> &Path {
+        &self.mp4_path
+    }
+}
+
+impl Drop for StagedMp4Archive {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
     }
 }
 
@@ -1791,12 +1862,15 @@ mod tests {
                     },
                     Some(spec),
                 );
-                assert!(fast.is_some(), "2 GiB store must accept live frames via in-memory fast path");
+                assert!(
+                    fast.is_some(),
+                    "8 GiB store must accept live frames via in-memory fast path"
+                );
             }
             assert_eq!(
                 store.tempfile_bytes(dev),
                 0,
-                "zero tempfile disk writes must occur within 2 GiB budget"
+                "zero tempfile disk writes must occur within 8 GiB budget"
             );
         }
         assert_eq!(store.hot_ram_bytes(), 2 * 8 * 4096);

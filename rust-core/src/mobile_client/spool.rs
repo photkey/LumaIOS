@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use tracing::warn;
 
 use crate::clock::clock_mono_us;
 use crate::crypto::{read_exact_at, write_all_at};
@@ -31,13 +32,6 @@ pub struct SpooledFrame {
     pub header: LtpFrameHeader,
     pub annexb: Bytes,
     pub appended_mono_ms: u64,
-}
-
-#[derive(Debug)]
-pub enum BackfillPoll {
-    Frame(u32, SpooledFrame),
-    Wait(Duration),
-    Idle,
 }
 
 #[derive(Debug)]
@@ -354,6 +348,12 @@ impl SpoolShared {
                     sp.evict_reclaimable_ram(evict_budget);
                 }
                 Err(err) => {
+                    if let Some(&(first_fid, _)) = offsets.first() {
+                        sp.next_spill_id = sp.next_spill_id.min(first_fid).max(sp.acked_contiguous);
+                    }
+                    if sp.file_len == cur_off {
+                        sp.file_len = base_offset;
+                    }
                     if is_disk_full_error(&err) {
                         self.cached_disk_free_bytes.store(0, Ordering::Release);
                         if sp.sealed_total_frames.is_none() {
@@ -575,7 +575,17 @@ impl MobileEpochSpool {
                 return Ok(SpoolAppendOutcome::StorageFull);
             }
 
-            let fid = sp.entries.len() as u32;
+            let expected_fid = sp.entries.len() as u32;
+            if header.frame_id < expected_fid {
+                return Ok(SpoolAppendOutcome::Appended);
+            }
+            if header.frame_id > expected_fid {
+                return Err(format!(
+                    "epoch {epoch} non-contiguous frame_id {} (expected {expected_fid})",
+                    header.frame_id
+                ));
+            }
+            let fid = expected_fid;
             let payload_len = annexb.len() as u32;
             let keep_ram = header.frame_id >= sp.acked_contiguous;
             let ram_frame = keep_ram.then_some(SpooledFrame {
@@ -609,7 +619,15 @@ impl MobileEpochSpool {
                         return Ok(SpoolAppendOutcome::StorageFull);
                     }
                     Err(io_err) => {
-                        return Err(format!("spool overflow flush failed: {io_err}"));
+                        // Frame is already committed in `sp.entries[fid]` RAM; returning `Err`
+                        // here would abort `MediaIngest` counter advancement and shift indices.
+                        warn!(
+                            epoch,
+                            frame_id = header.frame_id,
+                            "spool sync-assist flash spill failed (retaining frame in RAM): {io_err}"
+                        );
+                        self.shared.notify_spill_worker();
+                        break;
                     }
                 }
             }
@@ -759,25 +777,6 @@ impl MobileEpochSpool {
         (None, min_wait)
     }
 
-    pub fn next_backfill_frame(
-        &self,
-        now_mono_ms: u64,
-        streaming_min_age_ms: u64,
-    ) -> Result<BackfillPoll, String> {
-        let (planned, min_wait_ms) =
-            self.plan_next_backfill_batch(now_mono_ms, streaming_min_age_ms, 1, 1);
-        match planned {
-            Some(mut batch) => {
-                let plan = batch.plans.pop().expect("non-empty batch");
-                Ok(BackfillPoll::Frame(batch.epoch, execute_read_plan(plan)?))
-            }
-            None if min_wait_ms < u64::MAX => {
-                Ok(BackfillPoll::Wait(Duration::from_millis(min_wait_ms.max(1))))
-            }
-            None => Ok(BackfillPoll::Idle),
-        }
-    }
-
     /// Pulls a contiguous chunk of up to `max_bytes` / `max_frames` backfill frames.
     /// Hot in-memory frames resolve inline in 0ns; cold spilled frames execute `pread` via
     /// `tokio::task::spawn_blocking` so Tokio worker threads never block on flash I/O.
@@ -832,13 +831,6 @@ impl MobileEpochSpool {
                 min_wait_ms.max(1),
             ))),
             None => Ok(BackfillBatchPoll::Idle),
-        }
-    }
-
-    pub fn rewind_backfill_cursor(&self, epoch: u32, frame_id: u32) {
-        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sp) = guard.get_mut(&epoch) {
-            sp.next_backfill_id = sp.next_backfill_id.min(frame_id).max(sp.acked_contiguous);
         }
     }
 
@@ -1124,5 +1116,46 @@ mod tests {
         assert_eq!(read_back.header.frame_id, 0);
         assert_eq!(read_back.annexb.len(), 128 * 1024);
         assert_eq!(read_back.annexb[0], 1);
+    }
+
+    #[test]
+    fn spool_enforces_exact_frame_id_index_invariant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = MobileEpochSpool::new(dir.path().to_path_buf(), 2 << 20);
+        assert!(spool.begin_epoch(99).expect("begin"));
+
+        // Non-contiguous gap before frame 0 is rejected without mutating entries.
+        assert!(
+            spool
+                .append_frame(99, mk_hdr(99, 2), Bytes::from_static(&[9]))
+                .is_err()
+        );
+        assert_eq!(spool.unacked_frames(), 0);
+
+        // Append frame 0, then verify idempotent duplicate retry of frame 0 does NOT shift index 1.
+        assert_eq!(
+            spool
+                .append_frame(99, mk_hdr(99, 0), Bytes::from_static(&[10]))
+                .unwrap(),
+            SpoolAppendOutcome::Appended
+        );
+        assert_eq!(
+            spool
+                .append_frame(99, mk_hdr(99, 0), Bytes::from_static(&[10]))
+                .unwrap(),
+            SpoolAppendOutcome::Appended
+        );
+        assert_eq!(spool.unacked_frames(), 1);
+
+        // Next contiguous frame 1 lands at index 1 cleanly.
+        assert_eq!(
+            spool
+                .append_frame(99, mk_hdr(99, 1), Bytes::from_static(&[20]))
+                .unwrap(),
+            SpoolAppendOutcome::Appended
+        );
+        assert_eq!(spool.unacked_frames(), 2);
+        assert_eq!(spool.read_frame(99, 0).unwrap().unwrap().annexb.as_ref(), &[10]);
+        assert_eq!(spool.read_frame(99, 1).unwrap().unwrap().annexb.as_ref(), &[20]);
     }
 }

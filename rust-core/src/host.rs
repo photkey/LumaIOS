@@ -43,7 +43,7 @@ use crate::transport_iroh::{
     collect_conn_ip_addrs, encode_lumaudp2_addr, inspect_connection_path, peer_short_id,
     resolve_relay_map, resolve_socket_addr_async,
 };
-use crate::unified_store::{IngestFrame, UnifiedSessionStore, dispose_session_store_async};
+use crate::unified_store::{IngestFrame, UnifiedSessionStore};
 
 const INBOUND_SILENCE_WATCHDOG: Duration = Duration::from_secs(12);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
@@ -1378,31 +1378,30 @@ impl LumaHost {
         let prev_mode = self.shared.active_mode.load(Ordering::Acquire);
         let prev_store = self.shared.current_store();
         let mut epochs_to_drain: Vec<u32> = Vec::with_capacity(2);
-        let mut retired_stores: Vec<Arc<UnifiedSessionStore>> = Vec::with_capacity(2);
         if prev_mode == MODE_RECORD && mode == MODE_LIVE {
             let mut drain_guard = self
                 .shared
                 .draining_record_store
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some((old_dep, old_store)) = drain_guard.replace((prev_epoch, prev_store)) {
-                retired_stores.push(old_store);
-                if old_dep != prev_epoch && !epochs_to_drain.contains(&old_dep) {
-                    epochs_to_drain.push(old_dep);
-                }
+            if let Some((old_dep, _old_store)) = drain_guard.replace((prev_epoch, prev_store))
+                && old_dep != prev_epoch
+                && !epochs_to_drain.contains(&old_dep)
+            {
+                epochs_to_drain.push(old_dep);
             }
         } else if mode == MODE_RECORD {
-            retired_stores.push(prev_store);
+            drop(prev_store);
             let mut drain_guard = self
                 .shared
                 .draining_record_store
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some((old_dep, old_store)) = drain_guard.take() {
-                retired_stores.push(old_store);
-                if old_dep != new_epoch && !epochs_to_drain.contains(&old_dep) {
-                    epochs_to_drain.push(old_dep);
-                }
+            if let Some((old_dep, _old_store)) = drain_guard.take()
+                && old_dep != new_epoch
+                && !epochs_to_drain.contains(&old_dep)
+            {
+                epochs_to_drain.push(old_dep);
             }
             if prev_mode == MODE_RECORD
                 && prev_epoch != new_epoch
@@ -1411,18 +1410,11 @@ impl LumaHost {
                 epochs_to_drain.push(prev_epoch);
             }
         } else {
-            retired_stores.push(prev_store);
+            drop(prev_store);
         }
 
         let new_store = Arc::new(UnifiedSessionStore::new(session_id, new_epoch));
-        let displaced = std::mem::replace(
-            &mut *self.shared.store.write().unwrap_or_else(|e| e.into_inner()),
-            new_store,
-        );
-        retired_stores.push(displaced);
-        for st in retired_stores {
-            dispose_session_store_async(st);
-        }
+        *self.shared.store.write().unwrap_or_else(|e| e.into_inner()) = new_store;
 
         self.shared.active_epoch.store(new_epoch, Ordering::Release);
         self.shared.active_mode.store(mode, Ordering::Release);
@@ -1934,14 +1926,34 @@ async fn run_active_peer_session(
             let mut wm_tick = tokio::time::interval(ARCHIVE_WATERMARK_INTERVAL);
             let mut last_wm_sent: HashMap<u32, (u32, bool)> = HashMap::new();
             let mut sent_unpair = false;
+            let try_advance_wm = |wm_map: &mut HashMap<u32, (u32, bool)>,
+                                  epoch: u32,
+                                  contiguous_frames: u32,
+                                  complete: bool|
+             -> bool {
+                let advances = match wm_map.get(&epoch).copied() {
+                    None => true,
+                    Some((prev_frames, prev_complete)) => {
+                        !prev_complete
+                            && (contiguous_frames > prev_frames
+                                || (contiguous_frames == prev_frames && complete))
+                    }
+                };
+                if advances {
+                    wm_map.insert(epoch, (contiguous_frames, complete));
+                }
+                advances
+            };
             loop {
                 tokio::select! {
                     _ = tok.cancelled() => break,
                     maybe_msg = ctrl_rx.recv() => match maybe_msg {
                         Some(msg) => {
                             let is_unpair = matches!(msg, HostMsg::Unpair);
-                            if let HostMsg::ArchiveWatermark { epoch, contiguous_frames, complete } = msg {
-                                last_wm_sent.insert(epoch, (contiguous_frames, complete));
+                            if let HostMsg::ArchiveWatermark { epoch, contiguous_frames, complete } = msg
+                                && !try_advance_wm(&mut last_wm_sent, epoch, contiguous_frames, complete)
+                            {
+                                continue;
                             }
                             if write_ctrl_msg(&mut ctrl_send, &msg).await.is_err() {
                                 break;
@@ -1977,9 +1989,7 @@ async fn run_active_peer_session(
                                     && progress
                                         .expected_total_frames
                                         .is_some_and(|exp| progress.contiguous_frames >= exp);
-                                let state = (progress.contiguous_frames, complete);
-                                if last_wm_sent.get(&ep).copied() != Some(state) {
-                                    last_wm_sent.insert(ep, state);
+                                if try_advance_wm(&mut last_wm_sent, ep, progress.contiguous_frames, complete) {
                                     msgs.push(HostMsg::ArchiveWatermark {
                                         epoch: ep,
                                         contiguous_frames: progress.contiguous_frames,

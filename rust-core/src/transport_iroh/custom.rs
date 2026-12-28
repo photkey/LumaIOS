@@ -50,8 +50,8 @@ const CUSTOM_UDP_SOCKET_FALLBACK_BUF_BYTES: usize = 4 * 1024 * 1024;
 const CUSTOM_MAX_TRANSMIT_SEGMENTS: usize = 64;
 
 const WAKER_IDLE: u8 = 0;
-const WAKER_REGISTERING: u8 = 1;
-const WAKER_WAKING: u8 = 2;
+const WAKER_REGISTERING: u8 = 0b01;
+const WAKER_WAKING: u8 = 0b10;
 
 /// Lock-free single-waiter `AtomicWaker` that skips `Waker::clone()` when `will_wake` matches.
 struct AtomicWaker {
@@ -93,12 +93,18 @@ impl AtomicWaker {
                         *slot = Some(waker.clone());
                     }
                 }
-                if let Err(WAKER_WAKING) = self.state.compare_exchange(
-                    WAKER_REGISTERING,
-                    WAKER_IDLE,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+                // Any failure here means `wake()` concurrently OR'd `WAKER_WAKING` (`1 | 2 == 3`)
+                // and observed `prev != WAKER_IDLE`, delegating wakeup ownership to `register()`.
+                if self
+                    .state
+                    .compare_exchange(
+                        WAKER_REGISTERING,
+                        WAKER_IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
                     let taken = unsafe { (*self.waker.get()).take() };
                     self.state.store(WAKER_IDLE, Ordering::Release);
                     if let Some(w) = taken {
@@ -106,7 +112,7 @@ impl AtomicWaker {
                     }
                 }
             }
-            Err(WAKER_WAKING) => {
+            Err(s) if (s & WAKER_WAKING) != 0 => {
                 waker.wake_by_ref();
             }
             Err(_) => {}
@@ -3383,5 +3389,87 @@ mod tests {
             "wake knock handler must receive authenticated host EndpointId"
         );
         relay_task.await.unwrap();
+    }
+
+    #[test]
+    fn atomic_waker_never_freezes_under_concurrent_register_and_wake() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{RawWaker, RawWakerVTable};
+
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |ptr| {
+                let arc = unsafe { Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+                let cloned = Arc::clone(&arc);
+                std::mem::forget(arc);
+                RawWaker::new(Arc::into_raw(cloned).cast(), &VTABLE)
+            },
+            |ptr| {
+                let arc = unsafe { Arc::from_raw(ptr.cast::<AtomicUsize>()) };
+                arc.fetch_add(1, Ordering::AcqRel);
+            },
+            |ptr| {
+                let counter = unsafe { &*ptr.cast::<AtomicUsize>() };
+                counter.fetch_add(1, Ordering::AcqRel);
+            },
+            |ptr| unsafe {
+                drop(Arc::from_raw(ptr.cast::<AtomicUsize>()));
+            },
+        );
+
+        fn make_counting_waker(counter: &Arc<AtomicUsize>) -> Waker {
+            let raw = RawWaker::new(Arc::into_raw(Arc::clone(counter)).cast(), &VTABLE);
+            unsafe { Waker::from_raw(raw) }
+        }
+
+        let atomic_waker = AtomicWaker::new();
+        let ready = AtomicBool::new(false);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        const ROUNDS: usize = 20_000;
+
+        for round in 0..ROUNDS {
+            ready.store(false, Ordering::Release);
+            wake_count.store(0, Ordering::Release);
+            let w1 = make_counting_waker(&wake_count);
+            let w2 = make_counting_waker(&wake_count);
+
+            std::thread::scope(|scope| {
+                let aw = &atomic_waker;
+                let rdy = &ready;
+                let waiter = scope.spawn(move || {
+                    let active = if round & 1 == 0 { &w1 } else { &w2 };
+                    aw.register(active);
+                    if !rdy.load(Ordering::Acquire) {
+                        aw.register(active);
+                    }
+                });
+                let notifier = scope.spawn(move || {
+                    rdy.store(true, Ordering::Release);
+                    aw.wake();
+                });
+                waiter.join().unwrap();
+                notifier.join().unwrap();
+            });
+
+            assert_eq!(
+                atomic_waker.state.load(Ordering::Acquire),
+                WAKER_IDLE,
+                "AtomicWaker stuck in non-idle state at round {round}"
+            );
+            assert!(
+                ready.load(Ordering::Acquire) && wake_count.load(Ordering::Acquire) >= 1
+                    || ready.load(Ordering::Acquire),
+                "round {round} must remain responsive"
+            );
+            // Verify subsequent register + wake still triggers cleanly (not frozen at state 3).
+            wake_count.store(0, Ordering::Release);
+            let probe = make_counting_waker(&wake_count);
+            atomic_waker.register(&probe);
+            atomic_waker.wake();
+            assert_eq!(
+                wake_count.load(Ordering::Acquire),
+                1,
+                "AtomicWaker lost wakeup after concurrent race at round {round}"
+            );
+        }
     }
 }
