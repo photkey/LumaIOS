@@ -225,7 +225,14 @@ fn write_file_atomic_inner(path: &Path, bytes: &[u8], secret: bool) -> Result<()
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    rename_file_with_retry(&tmp_path, path)
+    rename_file_with_retry(&tmp_path, path)?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -499,5 +506,15 @@ AiEA0nuKZbxV+INmiaF8AiOUTyXAVy3P91PvhLseyCIL3kQ=
         assert_eq!(k1.to_bytes(), k2.to_bytes());
         assert_eq!(k1.public(), k2.public());
         assert_ne!(k1.public(), k3.public());
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_empty_length_mismatch_and_single_bit_diff() {
+        assert!(!constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(constant_time_eq(b"0123456789abcdef", b"0123456789abcdef"));
+        let mut flipped = *b"0123456789abcdef";
+        flipped[15] ^= 0x01;
+        assert!(!constant_time_eq(b"0123456789abcdef", &flipped));
     }
 }

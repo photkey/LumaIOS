@@ -23,7 +23,12 @@ fn main() {
             println!("cargo:rerun-if-changed={}", token_path.display());
             if let Ok(raw) = std::fs::read_to_string(&token_path) {
                 let trimmed = raw.trim();
-                if !trimmed.is_empty() && !trimmed.contains(['\r', '\n']) {
+                if trimmed.contains(['\r', '\n']) {
+                    println!(
+                        "cargo:warning=ignoring multi-line state/relay_token at '{}'; expected a single-line token",
+                        token_path.display()
+                    );
+                } else if !trimmed.is_empty() {
                     println!("cargo:rustc-env=LUMA_DEFAULT_RELAY_TOKEN={trimmed}");
                 }
             }

@@ -10,15 +10,17 @@ pub use custom::{
     SimImpairedTransport, SimImpairmentConfig, canonical_socket_addr,
     compute_lumaudp2_token_proof, compute_lumaudp2_token_proof_with_key,
     current_lan_network_handle, decode_lumalan0_addr, decode_lumaudp2_addr,
-    decode_lumaudp2_reg_ack, decode_lumaudp2_reg_ack_with_key, decode_lumaudp2_reg_challenge,
+    decode_lumaudp2_rebind, decode_lumaudp2_rebind_with_key, decode_lumaudp2_reg_ack,
+    decode_lumaudp2_reg_ack_with_key, decode_lumaudp2_reg_challenge,
     decode_lumaudp2_reg_challenge_with_key, decode_lumaudp2_reg_req,
     decode_lumaudp2_reg_req_with_key, decode_lumaudp2_wake_knock,
     decode_lumaudp2_wake_knock_with_key, derive_lumaudp2_token_key, encode_lumalan0_addr,
-    encode_lumaudp2_addr, encode_lumaudp2_rebind, encode_lumaudp2_reg_ack,
-    encode_lumaudp2_reg_ack_with_key, encode_lumaudp2_reg_challenge,
+    encode_lumaudp2_addr, encode_lumaudp2_rebind, encode_lumaudp2_rebind_with_key,
+    encode_lumaudp2_reg_ack, encode_lumaudp2_reg_ack_with_key, encode_lumaudp2_reg_challenge,
     encode_lumaudp2_reg_challenge_with_key, encode_lumaudp2_reg_req, encode_lumaudp2_wake_knock,
-    encode_lumaudp2_wake_knock_with_key, encode_sim_addr, is_lumaudp2_rebind, peer_short_id,
-    disable_windows_udp_connreset, send_target_addr, set_lan_network_handle,
+    encode_lumaudp2_wake_knock_with_key, encode_sim_addr, parse_lumaudp2_reg_req_prefix,
+    peer_short_id, disable_windows_udp_connreset, send_target_addr, set_lan_network_handle,
+    verify_lumaudp2_reg_req_sig,
 };
 #[cfg(feature = "host")]
 pub use custom::RelayUdpBatchIo;

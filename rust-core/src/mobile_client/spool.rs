@@ -236,7 +236,10 @@ struct SpoolShared {
     shutdown: AtomicBool,
     inner: Mutex<HashMap<u32, EpochSpool>>,
     spill_wake: (Mutex<u64>, Condvar),
-    write_serialize: Mutex<Vec<u8>>,
+    /// Serializes spill batch selection, flash I/O, and eviction (lock order: always
+    /// `spill_op_lock` -> `inner`, never holding `inner` during flash writes) so concurrent
+    /// background and sync-assist spills never head-of-line block `evict_reclaimable_ram`.
+    spill_op_lock: Mutex<Vec<u8>>,
 }
 
 impl SpoolShared {
@@ -280,6 +283,10 @@ impl SpoolShared {
     /// Flushes one sequential batch of unspilled frames outside `inner` when RAM exceeds `target_watermark`,
     /// returning `Ok(true)` if progress was made, `Ok(false)` if nothing remained to spill.
     fn spill_one_batch_toward(&self, target_watermark: usize, evict_budget: usize) -> Result<bool, io::Error> {
+        let mut write_buf = self
+            .spill_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let job = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let total_ram: usize = guard.values().map(|s| s.hot_tail_bytes).sum();
@@ -319,10 +326,6 @@ impl SpoolShared {
             return Ok(false);
         };
 
-        let mut write_buf = self
-            .write_serialize
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         write_buf.clear();
         let mut offsets = Vec::with_capacity(batch.len());
         let mut cur_off = base_offset;
@@ -334,7 +337,7 @@ impl SpoolShared {
             cur_off += rec_len as u64;
         }
         let write_res = write_all_at(&file, base_offset, &write_buf);
-        drop(write_buf);
+        write_buf.clear();
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sp) = guard.get_mut(&epoch).filter(|s| s.file_seq == file_seq) {
@@ -402,8 +405,12 @@ fn run_mobile_spill_worker(shared: Arc<SpoolShared>) {
         }
         let budget = shared.current_hot_budget();
         let proactive_watermark = (budget / 4) * 3;
-        if let Ok(true) = shared.spill_one_batch_toward(proactive_watermark, budget) {
-            continue;
+        match shared.spill_one_batch_toward(proactive_watermark, budget) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(io_err) => {
+                warn!("mobile background flash spill failed: {io_err}");
+            }
         }
 
         let (lock, cvar) = &shared.spill_wake;
@@ -440,7 +447,7 @@ impl MobileEpochSpool {
             shutdown: AtomicBool::new(false),
             inner: Mutex::new(HashMap::new()),
             spill_wake: (Mutex::new(0), Condvar::new()),
-            write_serialize: Mutex::new(Vec::with_capacity(MOBILE_SPILL_BATCH_BYTES + 65_536)),
+            spill_op_lock: Mutex::new(Vec::with_capacity(MOBILE_SPILL_BATCH_BYTES + 65_536)),
         });
         let worker_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
@@ -812,7 +819,7 @@ impl MobileEpochSpool {
                 plans,
                 has_disk: true,
             }) => {
-                let frames = tokio::task::spawn_blocking(move || {
+                let res = tokio::task::spawn_blocking(move || {
                     let mut out = Vec::with_capacity(plans.len());
                     for p in plans {
                         out.push(execute_read_plan(p)?);
@@ -820,12 +827,25 @@ impl MobileEpochSpool {
                     Ok::<Vec<SpooledFrame>, String>(out)
                 })
                 .await
-                .map_err(|e| format!("backfill disk read join error: {e}"))??;
-                Ok(BackfillBatchPoll::Batch {
-                    epoch,
-                    first_frame_id,
-                    frames,
-                })
+                .map_err(|e| format!("backfill disk read join error: {e}"))
+                .and_then(|inner| inner);
+                match res {
+                    Ok(frames) => Ok(BackfillBatchPoll::Batch {
+                        epoch,
+                        first_frame_id,
+                        frames,
+                    }),
+                    Err(err) => {
+                        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(sp) = guard.get_mut(&epoch) {
+                            sp.next_backfill_id = sp
+                                .next_backfill_id
+                                .min(first_frame_id)
+                                .max(sp.acked_contiguous);
+                        }
+                        Err(err)
+                    }
+                }
             }
             None if min_wait_ms < u64::MAX => Ok(BackfillBatchPoll::Wait(Duration::from_millis(
                 min_wait_ms.max(1),
@@ -1157,5 +1177,56 @@ mod tests {
         assert_eq!(spool.unacked_frames(), 2);
         assert_eq!(spool.read_frame(99, 0).unwrap().unwrap().annexb.as_ref(), &[10]);
         assert_eq!(spool.read_frame(99, 1).unwrap().unwrap().annexb.as_ref(), &[20]);
+    }
+
+    #[tokio::test]
+    async fn spool_concurrent_sync_assist_evicts_ram_and_disk_read_error_rewinds_cursor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let budget = 1024 * 1024u64;
+        let spool = MobileEpochSpool::new(dir.path().to_path_buf(), budget);
+        assert!(spool.begin_epoch(77).expect("begin"));
+
+        // Rapidly push 20 frames (2.5 MiB > 1 MiB budget) exercising concurrent background + sync-assist spill.
+        for fid in 0..20u32 {
+            let payload = Bytes::from(vec![(fid + 1) as u8; 128 * 1024]);
+            assert_eq!(
+                spool.append_frame(77, mk_hdr(77, fid), payload).unwrap(),
+                SpoolAppendOutcome::Appended
+            );
+        }
+        assert!(
+            spool.hot_ram_bytes() <= budget,
+            "sync-assist spill must keep hot RAM <= budget, got {}",
+            spool.hot_ram_bytes()
+        );
+
+        // Drain any proactive spill batches first so the background worker does not re-extend
+        // the file after we truncate it to simulate a disk read failure on frame 0.
+        while spool
+            .shared
+            .spill_one_batch_toward(0, budget as usize)
+            .unwrap_or(false)
+        {}
+        {
+            let guard = spool.shared.inner.lock().unwrap();
+            let sp = guard.get(&77).unwrap();
+            assert!(
+                matches!(sp.plan_read(0), Some(FrameReadPlan::Disk { .. })),
+                "frame 0 must be spilled to disk"
+            );
+            sp.file.set_len(0).unwrap();
+        }
+        let err = spool
+            .next_backfill_batch_async(u64::MAX, 0, 256 * 1024, 4)
+            .await;
+        assert!(err.is_err(), "truncated spool file must fail disk read");
+        let cursor_after_err = {
+            let guard = spool.shared.inner.lock().unwrap();
+            guard.get(&77).unwrap().next_backfill_id
+        };
+        assert_eq!(
+            cursor_after_err, 0,
+            "failed backfill disk read must rewind next_backfill_id back to first_frame_id"
+        );
     }
 }

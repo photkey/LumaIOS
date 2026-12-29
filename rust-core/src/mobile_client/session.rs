@@ -492,29 +492,31 @@ impl MediaIngest {
             }
         }
 
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.live_queue.clear();
-        g.live_queue_bytes = 0;
-        g.fps_window_us.clear();
-        g.current_mode = params.mode;
-        g.current_epoch = params.epoch;
-        g.current_bitrate_bps = params.bitrate_bps;
-        if params.mode == MODE_LIVE {
-            g.configured_live_bitrate_bps = params.bitrate_bps;
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.live_queue.clear();
+            g.live_queue_bytes = 0;
+            g.fps_window_us.clear();
+            g.current_mode = params.mode;
+            g.current_epoch = params.epoch;
+            g.current_bitrate_bps = params.bitrate_bps;
+            if params.mode == MODE_LIVE {
+                g.configured_live_bitrate_bps = params.bitrate_bps;
+            }
+            g.active_track = Some(ActiveTrackState {
+                params,
+                rotation_90,
+                color_spec: ColorSpec::default(),
+                sps_has_sublayers: None,
+                record_offset_us: None,
+                has_irap: false,
+                next_frame_id: 0,
+                gop_idr_frame_id: 0,
+                base_seq: 0,
+            });
+            self.mode_atomic.store(params.mode, Ordering::Release);
+            self.epoch_atomic.store(params.epoch, Ordering::Release);
         }
-        g.active_track = Some(ActiveTrackState {
-            params,
-            rotation_90,
-            color_spec: ColorSpec::default(),
-            sps_has_sublayers: None,
-            record_offset_us: None,
-            has_irap: false,
-            next_frame_id: 0,
-            gop_idr_frame_id: 0,
-            base_seq: 0,
-        });
-        self.mode_atomic.store(params.mode, Ordering::Release);
-        self.epoch_atomic.store(params.epoch, Ordering::Release);
         self.sync_backfill_drain_state();
         self.live_notify.notify_waiters();
         self.backfill_notify.notify_waiters();
@@ -1584,6 +1586,11 @@ impl SessionShared {
     }
 
     fn can_cellular_fast_failover(&self) -> bool {
+        let now_us = (clock_mono_us().max(0) as u64).max(1);
+        let prev = self.last_cellular_failover_mono_us.load(Ordering::Acquire);
+        if prev != 0 && now_us.saturating_sub(prev) < CELLULAR_FAILOVER_COOLDOWN_US {
+            return false;
+        }
         self.connected.load(Ordering::Acquire)
             && !self.manual_disconnect.load(Ordering::Acquire)
             && self.udp_relay_transport.cellular_bind_target() > 0
@@ -2087,7 +2094,14 @@ impl LumaMobileClient {
             if clear_lan_addrs {
                 let _ = shared.maybe_trigger_cellular_fast_failover("lan_lost");
             }
-            shared.signal_reconnect_trigger(false, false);
+            let should_spawn = !shared.manual_disconnect.load(Ordering::Acquire)
+                && !shared.version_mismatch_paused.load(Ordering::Acquire)
+                && shared
+                    .saved_record
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+            shared.signal_reconnect_trigger(false, should_spawn);
         });
     }
 
@@ -2358,10 +2372,7 @@ async fn handle_incoming_ltp_v2(
     }
     let remote_id = conn.remote_id();
 
-    let (mut ctrl_recv, status, host_ver) =
-        tokio::time::timeout(Duration::from_secs(6), accept_ctrl_uni(&conn))
-            .await
-            .map_err(|_| "incoming control stream timeout".to_string())??;
+    let (mut ctrl_recv, status, host_ver) = accept_ctrl_uni(&conn, Duration::from_secs(6)).await?;
 
     if status != CtrlStreamStatus::Ok {
         conn.close(1u32.into(), b"unexpected_ctrl_status");
@@ -2540,12 +2551,9 @@ async fn handle_incoming_ltp_v2(
                 .version_mismatch_paused
                 .store(false, Ordering::Release);
             shared.stop_unpaired_presence_supervisor();
-            shared.sync_endpoint_relay_policy().await;
-            shared.emit_connection_changed(
-                MobileConnState::Connecting,
-                &encode_endpoint_id(&remote_id),
-            );
 
+            // Write BindResponse BEFORE mutating the live endpoint's RelayMap so changing
+            // relay URLs/mode never drops the relay leg carrying BindResponse itself.
             if let Err(err) = write_ctrl_msg(
                 &mut ctrl_send,
                 &ClientMsg::BindResponse {
@@ -2557,13 +2565,18 @@ async fn handle_incoming_ltp_v2(
             .await
             {
                 shared.rollback_pairing_record_async(remote_id).await;
-                shared.sync_endpoint_relay_policy().await;
                 shared.emit_connection_changed(MobileConnState::Unpaired, "");
                 if !shared.manual_disconnect.load(Ordering::Acquire) {
                     spawn_unpaired_presence_supervisor(Arc::clone(&shared));
                 }
                 return Err(err);
             }
+
+            shared.sync_endpoint_relay_policy().await;
+            shared.emit_connection_changed(
+                MobileConnState::Connecting,
+                &encode_endpoint_id(&remote_id),
+            );
 
             let caps_opt = shared
                 .last_capabilities
@@ -2875,8 +2888,18 @@ fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
                 backoff = RECONNECT_INITIAL_BACKOFF;
             }
 
-            let Ok(ep) = s.ensure_persistent_endpoint().await else {
-                break;
+            let ep = match s.ensure_persistent_endpoint().await {
+                Ok(ep) => ep,
+                Err(err) => {
+                    warn!("reconnect supervisor failed ensuring persistent endpoint: {err}");
+                    let wait = backoff;
+                    backoff = (backoff * 2).min(RECONNECT_STAGE1_MAX_BACKOFF);
+                    tokio::select! {
+                        _ = s.connected_notify.notified() => continue,
+                        _ = s.lan_notify.notified() => continue,
+                        _ = tokio::time::sleep(wait) => continue,
+                    }
+                }
             };
             s.udp_relay_transport.refresh_registration();
 
@@ -3069,11 +3092,9 @@ async fn perform_hello_and_activate(
         .await
         .map_err(HelloError::Transient)?;
 
-    let (mut ctrl_recv, status, host_ver) =
-        tokio::time::timeout(Duration::from_secs(6), accept_ctrl_uni(&conn))
-            .await
-            .map_err(|_| HelloError::Transient("accept_uni HelloAck timeout".to_string()))?
-            .map_err(HelloError::Transient)?;
+    let (mut ctrl_recv, status, host_ver) = accept_ctrl_uni(&conn, Duration::from_secs(6))
+        .await
+        .map_err(HelloError::Transient)?;
 
     if status == CtrlStreamStatus::VersionMismatch || host_ver != LTP_PROTOCOL_VERSION {
         conn.close(1u32.into(), b"protocol_version_mismatch");
@@ -3754,7 +3775,10 @@ impl LiveSenderState {
             let d = t + irap_timeout;
             deadline = Some(deadline.map_or(d, |cur| cur.min(d)));
         }
-        if can_failover && let Some(st) = self.stall_since {
+        if can_failover
+            && !self.in_flight.is_empty()
+            && let Some(st) = self.stall_since
+        {
             let d = st + CELLULAR_FAILOVER_STALL_TIMEOUT;
             deadline = Some(deadline.map_or(d, |cur| cur.min(d)));
         }
@@ -3773,6 +3797,9 @@ impl LiveSenderState {
         if let Some(d) = self.earliest_inflight_deadline(non_irap_timeout, irap_timeout, can_failover)
         {
             deadline = deadline.min(d);
+        }
+        if can_failover && let Some(st) = self.stall_since {
+            deadline = deadline.min(st + CELLULAR_FAILOVER_STALL_TIMEOUT);
         }
         deadline
     }
@@ -3806,6 +3833,9 @@ impl LiveSenderState {
             } else {
                 idx += 1;
             }
+        }
+        if self.in_flight.is_empty() {
+            self.stall_since = None;
         }
         shared.ingest.drop_stale_non_irap_live();
         if mode == MODE_LIVE {
@@ -4045,7 +4075,14 @@ async fn run_live_sender_loop(
         .await
         {
             LiveOpOutcome::Ready(Ok(s)) => s,
-            LiveOpOutcome::Ready(Err(_)) | LiveOpOutcome::Shutdown | LiveOpOutcome::Failover => {
+            LiveOpOutcome::Ready(Err(_)) => {
+                if !shutdown.is_cancelled() {
+                    conn.close(2u32.into(), b"live_sender_open_err");
+                    shutdown.cancel();
+                }
+                return;
+            }
+            LiveOpOutcome::Shutdown | LiveOpOutcome::Failover => {
                 return;
             }
             LiveOpOutcome::Stalled => {
@@ -4092,7 +4129,13 @@ async fn run_live_sender_loop(
         .await;
         match write_outcome {
             LiveOpOutcome::Ready(Ok(())) => {}
-            LiveOpOutcome::Ready(Err(_)) => break,
+            LiveOpOutcome::Ready(Err(_)) => {
+                if !shutdown.is_cancelled() {
+                    conn.close(2u32.into(), b"live_sender_write_err");
+                    shutdown.cancel();
+                }
+                break;
+            }
             LiveOpOutcome::Shutdown | LiveOpOutcome::Failover => return,
             LiveOpOutcome::Stalled => {
                 state.reset_stalled_streams(
@@ -4122,12 +4165,18 @@ const BACKFILL_CHUNK_MAX_BYTES: usize = 1024 * 1024;
 const BACKFILL_CHUNK_MAX_FRAMES: usize = 32;
 
 struct BackfillStreamWriteDone {
-    stream: Option<SendStream>,
     epoch: u32,
     sent_records: Vec<(u32, usize)>,
     unsent_frames: Option<Vec<SpooledFrame>>,
     stalled: bool,
     fatal_err: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackfillWriteDisposition {
+    Continue,
+    Failover,
+    Fatal,
 }
 
 fn reclaim_acked_backfill_inflight(
@@ -4175,7 +4224,6 @@ fn pop_next_retry_backfill_batch(
 }
 
 struct BackfillSenderState {
-    idle_streams: Vec<SendStream>,
     sent_in_flight: VecDeque<(u32, u32, usize)>,
     retry_batches: VecDeque<(u32, Vec<SpooledFrame>)>,
     pending_write_bytes: usize,
@@ -4186,7 +4234,6 @@ struct BackfillSenderState {
 impl BackfillSenderState {
     fn new() -> Self {
         Self {
-            idle_streams: Vec::with_capacity(BACKFILL_DRAIN_STREAMS),
             sent_in_flight: VecDeque::new(),
             retry_batches: VecDeque::new(),
             pending_write_bytes: 0,
@@ -4199,31 +4246,28 @@ impl BackfillSenderState {
         &mut self,
         done: BackfillStreamWriteDone,
         shared: &Arc<SessionShared>,
-    ) -> bool {
+    ) -> BackfillWriteDisposition {
         let chunk_bytes: usize = done.sent_records.iter().map(|(_, sz)| *sz).sum();
         self.pending_write_bytes = self.pending_write_bytes.saturating_sub(chunk_bytes);
         if done.fatal_err {
-            return false;
+            return BackfillWriteDisposition::Fatal;
         }
         if done.stalled {
             if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
-                return false;
+                return BackfillWriteDisposition::Failover;
             }
             if let Some(frames) = done.unsent_frames
                 && !frames.is_empty()
             {
                 self.retry_batches.push_front((done.epoch, frames));
             }
-            return true;
-        }
-        if let Some(s) = done.stream {
-            self.idle_streams.push(s);
+            return BackfillWriteDisposition::Continue;
         }
         for (fid, sz) in done.sent_records {
             self.in_flight_bytes += sz;
             self.sent_in_flight.push_back((done.epoch, fid, sz));
         }
-        true
+        BackfillWriteDisposition::Continue
     }
 }
 
@@ -4236,6 +4280,7 @@ async fn run_backfill_sender_loop(
     let mut active_writes: tokio::task::JoinSet<BackfillStreamWriteDone> =
         tokio::task::JoinSet::new();
     let mut last_drain_progress = Instant::now();
+    let mut fatal_close = false;
 
     loop {
         if shutdown.is_cancelled() {
@@ -4246,13 +4291,20 @@ async fn run_backfill_sender_loop(
             let Ok(done) = joined else {
                 continue;
             };
-            if !st.apply_write_done(done, &shared) {
-                active_writes.abort_all();
-                for mut s in st.idle_streams {
-                    let _ = s.finish();
+            match st.apply_write_done(done, &shared) {
+                BackfillWriteDisposition::Continue => {}
+                BackfillWriteDisposition::Failover => {
+                    active_writes.abort_all();
+                    return;
                 }
-                return;
+                BackfillWriteDisposition::Fatal => {
+                    fatal_close = true;
+                    break;
+                }
             }
+        }
+        if fatal_close {
+            break;
         }
 
         // Reclaim in-flight bytes acknowledged via HostMsg::ArchiveWatermark across all streams.
@@ -4274,11 +4326,6 @@ async fn run_backfill_sender_loop(
         } else {
             BACKFILL_DRAIN_STREAMS
         };
-        while st.idle_streams.len() + active_writes.len() > desired_streams
-            && let Some(mut extra) = st.idle_streams.pop()
-        {
-            let _ = extra.finish();
-        }
 
         let cap = compute_backfill_inflight_cap(&conn, is_streaming);
         if total_inflight >= cap || active_writes.len() >= desired_streams {
@@ -4293,10 +4340,15 @@ async fn run_backfill_sender_loop(
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
-                    if let Ok(done) = joined
-                        && !st.apply_write_done(done, &shared)
-                    {
-                        break;
+                    if let Ok(done) = joined {
+                        match st.apply_write_done(done, &shared) {
+                            BackfillWriteDisposition::Continue => {}
+                            BackfillWriteDisposition::Failover => break,
+                            BackfillWriteDisposition::Fatal => {
+                                fatal_close = true;
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -4342,10 +4394,15 @@ async fn run_backfill_sender_loop(
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
-                            if let Ok(done) = joined
-                                && !st.apply_write_done(done, &shared)
-                            {
-                                break;
+                            if let Ok(done) = joined {
+                                match st.apply_write_done(done, &shared) {
+                                    BackfillWriteDisposition::Continue => {}
+                                    BackfillWriteDisposition::Failover => break,
+                                    BackfillWriteDisposition::Fatal => {
+                                        fatal_close = true;
+                                        break;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -4369,10 +4426,15 @@ async fn run_backfill_sender_loop(
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         Some(joined) = active_writes.join_next(), if !active_writes.is_empty() => {
-                            if let Ok(done) = joined
-                                && !st.apply_write_done(done, &shared)
-                            {
-                                break;
+                            if let Ok(done) = joined {
+                                match st.apply_write_done(done, &shared) {
+                                    BackfillWriteDisposition::Continue => {}
+                                    BackfillWriteDisposition::Failover => break,
+                                    BackfillWriteDisposition::Fatal => {
+                                        fatal_close = true;
+                                        break;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -4387,20 +4449,6 @@ async fn run_backfill_sender_loop(
                     continue;
                 }
             }
-        };
-
-        let mut stream = if let Some(s) = st.idle_streams.pop() {
-            s
-        } else {
-            let Ok(mut s) = conn.open_uni().await else {
-                break;
-            };
-            let _ = s.set_incremental(false);
-            let _ = s.set_priority(PRIO_BACKFILL);
-            if s.write_all(&[UNI_STREAM_BACKFILL]).await.is_err() {
-                break;
-            }
-            s
         };
 
         // Pack all 36-byte frame headers of the batch into a single contiguous slab and build
@@ -4425,8 +4473,20 @@ async fn run_backfill_sender_loop(
             batch_wire_bytes += rec_len;
         }
         if chunks.is_empty() {
-            st.idle_streams.push(stream);
             continue;
+        }
+
+        // Open a dedicated uni stream per batch and finish it immediately after write so
+        // `stream.reset(0)` on a stalled batch can NEVER abort earlier unacked batches.
+        let Ok(mut stream) = conn.open_uni().await else {
+            fatal_close = true;
+            break;
+        };
+        let _ = stream.set_incremental(false);
+        let _ = stream.set_priority(PRIO_BACKFILL);
+        if stream.write_all(&[UNI_STREAM_BACKFILL]).await.is_err() {
+            fatal_close = true;
+            break;
         }
 
         st.pending_write_bytes += batch_wire_bytes;
@@ -4439,16 +4499,17 @@ async fn run_backfill_sender_loop(
                 )
                 .await
                 {
-                    Ok(Ok(())) => BackfillStreamWriteDone {
-                        stream: Some(stream),
-                        epoch,
-                        sent_records,
-                        unsent_frames: None,
-                        stalled: false,
-                        fatal_err: false,
-                    },
+                    Ok(Ok(())) => {
+                        let _ = stream.finish();
+                        BackfillStreamWriteDone {
+                            epoch,
+                            sent_records,
+                            unsent_frames: None,
+                            stalled: false,
+                            fatal_err: false,
+                        }
+                    }
                     Ok(Err(_)) => BackfillStreamWriteDone {
-                        stream: None,
                         epoch,
                         sent_records,
                         unsent_frames: None,
@@ -4458,7 +4519,6 @@ async fn run_backfill_sender_loop(
                     Err(_) => {
                         let _ = stream.reset(0u32.into());
                         BackfillStreamWriteDone {
-                            stream: None,
                             epoch,
                             sent_records,
                             unsent_frames: Some(frames),
@@ -4468,8 +4528,8 @@ async fn run_backfill_sender_loop(
                     }
                 }
             } else if stream.write_all_chunks(&mut chunks).await.is_ok() {
+                let _ = stream.finish();
                 BackfillStreamWriteDone {
-                    stream: Some(stream),
                     epoch,
                     sent_records,
                     unsent_frames: None,
@@ -4478,7 +4538,6 @@ async fn run_backfill_sender_loop(
                 }
             } else {
                 BackfillStreamWriteDone {
-                    stream: None,
                     epoch,
                     sent_records,
                     unsent_frames: None,
@@ -4490,8 +4549,9 @@ async fn run_backfill_sender_loop(
     }
 
     active_writes.abort_all();
-    for mut s in st.idle_streams {
-        let _ = s.finish();
+    if fatal_close && !shutdown.is_cancelled() {
+        conn.close(2u32.into(), b"backfill_sender_fatal");
+        shutdown.cancel();
     }
 }
 

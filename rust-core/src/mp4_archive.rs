@@ -19,6 +19,9 @@ use crate::protocol::{
 };
 
 const MP4_MUX_BUF_WRITER_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on any single MP4 `stts` frame duration (1 second) so mid-recording clock-sync
+/// jumps never freeze playback or corrupt track duration.
+const MAX_MP4_FRAME_DURATION_US: i64 = 1_000_000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ArchiveSampleMeta {
@@ -95,7 +98,7 @@ where
         .map_err(|e| format!("create tmp mp4 '{}': {e}", tmp_path.display()))?;
     let mut writer = BufWriter::with_capacity(MP4_MUX_BUF_WRITER_BYTES, raw_file);
 
-    let reserved_moov_box_size = estimate_maximum_moov_box_size(&[metas.len()]) + 256;
+    let reserved_moov_box_size = estimate_maximum_moov_box_size(&[metas.len()]) + 2048;
     let options = Mp4FileMuxerOptions {
         reserved_moov_box_size,
         ..Default::default()
@@ -165,7 +168,14 @@ where
         }
     }
 
-    let sample_entry = build_hevc_sample_entry(spec, &collected_ps);
+    if collected_ps.sps.is_empty() || collected_ps.pps.is_empty() {
+        return Err(
+            "cannot archive MP4: track is missing required HEVC SPS/PPS parameter sets".to_string(),
+        );
+    }
+
+    let mut active_ps = collected_ps;
+    let initial_sample_entry = build_hevc_sample_entry(spec, &active_ps);
 
     let timescale = NonZeroU32::new(1_000_000).expect("non-zero");
     let default_duration_us: u32 = if spec.nominal_fps > 0 {
@@ -181,12 +191,36 @@ where
         }
         let shared = read_annexb(idx, &mut scratch_cold_annexb)?;
         let annexb_slice = shared.as_deref().unwrap_or(&scratch_cold_annexb);
-        annexb_to_hvc1_sample_no_ps_into(annexb_slice, &mut scratch_hvc1);
+        let sample_entry = if (s.flags & FLAG_KEYFRAME) != 0 {
+            let ps = annexb_to_hvc1_sample_into(annexb_slice, &mut scratch_hvc1);
+            if idx == 0 {
+                Some(initial_sample_entry.clone())
+            } else if !ps.sps.is_empty()
+                && !ps.pps.is_empty()
+                && (ps.sps != active_ps.sps || ps.pps != active_ps.pps)
+            {
+                if !ps.vps.is_empty() {
+                    active_ps.vps = ps.vps;
+                }
+                active_ps.sps = ps.sps;
+                active_ps.pps = ps.pps;
+                Some(build_hevc_sample_entry(spec, &active_ps))
+            } else {
+                None
+            }
+        } else {
+            annexb_to_hvc1_sample_no_ps_into(annexb_slice, &mut scratch_hvc1);
+            if idx == 0 {
+                Some(initial_sample_entry.clone())
+            } else {
+                None
+            }
+        };
         let duration = if idx + 1 < metas.len() {
             let delta = metas[idx + 1]
                 .capture_utc_us
                 .saturating_sub(s.capture_utc_us);
-            if delta > 0 && delta <= u32::MAX as i64 {
+            if delta > 0 && delta <= MAX_MP4_FRAME_DURATION_US {
                 delta as u32
             } else {
                 default_duration_us
@@ -203,11 +237,7 @@ where
 
         let mux_sample = MuxSample {
             track_kind: TrackKind::Video,
-            sample_entry: if idx == 0 {
-                Some(sample_entry.clone())
-            } else {
-                None
-            },
+            sample_entry,
             keyframe: (s.flags & FLAG_KEYFRAME) != 0,
             timescale,
             duration,
@@ -504,6 +534,97 @@ mod tests {
         assert_eq!(
             colr.payload,
             vec![b'n', b'c', b'l', b'x', 0, 6, 0, 6, 0, 6, 0x80]
+        );
+    }
+
+    #[test]
+    fn mp4_archive_rejects_missing_sps_pps_strips_inband_ps_and_clamps_clock_jumps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = TrackSpec {
+            width: 1920,
+            height: 1080,
+            nominal_fps: 60,
+            rotation_90: Rotation90::Deg0,
+            mirror_h: false,
+            color_spec: crate::protocol::ColorSpec::default(),
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1. Missing SPS/PPS must fail cleanly instead of producing an unplayable empty-hvcC MP4.
+        let no_ps_frames = [Bytes::from_static(&[0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB])];
+        let metas_no_ps = vec![ArchiveSampleMeta {
+            frame_id: 0,
+            flags: FLAG_KEYFRAME,
+            capture_utc_us: 1_000_000,
+        }];
+        let err = write_faststart_mp4_streaming_to_tmp(
+            &dir.path().join("no_ps.mp4.tmp"),
+            &dir.path().join("no_ps.mp4"),
+            spec,
+            &metas_no_ps,
+            |i, _| Ok(Some(no_ps_frames[i].clone())),
+            |_| {},
+            &cancel,
+        )
+        .err()
+        .expect("missing SPS/PPS must return Err");
+        assert!(err.contains("SPS/PPS"), "unexpected error: {err}");
+
+        // 2. Valid SPS/PPS + huge 30-minute clock jump clamps stts duration and strips PS from hvc1 samples.
+        let idr_with_ps = Bytes::from_static(&[
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, // VPS
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x22, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+            0x03, 0x00, 0x00, 0x03, 0x00, 120, 0xa0, 0x20, 0x81, 0x05, 0x96, 0x56, 0x59, 0x24,
+            0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04, // SPS
+            0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72, // PPS
+            0, 0, 0, 1, 0x26, 0x01, 0xDE, 0xAD, // IDR slice
+        ]);
+        let p_frame = Bytes::from_static(&[0, 0, 0, 1, 0x02, 0x01, 0xBE, 0xEF]);
+        let mut hvc1_sample = Vec::new();
+        let extracted = annexb_to_hvc1_sample_into(&idr_with_ps, &mut hvc1_sample);
+        assert_eq!(extracted.sps.len(), 1);
+        assert_eq!(extracted.pps.len(), 1);
+        // Only the 4B IDR slice (+ 4B length prefix) remains in hvc1 sample bytes.
+        assert_eq!(hvc1_sample, vec![0, 0, 0, 4, 0x26, 0x01, 0xDE, 0xAD]);
+
+        let frames = [idr_with_ps, p_frame];
+        let metas_jump = vec![
+            ArchiveSampleMeta {
+                frame_id: 0,
+                flags: FLAG_KEYFRAME,
+                capture_utc_us: 1_000_000,
+            },
+            ArchiveSampleMeta {
+                frame_id: 1,
+                flags: 0,
+                // +30 minutes jump (must clamp to default_duration_us = 16_666us, NOT 1_800_000_000us)
+                capture_utc_us: 1_801_000_000,
+            },
+        ];
+        let tmp_p = dir.path().join("jump.mp4.tmp");
+        let out_p = dir.path().join("jump.mp4");
+        write_faststart_mp4_streaming_to_tmp(
+            &tmp_p,
+            &out_p,
+            spec,
+            &metas_jump,
+            |i, _| Ok(Some(frames[i].clone())),
+            |_| {},
+            &cancel,
+        )
+        .expect("mux with clock jump");
+        let raw_mp4 = std::fs::read(&tmp_p).expect("read tmp mp4");
+        let mut demux = shiguredo_mp4::demux::Mp4FileDemuxer::new();
+        demux.handle_input(shiguredo_mp4::demux::Input {
+            position: 0,
+            data: &raw_mp4,
+        });
+        let tracks = demux.tracks().expect("demux tracks");
+        assert_eq!(tracks.len(), 1);
+        assert!(
+            tracks[0].duration <= 100_000,
+            "clamped 2-frame duration must stay ~33ms, got {}us",
+            tracks[0].duration
         );
     }
 }

@@ -288,7 +288,13 @@ pub fn resolve_relay_map(
             if custom_urls.is_empty() {
                 return Err("custom iroh_relay_mode requires at least one URL".to_string());
             }
-            let default_url = default_iroh_relay_url();
+            let default_url_parsed = {
+                let raw_default = default_iroh_relay_url();
+                let trimmed = raw_default.trim();
+                (!trimmed.is_empty())
+                    .then(|| RelayUrl::from_str(trimmed).ok())
+                    .flatten()
+            };
             let default_tok = default_relay_token();
             let mut configs = Vec::with_capacity(custom_urls.len());
             for raw in custom_urls {
@@ -298,13 +304,11 @@ pub fn resolve_relay_map(
                 }
                 let url = RelayUrl::from_str(trimmed)
                     .map_err(|e| format!("invalid custom iroh relay URL '{raw}': {e}"))?;
+                let matches_default = default_url_parsed.as_ref() == Some(&url);
                 let mut cfg = RelayConfig::from(url);
                 if let Some(ref tok) = resolved_token {
                     cfg = cfg.with_auth_token(tok.clone());
-                } else if !default_url.is_empty()
-                    && trimmed == default_url
-                    && !default_tok.is_empty()
-                {
+                } else if matches_default && !default_tok.is_empty() {
                     cfg = cfg.with_auth_token(default_tok.clone());
                 }
                 configs.push(cfg);
@@ -779,6 +783,21 @@ mod tests {
                 .expect("unconfigured default relay mode must succeed with empty map");
             assert!(map.is_empty());
         }
+    }
+
+    #[test]
+    fn resolve_relay_map_custom_matches_normalized_default_url() {
+        let def_url = default_iroh_relay_url();
+        let def_tok = default_relay_token();
+        if def_url.is_empty() || def_tok.is_empty() {
+            return;
+        }
+        let with_slash = format!("{}/", def_url.trim_end_matches('/'));
+        let map = resolve_relay_map(IrohRelayMode::Custom, &[with_slash], None)
+            .expect("custom default URL with trailing slash must resolve");
+        let parsed = RelayUrl::from_str(&def_url).expect("parse default URL");
+        let cfg = map.get(&parsed).expect("normalized default URL present");
+        assert_eq!(cfg.auth_token.as_deref(), Some(def_tok.as_str()));
     }
 
     #[test]

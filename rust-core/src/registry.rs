@@ -8,7 +8,8 @@ use crate::crypto::{constant_time_eq, random_bytes};
 use crate::protocol::normalize_device_code;
 use crate::transport_iroh::{
     LUMAUDP2_MAGIC, canonical_socket_addr, compute_lumaudp2_token_proof,
-    compute_lumaudp2_token_proof_with_key, derive_lumaudp2_token_key,
+    compute_lumaudp2_token_proof_with_key, decode_lumaudp2_reg_challenge_with_key,
+    derive_lumaudp2_token_key,
 };
 
 pub const LUMAUDP2_MSG_ID_ACQUIRE_REQ: u8 = 0x05;
@@ -16,7 +17,7 @@ pub const LUMAUDP2_MSG_ID_ACQUIRE_ACK: u8 = 0x06;
 pub const LUMAUDP2_MSG_ID_RESOLVE_REQ: u8 = 0x07;
 pub const LUMAUDP2_MSG_ID_RESOLVE_ACK: u8 = 0x08;
 
-pub const LUMAUDP2_ID_ACQUIRE_REQ_LEN: usize = 122;
+pub const LUMAUDP2_ID_ACQUIRE_REQ_LEN: usize = 130;
 pub const LUMAUDP2_ID_ACQUIRE_ACK_LEN: usize = 71;
 pub const LUMAUDP2_ID_RESOLVE_REQ_LEN: usize = 38;
 pub const LUMAUDP2_ID_RESOLVE_ACK_LEN: usize = 71;
@@ -49,6 +50,7 @@ pub fn random_registry_req_id() -> Result<u64, String> {
 pub struct IdAcquireReq {
     pub client_pubkey: EndpointId,
     pub req_id: u64,
+    pub cookie: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,12 +75,13 @@ pub struct IdResolveAck {
     pub endpoint_id: Option<EndpointId>,
 }
 
-/// Encodes a 122-byte `0x05 IdAcquireReq` packet:
-/// `[0] 0x4C | [1] 0x05 | [2..34] pubkey | [34..42] req_id
-///  | [42..58] token_proof(16B over 0..42) | [58..122] ed25519_sig(64B over 0..58)`.
+/// Encodes a 130-byte `0x05 IdAcquireReq` packet (symmetric with `0x01 RegReq`):
+/// `[0] 0x4C | [1] 0x05 | [2..34] pubkey | [34..42] req_id | [42..50] cookie
+///  | [50..66] token_proof(16B over 0..50) | [66..130] ed25519_sig(64B over 0..66)`.
 pub fn encode_id_acquire_req(
     secret_key: &SecretKey,
     req_id: u64,
+    cookie: u64,
     relay_token: &str,
 ) -> [u8; LUMAUDP2_ID_ACQUIRE_REQ_LEN] {
     let mut pkt = [0u8; LUMAUDP2_ID_ACQUIRE_REQ_LEN];
@@ -86,44 +89,63 @@ pub fn encode_id_acquire_req(
     pkt[1] = LUMAUDP2_MSG_ID_ACQUIRE_REQ;
     pkt[2..34].copy_from_slice(secret_key.public().as_bytes());
     pkt[34..42].copy_from_slice(&req_id.to_le_bytes());
-    let proof = compute_lumaudp2_token_proof(relay_token, &pkt[0..42]);
-    pkt[42..58].copy_from_slice(&proof);
-    let sig = secret_key.sign(&pkt[0..58]);
-    pkt[58..122].copy_from_slice(&sig.to_bytes());
+    pkt[42..50].copy_from_slice(&cookie.to_le_bytes());
+    let proof = compute_lumaudp2_token_proof(relay_token, &pkt[0..50]);
+    pkt[50..66].copy_from_slice(&proof);
+    let sig = secret_key.sign(&pkt[0..66]);
+    pkt[66..130].copy_from_slice(&sig.to_bytes());
     pkt
 }
 
-/// Decodes and verifies a 122-byte `0x05 IdAcquireReq` packet using a pre-derived BLAKE3 key.
-/// Verifies `token_proof` in constant time BEFORE Ed25519 signature verification.
-pub fn decode_id_acquire_req_with_key(
+/// Validates framing, constant-time `token_proof`, and non-zero `req_id` on a 130-byte
+/// `0x05 IdAcquireReq` BEFORE cookie check or Ed25519 signature verification.
+pub fn parse_id_acquire_req_prefix(
     pkt: &[u8],
     derived_key: &[u8; 32],
-) -> Result<IdAcquireReq, String> {
+) -> Result<([u8; 32], u64, u64), String> {
     if pkt.len() != LUMAUDP2_ID_ACQUIRE_REQ_LEN
         || pkt[0] != LUMAUDP2_MAGIC
         || pkt[1] != LUMAUDP2_MSG_ID_ACQUIRE_REQ
     {
         return Err("invalid IdAcquireReq framing".to_string());
     }
-    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..42]);
-    if !constant_time_eq(&expected_proof, &pkt[42..58]) {
+    let expected_proof = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..50]);
+    if !constant_time_eq(&expected_proof, &pkt[50..66]) {
         return Err("IdAcquireReq token_proof invalid".to_string());
     }
     let pk_bytes: [u8; 32] = pkt[2..34].try_into().expect("32B");
-    let client_pubkey =
-        EndpointId::from_bytes(&pk_bytes).map_err(|e| format!("invalid client pubkey: {e}"))?;
     let req_id = u64::from_le_bytes(pkt[34..42].try_into().expect("8B"));
     if req_id == 0 {
         return Err("IdAcquireReq req_id must be non-zero".to_string());
     }
-    let sig_bytes: [u8; 64] = pkt[58..122].try_into().expect("64B");
+    let cookie = u64::from_le_bytes(pkt[42..50].try_into().expect("8B"));
+    Ok((pk_bytes, req_id, cookie))
+}
+
+/// Verifies the Ed25519 signature of a pre-validated 130-byte `0x05 IdAcquireReq` packet.
+pub fn verify_id_acquire_req_sig(pkt: &[u8], pk_bytes: &[u8; 32]) -> Result<EndpointId, String> {
+    let client_pubkey =
+        EndpointId::from_bytes(pk_bytes).map_err(|e| format!("invalid client pubkey: {e}"))?;
+    let sig_bytes: [u8; 64] = pkt[66..130].try_into().expect("64B");
     let sig = Signature::from_bytes(&sig_bytes);
     client_pubkey
-        .verify(&pkt[0..58], &sig)
+        .verify(&pkt[0..66], &sig)
         .map_err(|e| format!("IdAcquireReq signature invalid: {e}"))?;
+    Ok(client_pubkey)
+}
+
+/// Decodes and verifies a 130-byte `0x05 IdAcquireReq` packet using a pre-derived BLAKE3 key.
+/// Verifies `token_proof` in constant time BEFORE Ed25519 signature verification.
+pub fn decode_id_acquire_req_with_key(
+    pkt: &[u8],
+    derived_key: &[u8; 32],
+) -> Result<IdAcquireReq, String> {
+    let (pk_bytes, req_id, cookie) = parse_id_acquire_req_prefix(pkt, derived_key)?;
+    let client_pubkey = verify_id_acquire_req_sig(pkt, &pk_bytes)?;
     Ok(IdAcquireReq {
         client_pubkey,
         req_id,
+        cookie,
     })
 }
 
@@ -342,6 +364,7 @@ where
 }
 
 /// Requests (or retrieves idempotently) this device's 12-digit numeric device code from `luma-relay` (`:39411`).
+/// Completes the stateless `0x09 RegChallenge` source-IP verification before allocation.
 pub async fn acquire_device_code_udp(
     secret_key: &SecretKey,
     relay_addr: SocketAddr,
@@ -350,33 +373,67 @@ pub async fn acquire_device_code_udp(
 ) -> Result<String, String> {
     let expected_pub = secret_key.public();
     let derived_key = derive_lumaudp2_token_key(relay_token);
-    // Reuse the same CSPRNG req_id across retries so delayed ACKs from earlier attempts are accepted.
-    let req_id = random_registry_req_id()?;
-    let pkt = encode_id_acquire_req(secret_key, req_id, relay_token);
+    let (sock, target) = bind_ephemeral_rpc_socket(relay_addr, loopback_only).await?;
+    let mut buf = [0u8; 160];
+    let mut cookie = 0u64;
+    let mut req_id = random_registry_req_id()?;
+    let mut pkt = encode_id_acquire_req(secret_key, req_id, cookie, relay_token);
 
-    registry_udp_rpc(
-        relay_addr,
-        loopback_only,
-        &pkt,
-        "IdAcquire",
-        |target| format!("向设备码服务器 {target} 请求 12 位设备码超时"),
-        |raw| {
-            let ack = decode_id_acquire_ack_with_key(raw, &derived_key)?;
-            if ack.echo_req_id != req_id || ack.client_pubkey != expected_pub {
-                return None;
+    for _attempt in 0..RPC_ATTEMPTS {
+        sock.send_to(&pkt, target)
+            .await
+            .map_err(|e| format!("send IdAcquireReq to {target}: {e}"))?;
+
+        let mut deadline = tokio::time::Instant::now() + RPC_ATTEMPT_TIMEOUT;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
             }
-            Some(match ack.status {
-                REGISTRY_STATUS_OK => {
-                    let code_str = std::str::from_utf8(&ack.device_code)
-                        .map_err(|_| "registry returned non-UTF8 device code".to_string());
-                    code_str.and_then(normalize_device_code)
+            match tokio::time::timeout(deadline - now, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, from))) => {
+                    if canonical_socket_addr(from) != target {
+                        continue;
+                    }
+                    let raw = &buf[..n];
+                    if let Some((fresh_cookie, echo_req_id)) =
+                        decode_lumaudp2_reg_challenge_with_key(raw, &derived_key)
+                        && fresh_cookie != 0
+                        && echo_req_id == req_id
+                        && fresh_cookie != cookie
+                    {
+                        cookie = fresh_cookie;
+                        req_id = random_registry_req_id()?;
+                        pkt = encode_id_acquire_req(secret_key, req_id, cookie, relay_token);
+                        sock.send_to(&pkt, target)
+                            .await
+                            .map_err(|e| format!("send IdAcquireReq(cookie) to {target}: {e}"))?;
+                        deadline = tokio::time::Instant::now() + RPC_ATTEMPT_TIMEOUT;
+                        continue;
+                    }
+                    if let Some(ack) = decode_id_acquire_ack_with_key(raw, &derived_key)
+                        && ack.echo_req_id == req_id
+                        && ack.client_pubkey == expected_pub
+                    {
+                        return match ack.status {
+                            REGISTRY_STATUS_OK => {
+                                let code_str = std::str::from_utf8(&ack.device_code).map_err(|_| {
+                                    "registry returned non-UTF8 device code".to_string()
+                                });
+                                code_str.and_then(normalize_device_code)
+                            }
+                            REGISTRY_STATUS_FULL => Err("设备码服务器注册容量已满".to_string()),
+                            other => Err(format!("设备码服务器返回异常状态 ({other})")),
+                        };
+                    }
                 }
-                REGISTRY_STATUS_FULL => Err("设备码服务器注册容量已满".to_string()),
-                other => Err(format!("设备码服务器返回异常状态 ({other})")),
-            })
-        },
-    )
-    .await
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Ok(Err(e)) => return Err(format!("recv IdAcquireAck from {target}: {e}")),
+                Err(_) => break,
+            }
+        }
+    }
+    Err(format!("向设备码服务器 {target} 请求 12 位设备码超时"))
 }
 
 /// Resolves a 12-digit numeric device code into its Ed25519 `iroh::EndpointId` via `luma-relay` (`:39411`).
@@ -436,13 +493,16 @@ mod host_registry {
     use super::{
         LUMAUDP2_MSG_ID_ACQUIRE_REQ, LUMAUDP2_MSG_ID_RESOLVE_REQ, MAX_REGISTERED_DEVICES,
         REGISTRY_STATUS_FULL, REGISTRY_STATUS_INTERNAL_ERR, REGISTRY_STATUS_INVALID_CODE,
-        REGISTRY_STATUS_NOT_FOUND, REGISTRY_STATUS_OK, decode_id_acquire_req_with_key,
-        decode_id_resolve_req_with_key, encode_id_acquire_ack_with_key,
-        encode_id_resolve_ack_with_key, is_valid_device_code_bytes,
+        REGISTRY_STATUS_NOT_FOUND, REGISTRY_STATUS_OK, decode_id_resolve_req_with_key,
+        encode_id_acquire_ack_with_key, encode_id_resolve_ack_with_key, is_valid_device_code_bytes,
+        parse_id_acquire_req_prefix, verify_id_acquire_req_sig,
     };
     use crate::crypto::random_bytes;
     use crate::protocol::{encode_endpoint_id, normalize_device_code, parse_endpoint_id};
-    use crate::transport_iroh::{LUMAUDP2_MAGIC, derive_lumaudp2_token_key};
+    use crate::transport_iroh::{
+        LUMAUDP2_MAGIC, canonical_socket_addr, compute_lumaudp2_token_proof_with_key,
+        derive_lumaudp2_token_key, encode_lumaudp2_reg_challenge_with_key,
+    };
 
     const DEVICE_REGISTRY_SCHEMA_VERSION: u32 = 1;
     const CODE_SPAN: u64 = 900_000_000_000;
@@ -466,15 +526,34 @@ mod host_registry {
     /// Authoritative in-memory bidirectional `EndpointId <-> 12-digit code` registry backed by a
     /// lightweight JSON file (`state/device_registry.json`). Zero disk writes on repeat `acquire`
     /// or `resolve` lookups; serializes a fresh JSON snapshot only when allocating a brand-new device.
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     pub struct DeviceRegistry {
         by_pubkey: HashMap<[u8; 32], [u8; 12]>,
         by_code: HashMap<[u8; 12], [u8; 32]>,
+        max_devices: usize,
+    }
+
+    impl Default for DeviceRegistry {
+        fn default() -> Self {
+            Self {
+                by_pubkey: HashMap::new(),
+                by_code: HashMap::new(),
+                max_devices: MAX_REGISTERED_DEVICES,
+            }
+        }
     }
 
     impl DeviceRegistry {
         pub fn in_memory() -> Self {
             Self::default()
+        }
+
+        #[cfg(test)]
+        pub fn in_memory_with_max(max_devices: usize) -> Self {
+            Self {
+                max_devices,
+                ..Self::default()
+            }
         }
 
         /// Loads `path` if present, or initializes an empty registry when `path` does not exist.
@@ -547,7 +626,7 @@ mod host_registry {
             if let Some(&existing) = self.by_pubkey.get(&pk) {
                 return Ok((existing, false));
             }
-            if self.by_pubkey.len() >= MAX_REGISTERED_DEVICES {
+            if self.by_pubkey.len() >= self.max_devices {
                 return Err(REGISTRY_STATUS_FULL);
             }
             let code = self.generate_unique_code()?;
@@ -644,6 +723,7 @@ mod host_registry {
                 .local_addr()
                 .map_err(|e| format!("LoopbackRegistryServer local_addr: {e}"))?;
             let derived_key = derive_lumaudp2_token_key(expected_token);
+            let cookie_secret = random_bytes::<32>().unwrap_or([0x5Au8; 32]);
             let cancel = CancellationToken::new();
             let cancel_bg = cancel.clone();
             let task = tokio::spawn(async move {
@@ -659,24 +739,63 @@ mod host_registry {
                             }
                             match buf[1] {
                                 LUMAUDP2_MSG_ID_ACQUIRE_REQ => {
-                                    if let Ok(req) = decode_id_acquire_req_with_key(&buf[..n], &derived_key) {
-                                        let ack = match reg.acquire_existing_or_allocate(req.client_pubkey) {
-                                            Ok((code, _)) => encode_id_acquire_ack_with_key(
-                                                REGISTRY_STATUS_OK,
-                                                req.req_id,
-                                                &req.client_pubkey,
-                                                &code,
-                                                &derived_key,
-                                            ),
-                                            Err(status) => encode_id_acquire_ack_with_key(
-                                                status,
-                                                req.req_id,
-                                                &req.client_pubkey,
-                                                &[0u8; 12],
-                                                &derived_key,
-                                            ),
+                                    if let Ok((raw_pk, req_id, cookie)) =
+                                        parse_id_acquire_req_prefix(&buf[..n], &derived_key)
+                                    {
+                                        let canon = canonical_socket_addr(from);
+                                        let mut cbuf = [0u8; 50];
+                                        cbuf[0..32].copy_from_slice(&raw_pk);
+                                        let clen = match canon {
+                                            SocketAddr::V4(v4) => {
+                                                cbuf[32] = 4;
+                                                cbuf[33..37].copy_from_slice(&v4.ip().octets());
+                                                cbuf[37..39].copy_from_slice(&v4.port().to_le_bytes());
+                                                39
+                                            }
+                                            SocketAddr::V6(v6) => {
+                                                cbuf[32] = 6;
+                                                cbuf[33..49].copy_from_slice(&v6.ip().octets());
+                                                cbuf[49] = (v6.port() & 0xFF) as u8;
+                                                50
+                                            }
                                         };
-                                        let _ = sock.send_to(&ack, from).await;
+                                        let mac = compute_lumaudp2_token_proof_with_key(
+                                            &cookie_secret,
+                                            &cbuf[..clen],
+                                        );
+                                        let expected_cookie =
+                                            u64::from_le_bytes(mac[..8].try_into().expect("8B"))
+                                                .max(1);
+                                        if cookie != expected_cookie {
+                                            let chall = encode_lumaudp2_reg_challenge_with_key(
+                                                expected_cookie,
+                                                req_id,
+                                                &derived_key,
+                                            );
+                                            let _ = sock.send_to(&chall, from).await;
+                                            continue;
+                                        }
+                                        if let Ok(client_pubkey) =
+                                            verify_id_acquire_req_sig(&buf[..n], &raw_pk)
+                                        {
+                                            let ack = match reg.acquire_existing_or_allocate(client_pubkey) {
+                                                Ok((code, _)) => encode_id_acquire_ack_with_key(
+                                                    REGISTRY_STATUS_OK,
+                                                    req_id,
+                                                    &client_pubkey,
+                                                    &code,
+                                                    &derived_key,
+                                                ),
+                                                Err(status) => encode_id_acquire_ack_with_key(
+                                                    status,
+                                                    req_id,
+                                                    &client_pubkey,
+                                                    &[0u8; 12],
+                                                    &derived_key,
+                                                ),
+                                            };
+                                            let _ = sock.send_to(&ack, from).await;
+                                        }
                                     }
                                 }
                                 LUMAUDP2_MSG_ID_RESOLVE_REQ => {
@@ -756,11 +875,12 @@ mod tests {
         let key = derive_lumaudp2_token_key(token);
         let wrong_key = derive_lumaudp2_token_key("wrong-token");
 
-        let req_pkt = encode_id_acquire_req(&sk, 0x1234_5678_9ABC_DEF0, token);
+        let req_pkt = encode_id_acquire_req(&sk, 0x1234_5678_9ABC_DEF0, 0xCAFE_BABE, token);
         assert_eq!(req_pkt.len(), LUMAUDP2_ID_ACQUIRE_REQ_LEN);
         let decoded = decode_id_acquire_req_with_key(&req_pkt, &key).expect("valid acquire req");
         assert_eq!(decoded.client_pubkey, sk.public());
         assert_eq!(decoded.req_id, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(decoded.cookie, 0xCAFE_BABE);
         assert!(decode_id_acquire_req_with_key(&req_pkt, &wrong_key).is_err());
 
         let mut bad_sig = req_pkt;
@@ -866,9 +986,54 @@ mod tests {
         assert_eq!(reloaded.resolve_code(&code_a1), Some(sk_a.public()));
         assert_eq!(reloaded.resolve_code(&code_b), Some(sk_b.public()));
 
-        // Corrupted JSON must error instead of silently clobbering
+        // Corrupted JSON & malformed schema/entries must error instead of silently clobbering
         std::fs::write(&reg_path, b"{not valid json").expect("write corrupt");
         assert!(DeviceRegistry::load_or_create(&reg_path).is_err());
+
+        let ep_a = crate::protocol::encode_endpoint_id(&sk_a.public());
+        let ep_b = crate::protocol::encode_endpoint_id(&sk_b.public());
+        // Wrong schema_version
+        std::fs::write(&reg_path, r#"{"schema_version":99,"entries":[]}"#).unwrap();
+        assert!(DeviceRegistry::load_or_create(&reg_path).is_err());
+        // Invalid device_code (leading zero)
+        std::fs::write(
+            &reg_path,
+            format!(
+                r#"{{"schema_version":1,"entries":[{{"device_code":"012345678901","endpoint_id":"{ep_a}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(DeviceRegistry::load_or_create(&reg_path).is_err());
+        // Duplicate device_code
+        std::fs::write(
+            &reg_path,
+            format!(
+                r#"{{"schema_version":1,"entries":[{{"device_code":"111111111111","endpoint_id":"{ep_a}"}},{{"device_code":"111111111111","endpoint_id":"{ep_b}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(DeviceRegistry::load_or_create(&reg_path).is_err());
+        // Duplicate endpoint_id
+        std::fs::write(
+            &reg_path,
+            format!(
+                r#"{{"schema_version":1,"entries":[{{"device_code":"111111111111","endpoint_id":"{ep_a}"}},{{"device_code":"222222222222","endpoint_id":"{ep_a}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(DeviceRegistry::load_or_create(&reg_path).is_err());
+
+        // Full-capacity rejection returns REGISTRY_STATUS_FULL while existing keys remain idempotent
+        let mut capped = DeviceRegistry::in_memory_with_max(1);
+        let (c1, newly1) = capped.acquire_existing_or_allocate(sk_a.public()).unwrap();
+        assert!(newly1);
+        let (c1_again, newly1_again) = capped.acquire_existing_or_allocate(sk_a.public()).unwrap();
+        assert_eq!(c1, c1_again);
+        assert!(!newly1_again);
+        assert_eq!(
+            capped.acquire_existing_or_allocate(sk_b.public()),
+            Err(REGISTRY_STATUS_FULL)
+        );
 
         // End-to-end loopback UDP RPC
         let srv = LoopbackRegistryServer::spawn("loopback-tok")

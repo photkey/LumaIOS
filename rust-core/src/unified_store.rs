@@ -246,7 +246,7 @@ impl PagedFrameTable {
 struct TrackIndex {
     spec: TrackSpec,
     frames: PagedFrameTable,
-    utc_index: Vec<(i64, u32)>,
+    utc_index: BTreeSet<(i64, u32)>,
     contiguous_next_id: u32,
     expected_total_frames: Option<u32>,
     last_progress_mono_ms: u64,
@@ -265,7 +265,7 @@ impl TrackIndex {
         Self {
             spec,
             frames: PagedFrameTable::new(),
-            utc_index: Vec::with_capacity(4096),
+            utc_index: BTreeSet::new(),
             contiguous_next_id: 0,
             expected_total_frames: None,
             last_progress_mono_ms: Self::now_progress_mono_ms(),
@@ -277,12 +277,7 @@ impl TrackIndex {
 
     #[inline]
     fn insert_utc_index(&mut self, capture_utc_us: i64, frame_id: u32) {
-        let key = (capture_utc_us, frame_id);
-        if self.utc_index.last().is_none_or(|&last| key > last) {
-            self.utc_index.push(key);
-        } else if let Err(pos) = self.utc_index.binary_search(&key) {
-            self.utc_index.insert(pos, key);
-        }
+        self.utc_index.insert((capture_utc_us, frame_id));
     }
 
     fn update_spec(
@@ -408,9 +403,10 @@ impl ReadFramePlan {
 }
 
 struct DeviceTrack {
-    /// Serializes positional tempfile batch writes & archive commits for this camera without
-    /// holding any global store lock or `index` lock during OS file I/O.
-    write_lock: Mutex<()>,
+    /// Serializes positional tempfile batch writes & archive commits for this camera while holding
+    /// a reusable spill cluster buffer (zero per-spill 64 MiB heap allocation) without holding any
+    /// global store lock or `index` lock during OS file I/O.
+    write_lock: Mutex<Vec<u8>>,
     temp_file: RwLock<Option<Arc<File>>>,
     temp_file_len: AtomicU64,
     index: RwLock<TrackIndex>,
@@ -419,7 +415,7 @@ struct DeviceTrack {
 impl DeviceTrack {
     fn new(spec: TrackSpec) -> Self {
         Self {
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(Vec::new()),
             temp_file: RwLock::new(None),
             temp_file_len: AtomicU64::new(0),
             index: RwLock::new(TrackIndex::new(spec)),
@@ -474,8 +470,13 @@ impl DeviceTrack {
     }
 
     /// Evicts oldest `InMemory` frames down to `target_bytes` in a single clustered positional
-    /// `write_all_at` syscall while caller holds `self.write_lock` and `self.index` is UNLOCKED.
-    fn spill_in_memory_to(&self, target_bytes: usize) -> Result<usize, String> {
+    /// `write_all_at` syscall while caller holds `self.write_lock` (passing its reusable
+    /// `cluster_buf`) and `self.index` is UNLOCKED.
+    fn spill_in_memory_to(
+        &self,
+        target_bytes: usize,
+        cluster_buf: &mut Vec<u8>,
+    ) -> Result<usize, String> {
         let (to_spill, total_batch_bytes): (Vec<(u32, Bytes)>, usize) = {
             let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
             if idx.in_memory_bytes <= target_bytes {
@@ -512,7 +513,10 @@ impl DeviceTrack {
                 .map_err(|e| format!("tempfile write at {base_offset}: {e}"))?;
             committed.push((*fid, base_offset, bytes.len()));
         } else {
-            let mut cluster_buf = Vec::with_capacity(total_batch_bytes);
+            cluster_buf.clear();
+            if cluster_buf.capacity() < total_batch_bytes {
+                cluster_buf.reserve(total_batch_bytes - cluster_buf.len());
+            }
             let mut rel_off = 0u64;
             for (fid, bytes) in &to_spill {
                 let len = bytes.len();
@@ -520,8 +524,9 @@ impl DeviceTrack {
                 committed.push((*fid, base_offset + rel_off, len));
                 rel_off += len as u64;
             }
-            write_all_at(&tf, base_offset, &cluster_buf)
+            write_all_at(&tf, base_offset, cluster_buf)
                 .map_err(|e| format!("tempfile batch write at {base_offset}: {e}"))?;
+            cluster_buf.clear();
         }
         self.temp_file_len
             .store(base_offset + total_batch_bytes as u64, Ordering::Release);
@@ -790,7 +795,7 @@ impl UnifiedSessionStore {
                 break;
             };
             {
-                let _guard = victim.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cluster_buf = victim.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let cur_mem = victim
                     .index
                     .read()
@@ -804,7 +809,8 @@ impl UnifiedSessionStore {
                     let cluster = (self.global_hot_ram_limit / 64)
                         .min(HOST_TEMPFILE_SPILL_CLUSTER_BYTES)
                         .max(deficit);
-                    let freed = victim.spill_in_memory_to(cur_mem.saturating_sub(cluster))?;
+                    let freed = victim
+                        .spill_in_memory_to(cur_mem.saturating_sub(cluster), &mut cluster_buf)?;
                     self.release_hot_bytes(freed);
                 }
             }
@@ -815,20 +821,12 @@ impl UnifiedSessionStore {
         Ok(self.try_reserve_hot_bytes(needed))
     }
 
-    /// Zero-disk, sub-microsecond fast path publishing `frame` directly into the shared `8 GiB`
-    /// in-memory session pool whenever global RAM headroom permits (no rigid `1/N` per-camera cap).
-    /// Returns `None` without mutating state if cold-frame tempfile spilling is required.
-    pub fn try_append_frame_in_memory_fast(
+    fn try_append_track_in_memory_fast(
         &self,
-        frame: IngestFrame<'_>,
+        track: &DeviceTrack,
+        frame: &IngestFrame<'_>,
         spec: Option<TrackSpec>,
     ) -> Option<(FrameMeta, bool, TrackDrainProgress)> {
-        let track = if let Some(s) = spec {
-            self.get_or_create_track(frame.device_id, s)
-        } else {
-            self.get_track(frame.device_id)?
-        };
-
         {
             let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = idx.frames.get(frame.frame_id) {
@@ -867,7 +865,7 @@ impl UnifiedSessionStore {
                 meta,
                 color_spec,
                 storage: FrameStorage::InMemory {
-                    bytes: frame.annexb_bytes,
+                    bytes: frame.annexb_bytes.clone(),
                 },
             },
         );
@@ -878,6 +876,22 @@ impl UnifiedSessionStore {
         drop(idx);
         self.notify_progress();
         Some((meta, true, progress))
+    }
+
+    /// Zero-disk, sub-microsecond fast path publishing `frame` directly into the shared `8 GiB`
+    /// in-memory session pool whenever global RAM headroom permits (no rigid `1/N` per-camera cap).
+    /// Returns `None` without mutating state if cold-frame tempfile spilling is required.
+    pub fn try_append_frame_in_memory_fast(
+        &self,
+        frame: IngestFrame<'_>,
+        spec: Option<TrackSpec>,
+    ) -> Option<(FrameMeta, bool, TrackDrainProgress)> {
+        let track = if let Some(s) = spec {
+            self.get_or_create_track(frame.device_id, s)
+        } else {
+            self.get_track(frame.device_id)?
+        };
+        self.try_append_track_in_memory_fast(&track, &frame, spec)
     }
 
     pub fn append_frame(
@@ -904,17 +918,7 @@ impl UnifiedSessionStore {
                 .ok_or_else(|| format!("unknown device '{}' without TrackSpec", frame.device_id))?
         };
 
-        if let Some(fast) = self.try_append_frame_in_memory_fast(
-            IngestFrame {
-                device_id: frame.device_id,
-                frame_id: frame.frame_id,
-                gop_idr_frame_id: frame.gop_idr_frame_id,
-                capture_utc_us: frame.capture_utc_us,
-                flags: frame.flags,
-                annexb_bytes: frame.annexb_bytes.clone(),
-            },
-            spec,
-        ) {
+        if let Some(fast) = self.try_append_track_in_memory_fast(&track, &frame, spec) {
             return Ok(fast);
         }
 
@@ -1089,12 +1093,8 @@ impl UnifiedSessionStore {
     pub fn nearest_utc(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
-        if idx.utc_index.is_empty() {
-            return None;
-        }
-        let pos = idx.utc_index.partition_point(|&k| k < (utc_us, 0));
-        let before = pos.checked_sub(1).and_then(|i| idx.utc_index.get(i)).copied();
-        let after = idx.utc_index.get(pos).copied();
+        let before = idx.utc_index.range(..(utc_us, 0)).next_back().copied();
+        let after = idx.utc_index.range((utc_us, 0)..).next().copied();
         let candidate_id = match (before, after) {
             (None, Some((_, id_after))) => id_after,
             (Some((_, id_before)), None) => id_before,
@@ -1113,16 +1113,14 @@ impl UnifiedSessionStore {
     pub fn at_or_before(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
-        let pos = idx.utc_index.partition_point(|&k| k <= (utc_us, u32::MAX));
-        let &(_, id) = pos.checked_sub(1).and_then(|i| idx.utc_index.get(i))?;
+        let &(_, id) = idx.utc_index.range(..=(utc_us, u32::MAX)).next_back()?;
         idx.frames.get(id).map(|f| f.meta)
     }
 
     pub fn at_or_after(&self, device_id: &str, utc_us: i64) -> Option<FrameMeta> {
         let track = self.get_track(device_id)?;
         let idx = track.index.read().unwrap_or_else(|e| e.into_inner());
-        let pos = idx.utc_index.partition_point(|&k| k < (utc_us, 0));
-        let &(_, id) = idx.utc_index.get(pos)?;
+        let &(_, id) = idx.utc_index.range((utc_us, 0)..).next()?;
         idx.frames.get(id).map(|f| f.meta)
     }
 
@@ -1159,48 +1157,23 @@ impl UnifiedSessionStore {
         if idx.utc_index.is_empty() {
             return Vec::new();
         }
-        let lo = idx.utc_index.partition_point(|&(t, _)| t < start_utc_us);
-        let hi = idx.utc_index.partition_point(|&(t, _)| t <= end_utc_us);
-        if lo >= hi {
-            return Vec::new();
-        }
-        let slice = &idx.utc_index[lo..hi];
         let span = i128::from(end_utc_us) - i128::from(start_utc_us);
         let w_usize = width_px as usize;
         let w = width_px as i128;
 
-        if slice.len() > w_usize.saturating_mul(8) {
-            let mut out = Vec::with_capacity(w_usize);
-            let mut cur = 0usize;
-            for col in 0..w_usize {
-                if cur >= slice.len() {
-                    break;
-                }
-                let next = if col + 1 == w_usize {
-                    slice.len()
-                } else {
-                    let threshold = ((col + 1) as i128) * span;
-                    cur + slice[cur..].partition_point(|&(t, _)| {
-                        (i128::from(t) - i128::from(start_utc_us)) * w < threshold
-                    })
-                };
-                if next > cur {
-                    let frame_count = (next - cur).min(u16::MAX as usize) as u16;
-                    out.push(TimelineColumn {
-                        col: col as u16,
-                        frame_count,
-                    });
-                    cur = next;
-                }
-            }
-            return out;
-        }
-
         let mut counts = vec![0u16; w_usize];
-        for &(t, _) in slice {
+        let mut any = false;
+        for &(t, _) in idx
+            .utc_index
+            .range((start_utc_us, 0)..=(end_utc_us, u32::MAX))
+        {
             let rel = i128::from(t) - i128::from(start_utc_us);
             let col = ((rel * w) / span).clamp(0, w - 1) as usize;
             counts[col] = counts[col].saturating_add(1);
+            any = true;
+        }
+        if !any {
+            return Vec::new();
         }
 
         counts

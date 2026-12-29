@@ -36,7 +36,7 @@ pub const LUMAUDP2_REG_REQ_LEN: usize = 130;
 pub const LUMAUDP2_REG_ACK_LEN: usize = 26;
 pub const LUMAUDP2_REG_CHALLENGE_LEN: usize = 34;
 pub const LUMAUDP2_FWD_HDR_LEN: usize = 10;
-pub const LUMAUDP2_REBIND_LEN: usize = 2;
+pub const LUMAUDP2_REBIND_LEN: usize = 26;
 /// 8-byte magic prefix for authenticated 64-byte Wake-on-Relay knocks inside `0x03 FwdData`.
 /// First byte `0x00` violates RFC 9000 QUIC Fixed Bit (=1), so older clients silently drop it.
 pub const LUMAUDP2_WAKE_KNOCK_MAGIC: [u8; 8] = *b"\x00LUMAWK1";
@@ -729,12 +729,12 @@ pub fn encode_lumaudp2_reg_req(
     pkt
 }
 
-/// Decodes and verifies a 130-byte `0x01 RegReq` packet using a pre-derived BLAKE3 key.
-/// Enforces constant-time `token_proof` verification BEFORE Ed25519 verification for anti-DoS.
-pub fn decode_lumaudp2_reg_req_with_key(
+/// Validates framing, constant-time `token_proof`, and non-zero `req_id` on a 130-byte
+/// `0x01 RegReq` BEFORE expensive Ed25519 signature verification, returning `(raw_pk, req_id, cookie)`.
+pub fn parse_lumaudp2_reg_req_prefix(
     pkt: &[u8],
     derived_key: &[u8; 32],
-) -> Result<LumaUdp2RegReq, String> {
+) -> Result<([u8; 32], u64, u64), String> {
     if pkt.len() != LUMAUDP2_REG_REQ_LEN || pkt[0] != LUMAUDP2_MAGIC || pkt[1] != LUMAUDP2_MSG_REG_REQ
     {
         return Err("invalid LUMAUDP2 RegReq framing".to_string());
@@ -744,18 +744,34 @@ pub fn decode_lumaudp2_reg_req_with_key(
         return Err("RegReq token_proof invalid".to_string());
     }
     let pk_bytes: [u8; 32] = pkt[2..34].try_into().expect("32B");
-    let client_pubkey =
-        EndpointId::from_bytes(&pk_bytes).map_err(|e| format!("invalid client pubkey: {e}"))?;
     let req_id = u64::from_le_bytes(pkt[34..42].try_into().expect("8B"));
     if req_id == 0 {
         return Err("RegReq req_id must be non-zero".to_string());
     }
     let cookie = u64::from_le_bytes(pkt[42..50].try_into().expect("8B"));
+    Ok((pk_bytes, req_id, cookie))
+}
+
+/// Verifies the Ed25519 signature of a pre-validated 130-byte `0x01 RegReq` packet.
+pub fn verify_lumaudp2_reg_req_sig(pkt: &[u8], pk_bytes: &[u8; 32]) -> Result<EndpointId, String> {
+    let client_pubkey =
+        EndpointId::from_bytes(pk_bytes).map_err(|e| format!("invalid client pubkey: {e}"))?;
     let sig_bytes: [u8; 64] = pkt[66..130].try_into().expect("64B");
     let sig = Signature::from_bytes(&sig_bytes);
     client_pubkey
         .verify(&pkt[0..66], &sig)
         .map_err(|e| format!("RegReq signature invalid: {e}"))?;
+    Ok(client_pubkey)
+}
+
+/// Decodes and verifies a 130-byte `0x01 RegReq` packet using a pre-derived BLAKE3 key.
+/// Enforces constant-time `token_proof` verification BEFORE Ed25519 verification for anti-DoS.
+pub fn decode_lumaudp2_reg_req_with_key(
+    pkt: &[u8],
+    derived_key: &[u8; 32],
+) -> Result<LumaUdp2RegReq, String> {
+    let (pk_bytes, req_id, cookie) = parse_lumaudp2_reg_req_prefix(pkt, derived_key)?;
+    let client_pubkey = verify_lumaudp2_reg_req_sig(pkt, &pk_bytes)?;
     Ok(LumaUdp2RegReq {
         client_pubkey,
         req_id,
@@ -864,17 +880,48 @@ pub fn decode_lumaudp2_reg_challenge(pkt: &[u8], expected_token: &str) -> Option
     decode_lumaudp2_reg_challenge_with_key(pkt, &key)
 }
 
-/// Encodes the 2-byte server->client `0x04 Rebind` nudge prompting an immediate signed `RegReq`.
-#[inline]
-pub const fn encode_lumaudp2_rebind() -> [u8; LUMAUDP2_REBIND_LEN] {
-    [LUMAUDP2_MAGIC, LUMAUDP2_MSG_REBIND]
+/// Encodes an authenticated 26-byte server->client `0x04 Rebind` nudge:
+/// `[0] 0x4C | [1] 0x04 | [2..10] echo_dst_short_id(8B) | [10..26] rebind_mac(16B over 0..10)`.
+pub fn encode_lumaudp2_rebind_with_key(
+    dst_short_id: u64,
+    derived_key: &[u8; 32],
+) -> [u8; LUMAUDP2_REBIND_LEN] {
+    let mut pkt = [0u8; LUMAUDP2_REBIND_LEN];
+    pkt[0] = LUMAUDP2_MAGIC;
+    pkt[1] = LUMAUDP2_MSG_REBIND;
+    pkt[2..10].copy_from_slice(&dst_short_id.to_le_bytes());
+    let mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..10]);
+    pkt[10..26].copy_from_slice(&mac);
+    pkt
 }
 
-#[inline]
-pub fn is_lumaudp2_rebind(pkt: &[u8]) -> bool {
-    pkt.len() == LUMAUDP2_REBIND_LEN
-        && pkt[0] == LUMAUDP2_MAGIC
-        && pkt[1] == LUMAUDP2_MSG_REBIND
+pub fn encode_lumaudp2_rebind(
+    dst_short_id: u64,
+    relay_token: &str,
+) -> [u8; LUMAUDP2_REBIND_LEN] {
+    let key = derive_lumaudp2_token_key(relay_token);
+    encode_lumaudp2_rebind_with_key(dst_short_id, &key)
+}
+
+/// Validates and decodes an authenticated 26-byte `0x04 Rebind` nudge in constant time,
+/// returning the echoed `dst_short_id`.
+pub fn decode_lumaudp2_rebind_with_key(pkt: &[u8], derived_key: &[u8; 32]) -> Option<u64> {
+    if pkt.len() != LUMAUDP2_REBIND_LEN
+        || pkt[0] != LUMAUDP2_MAGIC
+        || pkt[1] != LUMAUDP2_MSG_REBIND
+    {
+        return None;
+    }
+    let expected_mac = compute_lumaudp2_token_proof_with_key(derived_key, &pkt[0..10]);
+    if !crate::crypto::constant_time_eq(&expected_mac, &pkt[10..26]) {
+        return None;
+    }
+    Some(u64::from_le_bytes(pkt[2..10].try_into().ok()?))
+}
+
+pub fn decode_lumaudp2_rebind(pkt: &[u8], expected_token: &str) -> Option<u64> {
+    let key = derive_lumaudp2_token_key(expected_token);
+    decode_lumaudp2_rebind_with_key(pkt, &key)
 }
 
 /// Encodes a 64-byte authenticated Wake-on-Relay payload carried inside `0x03 FwdData`:
@@ -999,7 +1046,8 @@ struct UdpRelayInner {
     relay_addr: RwLock<Option<SocketAddr>>,
     relay_token: RwLock<String>,
     derived_token_key: RwLock<[u8; 32]>,
-    socket: RwLock<Option<(Arc<tokio::net::UdpSocket>, bool)>>,
+    socket: RwLock<Option<(Arc<tokio::net::UdpSocket>, bool, u64)>>,
+    rebind_lock: Mutex<()>,
     recv_waker: AtomicWaker,
     local_addrs: Watchable<Vec<CustomAddr>>,
     cached_local_addrs: RwLock<Arc<[CustomAddr]>>,
@@ -1043,26 +1091,64 @@ impl UdpRelayInner {
         now_us.saturating_sub(last_ack) < UDP_RELAY_LEASE_US
     }
 
-    fn bind_fresh_socket(&self, cellular_target: u64) -> io::Result<()> {
-        let rt = self
-            .rt_handle
-            .get()
-            .ok_or_else(|| io::Error::other("LUMAUDP2 runtime handle not initialized"))?;
-        let (sock, _, is_v6) = bind_nonblocking_udp(rt, self.loopback_only, 0)?;
-        if cellular_target > 0 {
-            apply_cellular_bind_socket(&sock, is_v6, cellular_target);
+    /// Serializes socket creation/rebind against concurrent `set_cellular_bind_target` and
+    /// `CustomTransport::bind` calls, looping until the installed socket's bound target matches
+    /// the latest `cellular_bind_target`.
+    fn sync_socket_to_cellular_target(&self, allow_initial_bind: bool) -> io::Result<bool> {
+        let _rebind_guard = self.rebind_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rebound = false;
+        loop {
+            let desired = self.cellular_bind_target.load(Ordering::Acquire);
+            let cur_bound = self
+                .socket
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(_, _, bound_target)| *bound_target);
+            match cur_bound {
+                None if !allow_initial_bind => return Ok(rebound),
+                Some(bound) if bound == desired => return Ok(rebound),
+                _ => {}
+            }
+            let rt = self
+                .rt_handle
+                .get()
+                .ok_or_else(|| io::Error::other("LUMAUDP2 runtime handle not initialized"))?;
+            let bind_res = bind_nonblocking_udp(rt, self.loopback_only, 0);
+            match bind_res {
+                Ok((sock, _, is_v6)) => {
+                    if desired > 0 {
+                        apply_cellular_bind_socket(&sock, is_v6, desired);
+                    }
+                    self.invalidate_lease();
+                    *self.socket.write().unwrap_or_else(|e| e.into_inner()) =
+                        Some((sock, is_v6, desired));
+                    self.recv_waker.wake();
+                    rebound = true;
+                }
+                Err(err) => {
+                    if cur_bound.is_none() {
+                        return Err(err);
+                    }
+                    tracing::warn!(desired, %err, "LUMAUDP2 cellular socket rebind failed");
+                    let mut guard = self.socket.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some((sock, is_v6, bound_target)) = guard.as_mut() {
+                        apply_cellular_bind_socket(sock, *is_v6, desired);
+                        *bound_target = desired;
+                    }
+                    drop(guard);
+                    self.invalidate_lease();
+                    rebound = true;
+                }
+            }
         }
-        self.invalidate_lease();
-        *self.socket.write().unwrap_or_else(|e| e.into_inner()) = Some((sock, is_v6));
-        self.recv_waker.wake();
-        Ok(())
     }
 
     fn send_register_packet(&self, req_id: u64, cookie: u64) {
         let Some(relay_sa) = *self.relay_addr.read().unwrap_or_else(|e| e.into_inner()) else {
             return;
         };
-        let Some((sock, is_v6)) = self
+        let Some((sock, is_v6, _)) = self
             .socket
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1232,6 +1318,7 @@ impl LumaUdpRelayTransport {
                 relay_token: RwLock::new(relay_token),
                 derived_token_key: RwLock::new(derived_key),
                 socket: RwLock::new(None),
+                rebind_lock: Mutex::new(()),
                 recv_waker: AtomicWaker::new(),
                 local_addrs: Watchable::new(initial_addrs),
                 cached_local_addrs: RwLock::new(cached_arc),
@@ -1313,33 +1400,14 @@ impl LumaUdpRelayTransport {
     pub fn set_cellular_bind_target(&self, target: i64) -> bool {
         let val = if target <= 0 { 0 } else { target as u64 };
         let prev = self.inner.cellular_bind_target.swap(val, Ordering::AcqRel);
-        if prev == val {
-            return false;
-        }
-        let is_bound = self
+        let rebound = self
             .inner
-            .socket
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        if is_bound {
-            if let Err(err) = self.inner.bind_fresh_socket(val) {
-                tracing::warn!(val, %err, "LUMAUDP2 cellular socket rebind failed");
-                // Fall back to in-place sockopt/setsocknetwork on existing socket.
-                if let Some((sock, is_v6)) = self
-                    .inner
-                    .socket
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                {
-                    apply_cellular_bind_socket(&sock, is_v6, val);
-                }
-                self.inner.invalidate_lease();
-            }
+            .sync_socket_to_cellular_target(false)
+            .unwrap_or(false);
+        if rebound {
             self.inner.send_register_fresh();
         }
-        true
+        prev != val || rebound
     }
 
     #[must_use]
@@ -1408,7 +1476,7 @@ impl LumaUdpRelayTransport {
         else {
             return false;
         };
-        let Some((sock, is_v6)) = self
+        let Some((sock, is_v6, _)) = self
             .inner
             .socket
             .read()
@@ -1456,8 +1524,7 @@ impl LumaUdpRelayTransport {
 impl CustomTransport for LumaUdpRelayTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
         let _ = self.inner.rt_handle.set(tokio::runtime::Handle::current());
-        let target = self.inner.cellular_bind_target.load(Ordering::Acquire);
-        self.inner.bind_fresh_socket(target)?;
+        self.inner.sync_socket_to_cellular_target(true)?;
         self.inner.send_register_fresh();
         let cur_gen = self.inner.local_addr_gen.load(Ordering::Acquire);
         let init_local = self
@@ -1546,7 +1613,7 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
         // Register the recv waker BEFORE sampling `socket` so a concurrent cellular rebind never
         // misses waking `poll_recv`.
         self.inner.recv_waker.register(cx.waker());
-        let Some((sock, _)) = self
+        let Some((sock, _, _)) = self
             .inner
             .socket
             .read()
@@ -1636,7 +1703,9 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                 }
                             }
                             LUMAUDP2_MSG_REBIND => {
-                                if configured_relay == Some(from_sa) && is_lumaudp2_rebind(pkt) {
+                                if configured_relay == Some(from_sa)
+                                    && decode_lumaudp2_rebind_with_key(pkt, &derived_key).is_some()
+                                {
                                     self.inner.handle_server_rebind_nudge();
                                 }
                             }
@@ -1745,7 +1814,7 @@ impl LumaUdpRelaySender {
                 "LUMAUDP2 target does not match configured relay",
             )));
         }
-        let Some((sock, is_v6)) = self
+        let Some((sock, is_v6, _)) = self
             .inner
             .socket
             .read()
@@ -2316,7 +2385,11 @@ impl RelayUdpBatchIo {
 
     #[cfg(not(target_os = "linux"))]
     fn try_recv_loop_portable(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
-        for slot in 0..Self::BATCH_SIZE {
+        let max_attempts = Self::BATCH_SIZE.saturating_mul(4);
+        let mut attempts = 0usize;
+        while self.recv_meta.len() < Self::BATCH_SIZE && attempts < max_attempts {
+            attempts += 1;
+            let slot = self.recv_meta.len();
             let start = slot * Self::MAX_DGRAM_LEN;
             let buf = &mut self.recv_slab[start..start + Self::MAX_DGRAM_LEN];
             match socket.try_recv_from(buf) {
@@ -2727,7 +2800,10 @@ mod tests {
             let chall = encode_lumaudp2_reg_challenge(TEST_COOKIE_1, req0.req_id, TEST_TOK);
             mock_relay.send_to(&chall, peer).await.unwrap();
             // Stale 0x04 Rebind arriving mid-challenge must NOT clobber cached_cookie/pending_req_id.
-            mock_relay.send_to(&encode_lumaudp2_rebind(), peer).await.unwrap();
+            mock_relay
+                .send_to(&encode_lumaudp2_rebind(0xDEAD_BEEF, TEST_TOK), peer)
+                .await
+                .unwrap();
 
             // Client immediately retries with cached cookie and fresh random req_id -> 0x02 RegAck
             let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
@@ -2746,7 +2822,8 @@ mod tests {
                     if buf[1] == LUMAUDP2_MSG_FWD_DATA {
                         assert_eq!(&buf[LUMAUDP2_FWD_HDR_LEN..n], b"lumaudp2_fwd_ok");
                         saw_fwd = true;
-                        let rebind_nudge = encode_lumaudp2_rebind();
+                        let dst_short = u64::from_le_bytes(buf[2..10].try_into().unwrap());
+                        let rebind_nudge = encode_lumaudp2_rebind(dst_short, TEST_TOK);
                         mock_relay.send_to(&rebind_nudge, peer2).await.unwrap();
                     } else if buf[1] == LUMAUDP2_MSG_REG_REQ {
                         let req2 = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
@@ -3471,5 +3548,104 @@ mod tests {
                 "AtomicWaker lost wakeup after concurrent race at round {round}"
             );
         }
+    }
+
+    #[cfg(feature = "host")]
+    #[tokio::test]
+    async fn relay_udp_batch_io_aligns_slab_and_flushes_mixed_forwards_and_inline_replies() {
+        let srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let peer_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_b_addr = peer_b.local_addr().unwrap();
+
+        // Trigger a Windows ICMP Port Unreachable (ConnectionReset) if applicable by sending to a
+        // closed loopback port first, then send real datagrams from peer_a and peer_b.
+        let closed = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let _ = srv.send_to(b"probe-closed", closed_addr).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        peer_a.send_to(b"alpha-payload", srv_addr).await.unwrap();
+        peer_b.send_to(b"beta-payload", srv_addr).await.unwrap();
+
+        let mut io = RelayUdpBatchIo::new();
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while received.len() < 2 && tokio::time::Instant::now() < deadline {
+            let n = tokio::time::timeout(Duration::from_millis(500), io.recv_batch(&srv))
+                .await
+                .expect("recv_batch timeout")
+                .expect("recv_batch ok");
+            for idx in 0..n {
+                let (pkt, from) = io.packet_mut(idx);
+                received.push((pkt.to_vec(), from));
+                if pkt == b"alpha-payload" {
+                    io.queue_forward_slot(idx, peer_b_addr);
+                    io.queue_inline_reply(b"ack-alpha", from);
+                }
+            }
+            io.flush_sends(&srv).await;
+        }
+        assert!(received.iter().any(|(b, _)| b == b"alpha-payload"));
+        assert!(received.iter().any(|(b, _)| b == b"beta-payload"));
+
+        let mut buf = [0u8; 64];
+        let (nb, _) = tokio::time::timeout(Duration::from_secs(1), peer_b.recv_from(&mut buf))
+            .await
+            .expect("peer_b forward timeout")
+            .unwrap();
+        assert_eq!(&buf[..nb], b"alpha-payload");
+        let (na, _) = tokio::time::timeout(Duration::from_secs(1), peer_a.recv_from(&mut buf))
+            .await
+            .expect("peer_a inline reply timeout")
+            .unwrap();
+        assert_eq!(&buf[..na], b"ack-alpha");
+    }
+
+    #[tokio::test]
+    async fn udp_relay_cellular_bind_target_concurrent_toggles_converge() {
+        let sk = SecretKey::from_bytes(&[0x55u8; 32]);
+        let udp_tr = LumaUdpRelayTransport::new(sk, None, "tok".to_string(), true);
+        let _ep = udp_tr.bind().expect("bind loopback udp transport");
+        let tr1 = udp_tr.clone();
+        let tr2 = udp_tr.clone();
+        let h1 = tokio::task::spawn_blocking(move || {
+            for i in 1..=16i64 {
+                tr1.set_cellular_bind_target(i);
+            }
+        });
+        let h2 = tokio::task::spawn_blocking(move || {
+            for _ in 0..16 {
+                tr2.set_cellular_bind_target(0);
+            }
+        });
+        h1.await.unwrap();
+        h2.await.unwrap();
+        // Final deterministic settle must match the socket's recorded bound_target.
+        udp_tr.set_cellular_bind_target(0);
+        let bound_target = udp_tr
+            .inner
+            .socket
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|(_, _, t)| *t);
+        assert_eq!(bound_target, Some(0));
+        assert_eq!(udp_tr.cellular_bind_target(), 0);
+    }
+
+    #[test]
+    fn authenticated_rebind_rejects_wrong_token_and_short_packets() {
+        let tok = "rebind-auth-token";
+        let pkt = encode_lumaudp2_rebind(0x1122_3344_5566_7788, tok);
+        assert_eq!(pkt.len(), LUMAUDP2_REBIND_LEN);
+        assert_eq!(
+            decode_lumaudp2_rebind(&pkt, tok),
+            Some(0x1122_3344_5566_7788)
+        );
+        assert_eq!(decode_lumaudp2_rebind(&pkt, "wrong-token"), None);
+        assert_eq!(decode_lumaudp2_rebind(&[LUMAUDP2_MAGIC, LUMAUDP2_MSG_REBIND], tok), None);
     }
 }

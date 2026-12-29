@@ -154,50 +154,82 @@ pub async fn drain_uni_to_fin_bounded(
     }
 }
 
-/// Accepts the `UNI_STREAM_CONTROL` unidirectional QUIC stream on `conn` where no media uni
-/// streams are permitted (mobile side and unpaired bind handshake). Closes the connection on
-/// unexpected stream kinds or header errors without emitting `STOP_SENDING`.
+/// Accepts the `UNI_STREAM_CONTROL` unidirectional QUIC stream on `conn` with a built-in
+/// timeout where no media uni streams are permitted (mobile side and unpaired bind handshake).
+/// Guarantees `conn.close(...)` executes BEFORE dropping any active `RecvStream` on timeout or
+/// error so the receiver strictly emits zero `STOP_SENDING`.
 pub async fn accept_ctrl_uni(
     conn: &iroh::endpoint::Connection,
+    timeout: std::time::Duration,
 ) -> Result<(iroh::endpoint::RecvStream, CtrlStreamStatus, u16), String> {
-    loop {
-        let mut uni = conn
-            .accept_uni()
-            .await
-            .map_err(|e| format!("accept_uni ctrl: {e}"))?;
-        let mut kind = [0u8; 1];
-        match uni.read_exact(&mut kind).await {
-            Ok(()) if kind[0] == UNI_STREAM_CONTROL => {
-                let mut tail = [0u8; CTRL_STREAM_HEADER_LEN - 1];
-                if let Err(e) = uni.read_exact(&mut tail).await {
-                    conn.close(2u32.into(), b"ctrl_header_read_err");
-                    drop(uni);
-                    return Err(format!("read ctrl stream header: {e}"));
-                }
-                let hdr = [UNI_STREAM_CONTROL, tail[0], tail[1], tail[2]];
-                match decode_ctrl_stream_header(&hdr) {
-                    Ok((status, peer_ver)) => return Ok((uni, status, peer_ver)),
-                    Err(e) => {
-                        conn.close(2u32.into(), b"ctrl_header_invalid");
-                        drop(uni);
-                        return Err(e);
+    let mut active_uni: Option<iroh::endpoint::RecvStream> = None;
+    let res = tokio::time::timeout(timeout, async {
+        loop {
+            let uni = conn
+                .accept_uni()
+                .await
+                .map_err(|e| format!("accept_uni ctrl: {e}"))?;
+            active_uni = Some(uni);
+            let mut kind = [0u8; 1];
+            match active_uni.as_mut().expect("active uni").read_exact(&mut kind).await {
+                Ok(()) if kind[0] == UNI_STREAM_CONTROL => {
+                    let mut tail = [0u8; CTRL_STREAM_HEADER_LEN - 1];
+                    if let Err(e) = active_uni
+                        .as_mut()
+                        .expect("active uni")
+                        .read_exact(&mut tail)
+                        .await
+                    {
+                        conn.close(2u32.into(), b"ctrl_header_read_err");
+                        active_uni = None;
+                        return Err(format!("read ctrl stream header: {e}"));
+                    }
+                    let hdr = [UNI_STREAM_CONTROL, tail[0], tail[1], tail[2]];
+                    match decode_ctrl_stream_header(&hdr) {
+                        Ok((status, peer_ver)) => {
+                            let uni = active_uni.take().expect("active uni");
+                            return Ok((uni, status, peer_ver));
+                        }
+                        Err(e) => {
+                            conn.close(2u32.into(), b"ctrl_header_invalid");
+                            active_uni = None;
+                            return Err(e);
+                        }
                     }
                 }
+                Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => {
+                    active_uni = None;
+                    continue;
+                }
+                Ok(()) => {
+                    let bad_kind = kind[0];
+                    conn.close(2u32.into(), b"unexpected_uni_kind");
+                    active_uni = None;
+                    return Err(format!(
+                        "unexpected uni stream kind {bad_kind:#04x} while awaiting control stream"
+                    ));
+                }
+                Err(e) => {
+                    conn.close(2u32.into(), b"ctrl_prelude_read_err");
+                    active_uni = None;
+                    return Err(format!("read uni prelude: {e}"));
+                }
             }
-            Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => continue,
-            Ok(()) => {
-                let bad_kind = kind[0];
-                conn.close(2u32.into(), b"unexpected_uni_kind");
-                drop(uni);
-                return Err(format!(
-                    "unexpected uni stream kind {bad_kind:#04x} while awaiting control stream"
-                ));
-            }
-            Err(e) => {
-                conn.close(2u32.into(), b"ctrl_prelude_read_err");
-                drop(uni);
-                return Err(format!("read uni prelude: {e}"));
-            }
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(ok)) => Ok(ok),
+        Ok(Err(e)) => {
+            conn.close(2u32.into(), b"ctrl_accept_err");
+            drop(active_uni);
+            Err(e)
+        }
+        Err(_) => {
+            conn.close(1u32.into(), b"ctrl_accept_timeout");
+            drop(active_uni);
+            Err("control stream timeout".to_string())
         }
     }
 }
@@ -221,27 +253,37 @@ pub async fn accept_host_ctrl_uni(
 > {
     const MAX_EARLY_HOST_MEDIA_UNI: usize = 32;
     let mut early_media: Vec<(u8, iroh::endpoint::RecvStream)> = Vec::new();
+    let mut active_uni: Option<iroh::endpoint::RecvStream> = None;
     let res = tokio::time::timeout(timeout, async {
         loop {
-            let mut uni = conn
+            let uni = conn
                 .accept_uni()
                 .await
                 .map_err(|e| format!("accept_uni host ctrl: {e}"))?;
+            active_uni = Some(uni);
             let mut kind = [0u8; 1];
-            match uni.read_exact(&mut kind).await {
+            match active_uni.as_mut().expect("active uni").read_exact(&mut kind).await {
                 Ok(()) if kind[0] == UNI_STREAM_CONTROL => {
                     let mut tail = [0u8; CTRL_STREAM_HEADER_LEN - 1];
-                    if let Err(e) = uni.read_exact(&mut tail).await {
+                    if let Err(e) = active_uni
+                        .as_mut()
+                        .expect("active uni")
+                        .read_exact(&mut tail)
+                        .await
+                    {
                         conn.close(2u32.into(), b"host_ctrl_header_err");
-                        drop(uni);
+                        active_uni = None;
                         return Err(format!("read host ctrl stream header: {e}"));
                     }
                     let hdr = [UNI_STREAM_CONTROL, tail[0], tail[1], tail[2]];
                     match decode_ctrl_stream_header(&hdr) {
-                        Ok((status, peer_ver)) => return Ok((uni, status, peer_ver)),
+                        Ok((status, peer_ver)) => {
+                            let uni = active_uni.take().expect("active uni");
+                            return Ok((uni, status, peer_ver));
+                        }
                         Err(e) => {
                             conn.close(2u32.into(), b"host_ctrl_header_invalid");
-                            drop(uni);
+                            active_uni = None;
                             return Err(e);
                         }
                     }
@@ -249,23 +291,27 @@ pub async fn accept_host_ctrl_uni(
                 Ok(()) if kind[0] == UNI_STREAM_LIVE_FRAME || kind[0] == UNI_STREAM_BACKFILL => {
                     if early_media.len() >= MAX_EARLY_HOST_MEDIA_UNI {
                         conn.close(2u32.into(), b"too_many_early_uni_streams");
-                        drop(uni);
+                        active_uni = None;
                         return Err(
                             "too many early media streams before control header".to_string(),
                         );
                     }
+                    let uni = active_uni.take().expect("active uni");
                     early_media.push((kind[0], uni));
                 }
-                Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => continue,
+                Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => {
+                    active_uni = None;
+                    continue;
+                }
                 Ok(()) => {
                     let bad_kind = kind[0];
                     conn.close(2u32.into(), b"invalid_uni_prelude");
-                    drop(uni);
+                    active_uni = None;
                     return Err(format!("invalid host uni prelude {bad_kind:#04x}"));
                 }
                 Err(e) => {
                     conn.close(2u32.into(), b"host_ctrl_prelude_err");
-                    drop(uni);
+                    active_uni = None;
                     return Err(format!("read host uni prelude: {e}"));
                 }
             }
@@ -277,11 +323,13 @@ pub async fn accept_host_ctrl_uni(
         Ok(Ok((uni, status, peer_ver))) => Ok((uni, status, peer_ver, early_media)),
         Ok(Err(e)) => {
             conn.close(2u32.into(), b"host_ctrl_accept_err");
+            drop(active_uni);
             drop(early_media);
             Err(e)
         }
         Err(_) => {
             conn.close(1u32.into(), b"ctrl_accept_timeout");
+            drop(active_uni);
             drop(early_media);
             Err("host control stream timeout".to_string())
         }
@@ -1836,9 +1884,18 @@ where
 {
     use tokio::io::AsyncReadExt;
     let mut header = [0u8; 4];
-    match reader.read_exact(&mut header).await {
+    match reader.read(&mut header[..1]).await {
+        Ok(0) => return Ok(None),
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(CtrlFrameError::Io(format!("ctrl read header: {e}"))),
+    }
+    match reader.read_exact(&mut header[1..]).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(CtrlFrameError::WireFormat(
+                "truncated ctrl length header".to_string(),
+            ));
+        }
         Err(e) => return Err(CtrlFrameError::Io(format!("ctrl read header: {e}"))),
     }
     let len = u32::from_le_bytes(header) as usize;
@@ -2014,8 +2071,9 @@ pub struct HevcParameterSets {
     pub pps: Vec<Vec<u8>>,
 }
 
-/// Converts an Annex-B frame into MP4 `hvc1` 4-byte big-endian length-prefixed sample bytes
-/// inside caller-provided reusable buffer `out`, returning any extracted VPS/SPS/PPS NALUs.
+/// Converts an Annex-B frame into ISO/IEC 14496-15 compliant MP4 `hvc1` 4-byte big-endian
+/// length-prefixed sample bytes inside caller-provided reusable buffer `out`, extracting
+/// VPS/SPS/PPS NALUs and stripping them out of the `hvc1` sample payload.
 #[cfg(feature = "host")]
 pub fn annexb_to_hvc1_sample_into(annexb: &[u8], out: &mut Vec<u8>) -> HevcParameterSets {
     out.clear();
@@ -2025,9 +2083,18 @@ pub fn annexb_to_hvc1_sample_into(annexb: &[u8], out: &mut Vec<u8>) -> HevcParam
     while let Ok(nalu) = kodecs_h265::Nalu::next(&mut cursor, annexb.len()) {
         let raw = nalu.as_ref();
         match nalu.header.type_ {
-            kodecs_h265::NaluType::Vps => ps.vps.push(raw.to_vec()),
-            kodecs_h265::NaluType::Sps => ps.sps.push(raw.to_vec()),
-            kodecs_h265::NaluType::Pps => ps.pps.push(raw.to_vec()),
+            kodecs_h265::NaluType::Vps => {
+                ps.vps.push(raw.to_vec());
+                continue;
+            }
+            kodecs_h265::NaluType::Sps => {
+                ps.sps.push(raw.to_vec());
+                continue;
+            }
+            kodecs_h265::NaluType::Pps => {
+                ps.pps.push(raw.to_vec());
+                continue;
+            }
             _ => {}
         }
         let len = raw.len() as u32;
@@ -2037,17 +2104,50 @@ pub fn annexb_to_hvc1_sample_into(annexb: &[u8], out: &mut Vec<u8>) -> HevcParam
     ps
 }
 
-/// Zero-allocation Annex-B to MP4 `hvc1` 4-byte big-endian length-prefixed sample converter
-/// for steady-state sample muxing once track parameter sets have already been collected.
+/// Zero-allocation Annex-B to ISO/IEC 14496-15 compliant MP4 `hvc1` 4-byte big-endian
+/// length-prefixed sample converter stripping out-of-band VPS/SPS/PPS NALUs.
 #[cfg(feature = "host")]
 pub fn annexb_to_hvc1_sample_no_ps_into(annexb: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(annexb.len());
     let mut cursor = Cursor::new(annexb);
     while let Ok(nalu) = kodecs_h265::Nalu::next(&mut cursor, annexb.len()) {
+        if matches!(
+            nalu.header.type_,
+            kodecs_h265::NaluType::Vps | kodecs_h265::NaluType::Sps | kodecs_h265::NaluType::Pps
+        ) {
+            continue;
+        }
         let raw = nalu.as_ref();
         let len = raw.len() as u32;
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(raw);
+    }
+}
+
+#[cfg(test)]
+mod ctrl_framing_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_ctrl_msg_distinguishes_clean_eof_from_truncated_length_header() {
+        let mut empty: &[u8] = &[];
+        assert!(
+            read_ctrl_msg::<_, HostMsg>(&mut empty)
+                .await
+                .expect("clean EOF must return Ok(None)")
+                .is_none()
+        );
+
+        for partial_len in 1..=3 {
+            let mut partial: &[u8] = &[0x04, 0x00, 0x00][..partial_len];
+            let err = read_ctrl_msg::<_, HostMsg>(&mut partial)
+                .await
+                .expect_err("truncated 1..=3 byte header must fail as WireFormat");
+            assert!(
+                matches!(err, CtrlFrameError::WireFormat(_)),
+                "expected WireFormat for {partial_len}B header, got {err:?}"
+            );
+        }
     }
 }

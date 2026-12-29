@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -166,27 +166,33 @@ enum HostIngestCmd {
 }
 
 #[inline]
-fn try_send_extra_event(tx: &mpsc::Sender<NetHostEvent>, ev: NetHostEvent) -> Option<NetHostEvent> {
-    match &ev {
+fn is_droppable_extra_event(ev: &NetHostEvent) -> bool {
+    matches!(
+        ev,
         NetHostEvent::TelemetryUpdated { .. }
-        | NetHostEvent::SessionWriteAdvanced {
-            progress:
-                TrackDrainProgress {
+            | NetHostEvent::SessionWriteAdvanced {
+                progress: TrackDrainProgress {
                     track_finished: false,
                     ..
                 },
-            ..
-        } => {
-            if tx.capacity() > EXTRA_EVENT_CONTROL_RESERVE {
-                let _ = tx.try_send(ev);
+                ..
             }
-            None
+    )
+}
+
+#[inline]
+fn try_send_extra_event(tx: &mpsc::Sender<NetHostEvent>, ev: NetHostEvent) -> Option<NetHostEvent> {
+    if is_droppable_extra_event(&ev) {
+        if tx.capacity() > EXTRA_EVENT_CONTROL_RESERVE {
+            let _ = tx.try_send(ev);
         }
-        _ => match tx.try_send(ev) {
+        None
+    } else {
+        match tx.try_send(ev) {
             Ok(()) => None,
             Err(tokio::sync::mpsc::error::TrySendError::Full(unsent)) => Some(unsent),
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => None,
-        },
+        }
     }
 }
 
@@ -312,23 +318,27 @@ struct HostShared {
     peers: Mutex<HashMap<String, PeerHandle>>,
     live_frame_sink: RwLock<Option<Arc<dyn LiveFrameSink>>>,
     ingest_tx: mpsc::Sender<HostIngestCmd>,
+    ingest_queued: AtomicUsize,
     event_tx: broadcast::Sender<NetHostEvent>,
-    extra_event_tx: Option<mpsc::Sender<NetHostEvent>>,
+    /// Strictly FIFO event queue fed into a single forwarder task (never spawns unordered
+    /// per-event tasks when `extra_event_tx` fills up).
+    extra_event_tx: Option<(mpsc::UnboundedSender<NetHostEvent>, Arc<AtomicUsize>)>,
     rt_handle: tokio::runtime::Handle,
     shutdown: CancellationToken,
 }
 
 impl HostShared {
     fn emit(&self, ev: NetHostEvent) {
-        if let Some(ref tx) = self.extra_event_tx {
+        if let Some((ref tx, ref pending)) = self.extra_event_tx {
             if self.event_tx.receiver_count() > 0 {
                 let _ = self.event_tx.send(ev.clone());
             }
-            if let Some(unsent) = try_send_extra_event(tx, ev) {
-                let tx = tx.clone();
-                self.rt_handle.spawn(async move {
-                    let _ = tx.send(unsent).await;
-                });
+            if is_droppable_extra_event(&ev) && pending.load(Ordering::Acquire) > 16 {
+                return;
+            }
+            pending.fetch_add(1, Ordering::AcqRel);
+            if tx.send(ev).is_err() {
+                pending.fetch_sub(1, Ordering::AcqRel);
             }
         } else if self.event_tx.receiver_count() > 0 {
             let _ = self.event_tx.send(ev);
@@ -914,6 +924,23 @@ impl LumaHost {
             _ => HashMap::new(),
         };
 
+        let extra_event_pipe = extra_event_tx.map(|target_tx| {
+            let (fifo_tx, mut fifo_rx) = mpsc::unbounded_channel::<NetHostEvent>();
+            let pending = Arc::new(AtomicUsize::new(0));
+            let pending_bg = Arc::clone(&pending);
+            tokio::spawn(async move {
+                while let Some(ev) = fifo_rx.recv().await {
+                    pending_bg.fetch_sub(1, Ordering::AcqRel);
+                    if let Some(unsent) = try_send_extra_event(&target_tx, ev)
+                        && target_tx.send(unsent).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            (fifo_tx, pending)
+        });
+
         let shared = Arc::new(HostShared {
             config: RwLock::new(config),
             endpoint: endpoint.clone(),
@@ -939,8 +966,9 @@ impl LumaHost {
             peers: Mutex::new(HashMap::new()),
             live_frame_sink: RwLock::new(None),
             ingest_tx,
+            ingest_queued: AtomicUsize::new(0),
             event_tx,
-            extra_event_tx,
+            extra_event_tx: extra_event_pipe,
             rt_handle: tokio::runtime::Handle::current(),
             shutdown: shutdown.clone(),
         });
@@ -1050,6 +1078,14 @@ impl LumaHost {
         host_name_override: Option<String>,
         cancel: CancellationToken,
     ) -> Result<PersistedPairedDevice, ClientError> {
+        if self.shared.paired_db_readonly.load(Ordering::Acquire) {
+            let reason = "已配对设备库处于只读保护状态，请先修复或清理 paired_devices.json 后再绑定新设备"
+                .to_string();
+            self.shared.emit(NetHostEvent::BindFailed {
+                reason: reason.clone(),
+            });
+            return Err(ClientError::Io(reason));
+        }
         let device_code = normalize_device_code(raw_code).map_err(ClientError::InvalidDeviceCode)?;
         if let Some(existing) = self
             .shared
@@ -1695,7 +1731,8 @@ impl LumaHost {
 async fn accept_and_read_bind_resp(
     conn: &Connection,
 ) -> Result<Option<(ClientMsg, RecvStream)>, String> {
-    let Ok((mut recv, status, peer_ver)) = accept_ctrl_uni(conn).await else {
+    let Ok((mut recv, status, peer_ver)) = accept_ctrl_uni(conn, Duration::from_secs(6)).await
+    else {
         return Ok(None);
     };
     if status == CtrlStreamStatus::VersionMismatch || peer_ver != LTP_PROTOCOL_VERSION {
@@ -2131,11 +2168,12 @@ async fn run_active_peer_session(
                                         &tracker_m,
                                         &raw_buf,
                                         &mut live_payload_slab,
-                                    )
-                                    .await;
+                                    );
                                 }
                                 raw_buf.clear();
-                                if free_live_bufs.len() < MAX_PENDING_LIVE_UNI_STREAMS {
+                                if free_live_bufs.len() < MAX_PENDING_LIVE_UNI_STREAMS
+                                    && raw_buf.capacity() <= 256 * 1024
+                                {
                                     free_live_bufs.push(raw_buf);
                                 }
                             }
@@ -2271,8 +2309,16 @@ async fn run_active_peer_session(
             res = read_ctrl_msg::<_, ClientMsg>(&mut ctrl_recv) => match res {
                 Ok(Some(msg)) => {
                     last_inbound_mono_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
-                    if !alive.load(Ordering::Acquire)
-                        || !handle_client_ctrl_msg(&shared, &conn, &ctrl_tx, &device_id, &alias, msg)
+                    if !ingest_allowed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // During the 500ms MBB drain window (`alive == false && ingest_allowed == true`),
+                    // keep draining in-flight media and still commit `TrackEnded`, while ignoring
+                    // superseded telemetry/capabilities without aborting the drain window early.
+                    let should_handle =
+                        alive.load(Ordering::Acquire) || matches!(msg, ClientMsg::TrackEnded { .. });
+                    if should_handle
+                        && !handle_client_ctrl_msg(&shared, &conn, &ctrl_tx, &device_id, &alias, msg)
                     {
                         break;
                     }
@@ -2506,7 +2552,7 @@ fn handle_client_ctrl_msg(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_live_frame_bytes(
+fn dispatch_live_frame_bytes(
     shared: &Arc<HostShared>,
     device_id: &Arc<str>,
     ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
@@ -2535,47 +2581,8 @@ async fn dispatch_live_frame_bytes(
 
     let active_epoch = shared.active_epoch.load(Ordering::Acquire);
     let frame_epoch = hdr.epoch;
-    let record_store = if hdr.is_mode_record() {
-        shared.store_for_epoch(frame_epoch)
-    } else {
-        None
-    };
 
-    let mut deferred_spill_store: Option<Arc<UnifiedSessionStore>> = None;
-    if let Some(st) = record_store
-        && ingest_allowed.load(Ordering::Acquire)
-    {
-        let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
-        match st.try_append_frame_in_memory_fast(
-            IngestFrame {
-                device_id: device_id.as_ref(),
-                frame_id: hdr.frame_id,
-                gop_idr_frame_id: hdr.gop_idr_frame_id,
-                capture_utc_us: hdr.capture_utc_us,
-                flags,
-                annexb_bytes: payload_bytes.clone(),
-            },
-            Some(spec),
-        ) {
-            Some((_meta, inserted, progress)) => {
-                if inserted {
-                    shared.emit_ingest_progress(
-                        st.as_ref(),
-                        frame_epoch,
-                        device_id.as_ref(),
-                        progress,
-                        payload_len,
-                        tracker.as_ref(),
-                        ctrl_tx,
-                    );
-                }
-            }
-            None => {
-                deferred_spill_store = Some(st);
-            }
-        }
-    }
-
+    // 1. Always deliver live preview first so overflow spilling never stalls live video.
     if frame_epoch == active_epoch && peer_active.load(Ordering::Acquire) {
         let sink_opt = shared
             .live_frame_sink
@@ -2598,9 +2605,46 @@ async fn dispatch_live_frame_bytes(
         }
     }
 
-    if let Some(st) = deferred_spill_store
+    // 2. Opportunistically ingest MODE_RECORD frames without ever blocking `media_handle`.
+    //    When overflow spill jobs are queued (`ingest_queued > 0`), skip the in-memory fast path
+    //    so live frames never starve queued spill frames; if `ingest_tx` is momentarily full,
+    //    drop the opportunistic live copy cleanly because MobileEpochSpool + backfill reliably
+    //    delivers every recorded frame under proper per-stream QUIC backpressure.
+    let record_store = if hdr.is_mode_record() {
+        shared.store_for_epoch(frame_epoch)
+    } else {
+        None
+    };
+    if let Some(st) = record_store
         && ingest_allowed.load(Ordering::Acquire)
     {
+        let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
+        if shared.ingest_queued.load(Ordering::Acquire) == 0
+            && let Some((_meta, inserted, progress)) = st.try_append_frame_in_memory_fast(
+                IngestFrame {
+                    device_id: device_id.as_ref(),
+                    frame_id: hdr.frame_id,
+                    gop_idr_frame_id: hdr.gop_idr_frame_id,
+                    capture_utc_us: hdr.capture_utc_us,
+                    flags,
+                    annexb_bytes: payload_bytes.clone(),
+                },
+                Some(spec),
+            )
+        {
+            if inserted {
+                shared.emit_ingest_progress(
+                    st.as_ref(),
+                    frame_epoch,
+                    device_id.as_ref(),
+                    progress,
+                    payload_len,
+                    tracker.as_ref(),
+                    ctrl_tx,
+                );
+            }
+            return;
+        }
         let job = HostIngestCmd::Frame(Box::new(HostIngestJob {
             store: st,
             device_id: Arc::clone(device_id),
@@ -2609,16 +2653,15 @@ async fn dispatch_live_frame_bytes(
             frame_id: hdr.frame_id,
             gop_idr_frame_id: hdr.gop_idr_frame_id,
             capture_utc_us: hdr.capture_utc_us,
-            flags: if hdr.is_irap() { FLAG_KEYFRAME } else { 0 },
+            flags,
             annexb: payload_bytes,
             ctrl_tx: ctrl_tx.clone(),
             progress_tracker: Arc::clone(tracker),
             ingest_allowed: Arc::clone(ingest_allowed),
         }));
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(job)) =
-            shared.ingest_tx.try_send(job)
-        {
-            let _ = shared.ingest_tx.send(job).await;
+        shared.ingest_queued.fetch_add(1, Ordering::AcqRel);
+        if shared.ingest_tx.try_send(job).is_err() {
+            shared.ingest_queued.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -2729,17 +2772,19 @@ async fn handle_backfill_stream(
         };
 
         let flags = if hdr.is_irap() { FLAG_KEYFRAME } else { 0 };
-        if let Some((_meta, inserted, progress)) = st.try_append_frame_in_memory_fast(
-            IngestFrame {
-                device_id: device_id.as_ref(),
-                frame_id: hdr.frame_id,
-                gop_idr_frame_id: hdr.gop_idr_frame_id,
-                capture_utc_us: hdr.capture_utc_us,
-                flags,
-                annexb_bytes: backfill_bytes.clone(),
-            },
-            Some(spec),
-        ) {
+        if shared.ingest_queued.load(Ordering::Acquire) == 0
+            && let Some((_meta, inserted, progress)) = st.try_append_frame_in_memory_fast(
+                IngestFrame {
+                    device_id: device_id.as_ref(),
+                    frame_id: hdr.frame_id,
+                    gop_idr_frame_id: hdr.gop_idr_frame_id,
+                    capture_utc_us: hdr.capture_utc_us,
+                    flags,
+                    annexb_bytes: backfill_bytes.clone(),
+                },
+                Some(spec),
+            )
+        {
             let added = if inserted { payload_len } else { 0 };
             shared.emit_ingest_progress(
                 st.as_ref(),
@@ -2767,10 +2812,15 @@ async fn handle_backfill_stream(
             progress_tracker: Arc::clone(tracker),
             ingest_allowed: Arc::clone(ingest_allowed),
         }));
+        shared.ingest_queued.fetch_add(1, Ordering::AcqRel);
         tokio::select! {
-            _ = session_cancel.cancelled() => break,
+            _ = session_cancel.cancelled() => {
+                shared.ingest_queued.fetch_sub(1, Ordering::AcqRel);
+                break;
+            }
             res = shared.ingest_tx.send(job) => {
                 if res.is_err() {
+                    shared.ingest_queued.fetch_sub(1, Ordering::AcqRel);
                     break;
                 }
             }
@@ -2788,6 +2838,7 @@ fn run_host_ingest_worker(shared_weak: Weak<HostShared>, mut rx: mpsc::Receiver<
         let Some(shared) = shared_weak.upgrade() else {
             break;
         };
+        shared.ingest_queued.fetch_sub(1, Ordering::AcqRel);
         if !job.ingest_allowed.load(Ordering::Acquire) {
             continue;
         }
@@ -3230,7 +3281,9 @@ mod tests {
         )
         .await
         .expect("write Hello");
-        let (mut ctrl_rx, status, _) = accept_ctrl_uni(&conn).await.expect("accept HelloAck");
+        let (mut ctrl_rx, status, _) = accept_ctrl_uni(&conn, Duration::from_secs(5))
+            .await
+            .expect("accept HelloAck");
         assert_eq!(status, CtrlStreamStatus::Ok);
         let ack = read_ctrl_msg::<_, HostMsg>(&mut ctrl_rx)
             .await
