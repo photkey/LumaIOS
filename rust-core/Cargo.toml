@@ -14,7 +14,7 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["uniffi-cli"]
 
 [features]
-default = ["host", "mobile-core"]
+default = ["host", "mobile-core", "test-utils"]
 host = [
     "iroh/portmapper",
     "dep:kodecs-h265",
@@ -24,6 +24,7 @@ host = [
 ]
 mobile-core = []
 mobile = ["mobile-core", "dep:uniffi"]
+test-utils = []
 uniffi-cli = ["mobile", "uniffi/cli"]
 qlog = ["iroh/qlog"]
 
@@ -31,7 +32,6 @@ qlog = ["iroh/qlog"]
 iroh = { version = "=1.7.0", default-features = false, features = [
     "tls-ring-ml-kem",
     "fast-apple-datapath",
-    "metrics",
     "unstable-custom-transports",
 ] }
 iroh-base = "=1.7.0"

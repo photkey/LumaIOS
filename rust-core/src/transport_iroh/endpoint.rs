@@ -16,7 +16,7 @@ use noq_proto::congestion::{Bbr3Config, ControllerFactory};
 
 use crate::crypto::{
     default_iroh_relay_url, default_relay_ca_tls_config, default_relay_token,
-    ensure_rustls_crypto_provider,
+    ensure_rustls_crypto_provider, warn_if_empty_relay_token,
 };
 use crate::protocol::{IrohRelayMode, LinkPathKind};
 use crate::transport_iroh::custom::{
@@ -281,6 +281,8 @@ pub fn resolve_relay_map(
             let mut cfg = RelayConfig::from(url);
             if let Some(tok) = token {
                 cfg = cfg.with_auth_token(tok);
+            } else {
+                warn_if_empty_relay_token("iroh-relay", &default_url, "");
             }
             Ok(RelayMap::from_iter([cfg]))
         }
@@ -310,6 +312,8 @@ pub fn resolve_relay_map(
                     cfg = cfg.with_auth_token(tok.clone());
                 } else if matches_default && !default_tok.is_empty() {
                     cfg = cfg.with_auth_token(default_tok.clone());
+                } else {
+                    warn_if_empty_relay_token("iroh-relay", trimmed, "");
                 }
                 configs.push(cfg);
             }

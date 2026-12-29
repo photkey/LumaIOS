@@ -1,5 +1,9 @@
+mod ingest;
+mod pairing;
+mod senders;
 pub mod session;
 pub mod spool;
+mod supervisor;
 
 pub use session::{LumaMobileClient, MobileTestOptions};
 
@@ -7,7 +11,7 @@ pub use session::{LumaMobileClient, MobileTestOptions};
 mod android_jni_bridge {
     use std::sync::{Arc, RwLock, Weak};
 
-    use crate::mobile_client::session::MediaIngest;
+    use crate::mobile_client::ingest::MediaIngest;
 
     static ACTIVE_INGEST: RwLock<Option<Weak<MediaIngest>>> = RwLock::new(None);
 

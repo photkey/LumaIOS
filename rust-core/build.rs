@@ -18,19 +18,38 @@ fn main() {
     if explicit_token.is_none()
         && let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR")
     {
-        let token_path = std::path::Path::new(&manifest_dir).join("../../state/relay_token");
-        if token_path.parent().is_some_and(|p| p.is_dir()) {
-            println!("cargo:rerun-if-changed={}", token_path.display());
-            if let Ok(raw) = std::fs::read_to_string(&token_path) {
-                let trimmed = raw.trim();
-                if trimmed.contains(['\r', '\n']) {
-                    println!(
-                        "cargo:warning=ignoring multi-line state/relay_token at '{}'; expected a single-line token",
-                        token_path.display()
-                    );
-                } else if !trimmed.is_empty() {
-                    println!("cargo:rustc-env=LUMA_DEFAULT_RELAY_TOKEN={trimmed}");
+        const CANDIDATES: [&str; 2] = ["../../state/relay_token", "../../Luma/state/relay_token"];
+        let manifest_path = std::path::Path::new(&manifest_dir);
+        let mut selected_path = None;
+        for rel in CANDIDATES {
+            let candidate = manifest_path.join(rel);
+            if candidate.is_file() {
+                println!("cargo:rerun-if-changed={}", candidate.display());
+                selected_path = Some(candidate);
+                break;
+            }
+        }
+        if selected_path.is_none() {
+            for rel in CANDIDATES {
+                let candidate = manifest_path.join(rel);
+                if let Some(parent) = candidate.parent()
+                    && parent.is_dir()
+                {
+                    println!("cargo:rerun-if-changed={}", parent.display());
                 }
+            }
+        }
+        if let Some(token_path) = selected_path
+            && let Ok(raw) = std::fs::read_to_string(&token_path)
+        {
+            let trimmed = raw.trim();
+            if trimmed.contains(['\r', '\n']) {
+                println!(
+                    "cargo:warning=ignoring multi-line state/relay_token at '{}'; expected a single-line token",
+                    token_path.display()
+                );
+            } else if !trimmed.is_empty() {
+                println!("cargo:rustc-env=LUMA_DEFAULT_RELAY_TOKEN={trimmed}");
             }
         }
     }

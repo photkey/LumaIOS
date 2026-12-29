@@ -1056,13 +1056,19 @@ impl MediaSelection {
     }
 }
 
+#[cfg(feature = "host")]
 pub const PRESET_NATIVE_CLEAR: &str = "native_clear";
+#[cfg(feature = "host")]
 pub const PRESET_SMART_ANTI_BLUR: &str = "smart_anti_blur";
+#[cfg(feature = "host")]
 pub const PRESET_BRIGHT_ROOM: &str = "bright_room";
+#[cfg(feature = "host")]
 pub const PRESET_LOW_LIGHT: &str = "low_light";
+#[cfg(feature = "host")]
 pub const PRESET_ULTRA_FAST: &str = "ultra_fast";
 
 /// Desktop GPU real-time motion-adaptive temporal denoising, tonal curve, clarity, and poker color parameters.
+#[cfg(feature = "host")]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoPostParams {
     pub denoise_strength: u16,
@@ -1079,12 +1085,14 @@ pub struct VideoPostParams {
     pub brightness: i16,
 }
 
+#[cfg(feature = "host")]
 impl Default for VideoPostParams {
     fn default() -> Self {
         Self::native_clear()
     }
 }
 
+#[cfg(feature = "host")]
 impl VideoPostParams {
     pub const fn native_clear() -> Self {
         Self {
@@ -1580,6 +1588,7 @@ pub struct EncodedFramePacket<'a> {
     pub annexb_bytes: Cow<'a, [u8]>,
 }
 
+#[cfg(feature = "host")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TrackDrainProgress {
     pub expected_total_frames: Option<u32>,
@@ -1591,6 +1600,7 @@ pub struct TrackDrainProgress {
 
 /// Zero-hop live video frame payload pushed directly from `LumaHost` to `LiveFrameSink`
 /// without traversing any shared event `mpsc` queue.
+#[cfg(feature = "host")]
 #[derive(Debug, Clone)]
 pub struct LiveFramePacket {
     pub device_id: String,
@@ -1607,6 +1617,7 @@ pub struct LiveFramePacket {
 
 /// Direct non-blocking callback invoked by `LumaHost` on every live frame so each camera feeds
 /// its dedicated GPU decode actor without a shared video bottleneck.
+#[cfg(feature = "host")]
 pub trait LiveFrameSink: Send + Sync + 'static {
     fn on_live_frame(&self, frame: LiveFramePacket);
 }
@@ -1654,6 +1665,7 @@ pub fn device_mp4_filename(device_id: &str, alias: &str) -> String {
 }
 
 /// Authoritative persisted paired-device entry shared by `LumaHost` and `DeviceStore`.
+#[cfg(feature = "host")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedPairedDevice {
@@ -1668,6 +1680,7 @@ pub struct PersistedPairedDevice {
 }
 
 /// Named metadata snapshot synced from desktop `DeviceStore` into `LumaHost`.
+#[cfg(feature = "host")]
 #[derive(Debug, Clone)]
 pub struct PeerMetadataUpdate {
     pub device_id: String,
@@ -1680,9 +1693,11 @@ pub struct PeerMetadataUpdate {
 
 /// Schema version for `state/paired_devices.json`.
 /// v5: 12-digit numeric device code clean-break schema (removes `next_cam_seq` and `cam-*` slots).
+#[cfg(feature = "host")]
 pub const PAIRED_STORE_SCHEMA_VERSION: u32 = 5;
 
 /// Single authoritative persisted paired-device store (`state/paired_devices.json`).
+#[cfg(feature = "host")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedPairedStore {
@@ -1690,6 +1705,7 @@ pub struct PersistedPairedStore {
     pub devices: Vec<PersistedPairedDevice>,
 }
 
+#[cfg(feature = "host")]
 impl Default for PersistedPairedStore {
     fn default() -> Self {
         Self {
@@ -1700,6 +1716,7 @@ impl Default for PersistedPairedStore {
 }
 
 /// Startup/recovery status reported by the single authoritative `paired_devices.json` loader.
+#[cfg(feature = "host")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairedStoreAlert {
     LegacySchemaReset {
@@ -1714,6 +1731,7 @@ pub enum PairedStoreAlert {
     },
 }
 
+#[cfg(feature = "host")]
 #[derive(Debug, Clone)]
 pub enum NetHostEvent {
     BindSucceeded {
@@ -1838,6 +1856,7 @@ pub enum HostMsg {
 }
 
 const MAX_CTRL_FRAME_LEN: usize = 4 * 1024 * 1024;
+const CTRL_FRAME_INIT_CAP: usize = 16 * 1024;
 
 pub fn encode_ctrl_msg<T: Serialize>(msg: &T) -> Result<Vec<u8>, String> {
     let payload = postcard::to_stdvec(msg).map_err(|e| format!("postcard encode: {e}"))?;
@@ -1877,7 +1896,10 @@ impl CtrlFrameError {
     }
 }
 
-pub async fn read_ctrl_msg<R, T>(reader: &mut R) -> Result<Option<T>, CtrlFrameError>
+pub async fn read_ctrl_msg_bounded<R, T>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<T>, CtrlFrameError>
 where
     R: tokio::io::AsyncRead + Unpin,
     T: DeserializeOwned,
@@ -1898,17 +1920,27 @@ where
         }
         Err(e) => return Err(CtrlFrameError::Io(format!("ctrl read header: {e}"))),
     }
+    let limit = max_len.min(MAX_CTRL_FRAME_LEN);
     let len = u32::from_le_bytes(header) as usize;
-    if len == 0 || len > MAX_CTRL_FRAME_LEN {
+    if len == 0 || len > limit {
         return Err(CtrlFrameError::WireFormat(format!(
-            "invalid ctrl payload length: {len}"
+            "invalid ctrl payload length: {len} (max {limit})"
         )));
     }
-    let mut payload = vec![0u8; len];
+    // Read incrementally via `take` so an unauthenticated 4-byte length prefix cannot
+    // trigger an upfront multi-megabyte allocation before payload bytes arrive.
+    let mut payload = Vec::with_capacity(len.min(CTRL_FRAME_INIT_CAP));
     reader
-        .read_exact(&mut payload)
+        .take(len as u64)
+        .read_to_end(&mut payload)
         .await
         .map_err(|e| CtrlFrameError::Io(format!("ctrl read payload: {e}")))?;
+    if payload.len() != len {
+        return Err(CtrlFrameError::Io(format!(
+            "ctrl read payload: unexpected eof (got {} of {len} bytes)",
+            payload.len()
+        )));
+    }
     let (msg, rest) = postcard::take_from_bytes::<T>(&payload)
         .map_err(|e| CtrlFrameError::WireFormat(format!("ctrl decode: {e}")))?;
     if !rest.is_empty() {
@@ -1918,6 +1950,14 @@ where
         )));
     }
     Ok(Some(msg))
+}
+
+pub async fn read_ctrl_msg<R, T>(reader: &mut R) -> Result<Option<T>, CtrlFrameError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    read_ctrl_msg_bounded(reader, MAX_CTRL_FRAME_LEN).await
 }
 
 /// Checks if Annex-B bytes already contain both SPS (NAL type 33) and PPS (NAL type 34)
@@ -2149,5 +2189,52 @@ mod ctrl_framing_tests {
                 "expected WireFormat for {partial_len}B header, got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn read_ctrl_msg_bounded_enforces_limit_and_incremental_eof() {
+        let msg = HostMsg::KeyframeRequest;
+        let wire = encode_ctrl_msg(&msg).expect("encode");
+        let payload_len = wire.len() - 4;
+
+        // Back-to-back messages must both decode cleanly without `take` over-reading.
+        let mut two = Vec::with_capacity(wire.len() * 2);
+        two.extend_from_slice(&wire);
+        two.extend_from_slice(&wire);
+        let mut cur = two.as_slice();
+        assert!(matches!(
+            read_ctrl_msg_bounded::<_, HostMsg>(&mut cur, 64)
+                .await
+                .expect("first"),
+            Some(HostMsg::KeyframeRequest)
+        ));
+        assert!(matches!(
+            read_ctrl_msg_bounded::<_, HostMsg>(&mut cur, 64)
+                .await
+                .expect("second"),
+            Some(HostMsg::KeyframeRequest)
+        ));
+        assert!(
+            read_ctrl_msg_bounded::<_, HostMsg>(&mut cur, 64)
+                .await
+                .expect("eof")
+                .is_none()
+        );
+
+        // Length exceeding `max_len` fails immediately with WireFormat.
+        let mut too_big = wire.as_slice();
+        let err = read_ctrl_msg_bounded::<_, HostMsg>(&mut too_big, payload_len - 1)
+            .await
+            .expect_err("payload > max_len must fail");
+        assert!(matches!(err, CtrlFrameError::WireFormat(_)));
+
+        // Claiming 4 MiB with only 4 truncated bytes fails with Io(EOF) without 4 MiB pre-alloc.
+        let mut truncated = (MAX_CTRL_FRAME_LEN as u32).to_le_bytes().to_vec();
+        truncated.extend_from_slice(&[1, 2, 3, 4]);
+        let mut trunc_cur = truncated.as_slice();
+        let err = read_ctrl_msg_bounded::<_, HostMsg>(&mut trunc_cur, MAX_CTRL_FRAME_LEN)
+            .await
+            .expect_err("truncated payload must fail");
+        assert!(matches!(err, CtrlFrameError::Io(_)));
     }
 }

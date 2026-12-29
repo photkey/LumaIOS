@@ -79,7 +79,8 @@ struct EpochSpool {
     path: PathBuf,
     file: Arc<File>,
     file_len: u64,
-    entries: Vec<SpoolEntry>,
+    base_frame_id: u32,
+    entries: VecDeque<SpoolEntry>,
     ram_order: VecDeque<u32>,
     hot_tail_bytes: usize,
     next_spill_id: u32,
@@ -87,6 +88,14 @@ struct EpochSpool {
     next_backfill_id: u32,
     sealed_total_frames: Option<u32>,
     stop_reason: TrackStopReason,
+}
+
+pub(crate) struct DetachedSpools(Vec<EpochSpool>);
+
+impl Drop for DetachedSpools {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
 }
 
 impl EpochSpool {
@@ -108,8 +117,9 @@ impl EpochSpool {
             path,
             file: Arc::new(file),
             file_len: 0,
-            entries: Vec::with_capacity(4096),
-            ram_order: VecDeque::with_capacity(4096),
+            base_frame_id: 0,
+            entries: VecDeque::with_capacity(1024),
+            ram_order: VecDeque::with_capacity(1024),
             hot_tail_bytes: 0,
             next_spill_id: 0,
             acked_contiguous: 0,
@@ -117,6 +127,47 @@ impl EpochSpool {
             sealed_total_frames: None,
             stop_reason: TrackStopReason::Normal,
         })
+    }
+
+    #[inline]
+    fn total_frames(&self) -> u32 {
+        self.base_frame_id
+            .saturating_add(u32::try_from(self.entries.len()).unwrap_or(u32::MAX))
+    }
+
+    #[inline]
+    fn entry(&self, fid: u32) -> Option<&SpoolEntry> {
+        let idx = fid.checked_sub(self.base_frame_id)? as usize;
+        self.entries.get(idx)
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, fid: u32) -> Option<&mut SpoolEntry> {
+        let idx = fid.checked_sub(self.base_frame_id)? as usize;
+        self.entries.get_mut(idx)
+    }
+
+    /// Trims acknowledged front metadata entries so long recordings stay O(unacked) in RAM.
+    fn trim_acked_prefix(&mut self) {
+        while self.base_frame_id < self.acked_contiguous {
+            let Some(entry) = self.entries.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = entry.ram {
+                self.hot_tail_bytes = self
+                    .hot_tail_bytes
+                    .saturating_sub(LTP_FRAME_HEADER_LEN + evicted.annexb.len());
+            }
+            self.base_frame_id = self.base_frame_id.saturating_add(1);
+        }
+        // `ram_order` is strictly ascending because `append_frame` only pushes contiguous `fid`.
+        while self
+            .ram_order
+            .front()
+            .is_some_and(|&fid| fid < self.base_frame_id)
+        {
+            self.ram_order.pop_front();
+        }
     }
 
     /// Evicts oldest RAM frames that are already acknowledged OR already safely spilled to disk.
@@ -127,7 +178,7 @@ impl EpochSpool {
             if !is_acked && !over_budget {
                 break;
             }
-            let Some(entry) = self.entries.get_mut(fid as usize) else {
+            let Some(entry) = self.entry_mut(fid) else {
                 self.ram_order.pop_front();
                 continue;
             };
@@ -150,14 +201,19 @@ impl EpochSpool {
 
     /// Collects up to `max_batch_bytes` of unacked, unspilled RAM frames for background disk flush.
     fn collect_spill_batch(&mut self, max_batch_bytes: usize) -> Option<SpillBatchJob> {
-        self.next_spill_id = self.next_spill_id.max(self.acked_contiguous);
-        let total = self.entries.len() as u32;
+        self.next_spill_id = self
+            .next_spill_id
+            .max(self.acked_contiguous)
+            .max(self.base_frame_id);
+        let total = self.total_frames();
         let mut batch = Vec::new();
         let mut batch_bytes = 0usize;
         while self.next_spill_id < total {
             let fid = self.next_spill_id;
             self.next_spill_id += 1;
-            let entry = &self.entries[fid as usize];
+            let Some(entry) = self.entry(fid) else {
+                continue;
+            };
             if entry.disk_offset.is_some() {
                 continue;
             }
@@ -185,7 +241,7 @@ impl EpochSpool {
     }
 
     fn plan_read(&self, frame_id: u32) -> Option<FrameReadPlan> {
-        let entry = self.entries.get(frame_id as usize)?;
+        let entry = self.entry(frame_id)?;
         if let Some(ref hot) = entry.ram {
             return Some(FrameReadPlan::Hot(hot.clone()));
         }
@@ -203,7 +259,7 @@ impl EpochSpool {
     fn unacked_count(&self) -> u32 {
         let total = self
             .sealed_total_frames
-            .unwrap_or(self.entries.len() as u32);
+            .unwrap_or_else(|| self.total_frames());
         total.saturating_sub(self.acked_contiguous)
     }
 
@@ -235,6 +291,10 @@ struct SpoolShared {
     cached_disk_free_bytes: AtomicU64,
     shutdown: AtomicBool,
     inner: Mutex<HashMap<u32, EpochSpool>>,
+    /// Serializes spool file creation (`begin_epoch`) and orphan cleanup (`cleanup_orphan_files`)
+    /// so orphan sweeps never race with newly opened spool files (lock order: `fs_op_lock` -> `inner`;
+    /// never acquired on hot-path `append_frame` or `spill_one_batch_toward`).
+    fs_op_lock: Mutex<()>,
     spill_wake: (Mutex<u64>, Condvar),
     /// Serializes spill batch selection, flash I/O, and eviction (lock order: always
     /// `spill_op_lock` -> `inner`, never holding `inner` during flash writes) so concurrent
@@ -344,7 +404,7 @@ impl SpoolShared {
             match write_res {
                 Ok(()) => {
                     for (fid, off) in offsets {
-                        if let Some(entry) = sp.entries.get_mut(fid as usize) {
+                        if let Some(entry) = sp.entry_mut(fid) {
                             entry.disk_offset = Some(off);
                         }
                     }
@@ -360,7 +420,7 @@ impl SpoolShared {
                     if is_disk_full_error(&err) {
                         self.cached_disk_free_bytes.store(0, Ordering::Release);
                         if sp.sealed_total_frames.is_none() {
-                            sp.sealed_total_frames = Some(sp.entries.len() as u32);
+                            sp.sealed_total_frames = Some(sp.total_frames());
                             sp.stop_reason = TrackStopReason::StorageFull;
                         }
                     }
@@ -446,6 +506,7 @@ impl MobileEpochSpool {
             cached_disk_free_bytes: AtomicU64::new(init_free),
             shutdown: AtomicBool::new(false),
             inner: Mutex::new(HashMap::new()),
+            fs_op_lock: Mutex::new(()),
             spill_wake: (Mutex::new(0), Condvar::new()),
             spill_op_lock: Mutex::new(Vec::with_capacity(MOBILE_SPILL_BATCH_BYTES + 65_536)),
         });
@@ -471,12 +532,7 @@ impl MobileEpochSpool {
                 ep.evict_reclaimable_ram(budget);
             }
         }
-        while self.hot_ram_bytes() > budget as u64 {
-            match self.shared.spill_one_batch_toward(budget, budget) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => break,
-            }
-        }
+        // Remaining unspilled RAM over budget drains asynchronously on `luma-mobile-spill`.
         self.shared.notify_spill_worker();
     }
 
@@ -511,16 +567,34 @@ impl MobileEpochSpool {
             .is_none_or(|avail| avail >= MIN_SPOOL_FREE_BYTES)
     }
 
-    /// Removes any orphan `epoch_*.bin` spool files from prior crashes.
+    /// Removes any orphan `epoch_*.bin` spool files from prior crashes without unlinking active spools.
     pub fn cleanup_orphan_files(&self) {
+        let _fs_guard = self
+            .shared
+            .fs_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Ok(entries) = std::fs::read_dir(&self.shared.spool_dir) else {
             return;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with("epoch_") && s.ends_with(".bin") {
-                let _ = std::fs::remove_file(entry.path());
+        let candidates: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                (s.starts_with("epoch_") && s.ends_with(".bin")).then(|| entry.path())
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let active_paths: Vec<PathBuf> = {
+            let guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().map(|sp| sp.path.clone()).collect()
+        };
+        for path in candidates {
+            if !active_paths.iter().any(|p| p == &path) {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
@@ -541,8 +615,13 @@ impl MobileEpochSpool {
         if !self.has_sufficient_storage() {
             return Ok(false);
         }
-        let spool = EpochSpool::open(&self.shared.spool_dir, epoch)?;
         let prev = {
+            let _fs_guard = self
+                .shared
+                .fs_op_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let spool = EpochSpool::open(&self.shared.spool_dir, epoch)?;
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(epoch, spool)
         };
@@ -577,12 +656,12 @@ impl MobileEpochSpool {
                 return Err(format!("epoch {epoch} spool already sealed"));
             }
             if !storage_ok {
-                sp.sealed_total_frames = Some(sp.entries.len() as u32);
+                sp.sealed_total_frames = Some(sp.total_frames());
                 sp.stop_reason = TrackStopReason::StorageFull;
                 return Ok(SpoolAppendOutcome::StorageFull);
             }
 
-            let expected_fid = sp.entries.len() as u32;
+            let expected_fid = sp.total_frames();
             if header.frame_id < expected_fid {
                 return Ok(SpoolAppendOutcome::Appended);
             }
@@ -600,7 +679,7 @@ impl MobileEpochSpool {
                 annexb,
                 appended_mono_ms,
             });
-            sp.entries.push(SpoolEntry {
+            sp.entries.push_back(SpoolEntry {
                 payload_len,
                 appended_mono_ms,
                 ram: ram_frame,
@@ -612,6 +691,8 @@ impl MobileEpochSpool {
                 if sp.hot_tail_bytes > budget {
                     sp.evict_reclaimable_ram(budget);
                 }
+            } else {
+                sp.trim_acked_prefix();
             }
             let total_ram: usize = guard.values().map(|s| s.hot_tail_bytes).sum();
             (total_ram >= proactive_watermark, total_ram > budget)
@@ -652,7 +733,7 @@ impl MobileEpochSpool {
     pub fn seal_epoch_with_reason(&self, epoch: u32, reason: TrackStopReason) -> Option<u32> {
         let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         let sp = guard.get_mut(&epoch)?;
-        let total = sp.entries.len() as u32;
+        let total = sp.total_frames();
         sp.sealed_total_frames = Some(total);
         sp.stop_reason = reason;
         Some(total)
@@ -668,6 +749,7 @@ impl MobileEpochSpool {
             if contiguous_frames > sp.acked_contiguous {
                 sp.acked_contiguous = contiguous_frames;
                 sp.evict_reclaimable_ram(budget);
+                sp.trim_acked_prefix();
             }
             if sp.next_backfill_id < sp.acked_contiguous {
                 sp.next_backfill_id = sp.acked_contiguous;
@@ -700,12 +782,17 @@ impl MobileEpochSpool {
         existed
     }
 
-    pub fn abandon_all(&self) {
+    pub(crate) fn detach_all(&self) -> DetachedSpools {
         let removed: Vec<EpochSpool> = {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.drain().map(|(_, v)| v).collect()
         };
-        drop(removed);
+        DetachedSpools(removed)
+    }
+
+    pub fn abandon_all(&self) {
+        let detached = self.detach_all();
+        drop(detached);
         self.cleanup_orphan_files();
     }
 
@@ -727,15 +814,20 @@ impl MobileEpochSpool {
             let Some(sp) = guard.get_mut(&ep) else {
                 continue;
             };
-            let start_id = sp.next_backfill_id.max(sp.acked_contiguous);
-            let total = sp.entries.len() as u32;
+            let start_id = sp
+                .next_backfill_id
+                .max(sp.acked_contiguous)
+                .max(sp.base_frame_id);
+            let total = sp.total_frames();
             if start_id >= total {
                 continue;
             }
             let unsealed = sp.sealed_total_frames.is_none();
             if unsealed && streaming_min_age_ms > 0 {
-                let appended_ms = sp.entries[start_id as usize].appended_mono_ms;
-                let age_ms = now_mono_ms.saturating_sub(appended_ms);
+                let Some(first_entry) = sp.entry(start_id) else {
+                    continue;
+                };
+                let age_ms = now_mono_ms.saturating_sub(first_entry.appended_mono_ms);
                 if age_ms < streaming_min_age_ms {
                     min_wait = min_wait.min(streaming_min_age_ms - age_ms);
                     continue;
@@ -747,20 +839,22 @@ impl MobileEpochSpool {
             let mut accum_bytes = 0usize;
             let mut cur_id = start_id;
             while cur_id < total && plans.len() < max_frames {
-                if unsealed && streaming_min_age_ms > 0 {
-                    let appended_ms = sp.entries[cur_id as usize].appended_mono_ms;
-                    if now_mono_ms.saturating_sub(appended_ms) < streaming_min_age_ms {
-                        break;
-                    }
+                let Some(entry) = sp.entry(cur_id) else {
+                    break;
+                };
+                if unsealed
+                    && streaming_min_age_ms > 0
+                    && now_mono_ms.saturating_sub(entry.appended_mono_ms) < streaming_min_age_ms
+                {
+                    break;
                 }
+                let rec_bytes = 4 + LTP_FRAME_HEADER_LEN + (entry.payload_len as usize);
                 let Some(plan) = sp.plan_read(cur_id) else {
                     break;
                 };
                 if matches!(plan, FrameReadPlan::Disk { .. }) {
                     has_disk = true;
                 }
-                let rec_bytes =
-                    4 + LTP_FRAME_HEADER_LEN + (sp.entries[cur_id as usize].payload_len as usize);
                 plans.push(plan);
                 cur_id += 1;
                 accum_bytes += rec_bytes;
@@ -803,10 +897,7 @@ impl MobileEpochSpool {
                 plans,
                 has_disk: false,
             }) => {
-                let mut frames = Vec::with_capacity(plans.len());
-                for p in plans {
-                    frames.push(execute_read_plan(p)?);
-                }
+                let frames = execute_read_plans(plans)?;
                 Ok(BackfillBatchPoll::Batch {
                     epoch,
                     first_frame_id,
@@ -819,16 +910,10 @@ impl MobileEpochSpool {
                 plans,
                 has_disk: true,
             }) => {
-                let res = tokio::task::spawn_blocking(move || {
-                    let mut out = Vec::with_capacity(plans.len());
-                    for p in plans {
-                        out.push(execute_read_plan(p)?);
-                    }
-                    Ok::<Vec<SpooledFrame>, String>(out)
-                })
-                .await
-                .map_err(|e| format!("backfill disk read join error: {e}"))
-                .and_then(|inner| inner);
+                let res = tokio::task::spawn_blocking(move || execute_read_plans(plans))
+                    .await
+                    .map_err(|e| format!("backfill disk read join error: {e}"))
+                    .and_then(|inner| inner);
                 match res {
                     Ok(frames) => Ok(BackfillBatchPoll::Batch {
                         epoch,
@@ -1000,6 +1085,62 @@ fn execute_read_plan(plan: FrameReadPlan) -> Result<SpooledFrame, String> {
     }
 }
 
+/// Coalesces consecutive contiguous disk reads on the same spool file into one `pread` + `Bytes::slice`.
+fn execute_read_plans(plans: Vec<FrameReadPlan>) -> Result<Vec<SpooledFrame>, String> {
+    let mut out = Vec::with_capacity(plans.len());
+    let mut iter = plans.into_iter().peekable();
+    while let Some(plan) = iter.next() {
+        match plan {
+            FrameReadPlan::Hot(frame) => out.push(frame),
+            FrameReadPlan::Disk { file, entry } => {
+                let run_start = entry.file_offset;
+                let mut run_bytes = LTP_FRAME_HEADER_LEN + entry.payload_len as usize;
+                let mut run_entries = vec![entry];
+
+                while let Some(FrameReadPlan::Disk {
+                    file: next_file,
+                    entry: next_entry,
+                }) = iter.peek()
+                {
+                    let Some(expected_off) = run_start.checked_add(run_bytes as u64) else {
+                        break;
+                    };
+                    if !Arc::ptr_eq(&file, next_file) || next_entry.file_offset != expected_off {
+                        break;
+                    }
+                    let next_total = LTP_FRAME_HEADER_LEN + next_entry.payload_len as usize;
+                    let Some(new_run_bytes) = run_bytes.checked_add(next_total) else {
+                        break;
+                    };
+                    run_bytes = new_run_bytes;
+                    if let Some(FrameReadPlan::Disk { entry: next, .. }) = iter.next() {
+                        run_entries.push(next);
+                    }
+                }
+
+                let mut buf = vec![0u8; run_bytes];
+                read_exact_at(&file, run_start, &mut buf)
+                    .map_err(|e| format!("spool read at {run_start} ({run_bytes}B): {e}"))?;
+                let slab = Bytes::from(buf);
+                let mut cursor = 0usize;
+                for item in run_entries {
+                    let hdr_end = cursor + LTP_FRAME_HEADER_LEN;
+                    let frame_end = hdr_end + item.payload_len as usize;
+                    let header = LtpFrameHeader::decode(&slab[cursor..hdr_end])?;
+                    let annexb = slab.slice(hdr_end..frame_end);
+                    out.push(SpooledFrame {
+                        header,
+                        annexb,
+                        appended_mono_ms: item.appended_mono_ms,
+                    });
+                    cursor = frame_end;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn is_disk_full_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::StorageFull {
         return true;
@@ -1060,9 +1201,18 @@ mod tests {
         assert!(spool.hot_ram_bytes() <= 2 << 20);
         assert_eq!(spool.unacked_frames(), 32);
 
-        // Halve budget under memory pressure cleanly.
+        // Halve budget under memory pressure: reclaimable RAM evicts synchronously, while
+        // remaining unspilled RAM drains asynchronously via `luma-mobile-spill`.
         spool.set_memory_pressure(true);
-        assert!(spool.hot_ram_bytes() <= 1 << 20);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while spool.hot_ram_bytes() > (1 << 20) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            spool.hot_ram_bytes() <= 1 << 20,
+            "async memory-pressure spill did not drain to <= 1 MiB, got {}",
+            spool.hot_ram_bytes()
+        );
 
         // Frame 0 evicted from hot tail -> read from epoch_7.bin seamlessly.
         let f0 = spool.read_frame(7, 0).expect("read 0").expect("present");
@@ -1228,5 +1378,274 @@ mod tests {
             cursor_after_err, 0,
             "failed backfill disk read must rewind next_backfill_id back to first_frame_id"
         );
+    }
+
+    #[test]
+    fn spool_memory_pressure_evicts_reclaimable_immediately_and_spills_async() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = MobileEpochSpool::new(dir.path().to_path_buf(), 2 << 20);
+        assert!(spool.begin_epoch(11).expect("begin"));
+
+        // Push 16 frames (~2 MiB). Pre-spill them to disk while keeping RAM hot (evict_budget = 2 MiB),
+        // then confirm `set_memory_pressure(true)` evicts the already-spilled frames synchronously
+        // even while `spill_op_lock` is held (proving no blocking disk I/O on the caller thread).
+        for fid in 0..16u32 {
+            let payload = Bytes::from(vec![(fid + 1) as u8; 128 * 1024]);
+            assert_eq!(
+                spool.append_frame(11, mk_hdr(11, fid), payload).unwrap(),
+                SpoolAppendOutcome::Appended
+            );
+        }
+        while spool
+            .shared
+            .spill_one_batch_toward(0, 2 << 20)
+            .unwrap_or(false)
+        {}
+        assert!(spool.hot_ram_bytes() > (1 << 20));
+        {
+            let _hold_spill = spool.shared.spill_op_lock.lock().unwrap();
+            spool.set_memory_pressure(true);
+            assert!(
+                spool.hot_ram_bytes() <= (1 << 20),
+                "reclaimable already-spilled RAM must evict synchronously without touching spill_op_lock"
+            );
+        }
+
+        // Now reset pressure, append fresh unspilled frames exceeding 1 MiB, hold spill_op_lock,
+        // call set_memory_pressure(true) (must return immediately without deadlocking), then
+        // release spill_op_lock and verify background worker drains RAM <= 1 MiB asynchronously.
+        spool.set_memory_pressure(false);
+        assert!(spool.begin_epoch(12).expect("begin 12"));
+        for fid in 0..12u32 {
+            let payload = Bytes::from(vec![(fid + 3) as u8; 128 * 1024]);
+            assert_eq!(
+                spool.append_frame(12, mk_hdr(12, fid), payload).unwrap(),
+                SpoolAppendOutcome::Appended
+            );
+        }
+        {
+            let _hold_spill = spool.shared.spill_op_lock.lock().unwrap();
+            spool.set_memory_pressure(true);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while spool.hot_ram_bytes() > (1 << 20) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            spool.hot_ram_bytes() <= (1 << 20),
+            "background worker must asynchronously drain unspilled RAM to <= 1 MiB"
+        );
+        for fid in 0..12u32 {
+            let f = spool.read_frame(12, fid).unwrap().expect("frame present");
+            assert_eq!(f.header.frame_id, fid);
+            assert_eq!(f.annexb[0], (fid + 3) as u8);
+        }
+    }
+
+    #[tokio::test]
+    async fn spool_watermark_trims_acked_prefix_across_thousands_of_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = MobileEpochSpool::new(dir.path().to_path_buf(), 1 << 20);
+        assert!(spool.begin_epoch(55).expect("begin"));
+
+        let total_frames = 2_500u32;
+        for fid in 0..total_frames {
+            // Mix small & larger frames so both RAM and spilled disk entries get trimmed.
+            let len = if fid % 50 == 0 { 64 * 1024 } else { 1024 };
+            let payload = Bytes::from(vec![(fid % 251) as u8; len]);
+            assert_eq!(
+                spool.append_frame(55, mk_hdr(55, fid), payload).unwrap(),
+                SpoolAppendOutcome::Appended
+            );
+            // Periodically advance watermark with out-of-order/duplicate regressions mixed in.
+            if fid >= 64 && fid % 100 == 0 {
+                let wm = fid - 32;
+                assert!(!spool.update_watermark(55, wm, false));
+                // Duplicate and regressed watermarks are no-ops.
+                assert!(!spool.update_watermark(55, wm, false));
+                assert!(!spool.update_watermark(55, wm.saturating_sub(10), false));
+                let (base, len_entries, ram_front_ok) = {
+                    let guard = spool.shared.inner.lock().unwrap();
+                    let sp = guard.get(&55).unwrap();
+                    (
+                        sp.base_frame_id,
+                        sp.entries.len(),
+                        sp.ram_order.front().is_none_or(|&id| id >= sp.base_frame_id),
+                    )
+                };
+                assert_eq!(base, wm);
+                assert_eq!(len_entries, (fid + 1 - wm) as usize);
+                assert!(ram_front_ok, "ram_order must contain no stale ids < base_frame_id");
+            }
+        }
+
+        // Seal and verify total_frames preserves base_frame_id + entries.len().
+        assert_eq!(spool.seal_epoch(55), Some(total_frames));
+
+        // Trim all remaining frames except the last 10, then read them via backfill.
+        let keep_from = total_frames - 10;
+        assert!(!spool.update_watermark(55, keep_from, false));
+        {
+            let guard = spool.shared.inner.lock().unwrap();
+            let sp = guard.get(&55).unwrap();
+            assert_eq!(sp.base_frame_id, keep_from);
+            assert_eq!(sp.entries.len(), 10);
+            assert!(sp.entry(keep_from - 1).is_none());
+        }
+        assert_eq!(spool.unacked_frames(), 10);
+        assert!(spool.read_frame(55, keep_from - 1).unwrap().is_none());
+
+        let poll = spool
+            .next_backfill_batch_async(u64::MAX, 0, 1024 * 1024, 32)
+            .await
+            .expect("backfill tail");
+        match poll {
+            BackfillBatchPoll::Batch {
+                epoch,
+                first_frame_id,
+                frames,
+            } => {
+                assert_eq!(epoch, 55);
+                assert_eq!(first_frame_id, keep_from);
+                assert_eq!(frames.len(), 10);
+                for (i, f) in frames.iter().enumerate() {
+                    let expected_fid = keep_from + i as u32;
+                    assert_eq!(f.header.frame_id, expected_fid);
+                    assert_eq!(f.annexb[0], (expected_fid % 251) as u8);
+                }
+            }
+            other => panic!("expected tail batch, got {other:?}"),
+        }
+
+        // Advance watermark to all frames (without complete yet): entries shrinks to 0 cleanly.
+        assert!(!spool.update_watermark(55, total_frames + 5, false));
+        {
+            let guard = spool.shared.inner.lock().unwrap();
+            let sp = guard.get(&55).unwrap();
+            assert_eq!(sp.base_frame_id, total_frames);
+            assert_eq!(sp.entries.len(), 0);
+            assert!(sp.ram_order.is_empty());
+            assert_eq!(sp.hot_tail_bytes, 0);
+        }
+        assert_eq!(spool.unacked_frames(), 0);
+        assert!(spool.update_watermark(55, total_frames, true));
+    }
+
+    #[tokio::test]
+    async fn spool_coalesces_adjacent_disk_reads_and_handles_gaps_and_mixed_batches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = MobileEpochSpool::new(dir.path().to_path_buf(), 1 << 20);
+        assert!(spool.begin_epoch(88).expect("begin"));
+
+        // Push 16 frames (2 MiB total -> first frames spill contiguously to disk while tail stays hot).
+        for fid in 0..16u32 {
+            let payload = Bytes::from(vec![(fid as u8).wrapping_mul(7).wrapping_add(3); 128 * 1024]);
+            assert_eq!(
+                spool.append_frame(88, mk_hdr(88, fid), payload).unwrap(),
+                SpoolAppendOutcome::Appended
+            );
+        }
+        while spool
+            .shared
+            .spill_one_batch_toward(0, 1 << 20)
+            .unwrap_or(false)
+        {}
+
+        // 1. Contiguous multi-frame disk batch via next_backfill_batch_async:
+        //    verify exact headers, timestamps, payloads, AND backing-buffer coalescing.
+        let poll = spool
+            .next_backfill_batch_async(u64::MAX, 0, 1024 * 1024, 6)
+            .await
+            .expect("coalesced disk batch");
+        let frames = match poll {
+            BackfillBatchPoll::Batch {
+                epoch: 88,
+                first_frame_id: 0,
+                frames,
+            } => frames,
+            other => panic!("expected coalesced batch, got {other:?}"),
+        };
+        assert_eq!(frames.len(), 6);
+        for (idx, f) in frames.iter().enumerate() {
+            let fid = idx as u32;
+            let expected_hdr = mk_hdr(88, fid);
+            assert_eq!(f.header.frame_id, fid);
+            assert_eq!(f.header.capture_utc_us, expected_hdr.capture_utc_us);
+            assert_eq!(f.annexb.len(), 128 * 1024);
+            let expected_byte = (fid as u8).wrapping_mul(7).wrapping_add(3);
+            assert!(f.annexb.iter().all(|&b| b == expected_byte));
+            if idx > 0 {
+                // Consecutive slices from one coalesced Bytes buffer sit exactly header+payload apart.
+                let prev_end = frames[idx - 1].annexb.as_ptr() as usize + frames[idx - 1].annexb.len();
+                let cur_start = f.annexb.as_ptr() as usize;
+                assert_eq!(
+                    cur_start,
+                    prev_end + LTP_FRAME_HEADER_LEN,
+                    "contiguous disk frames must slice one coalesced Bytes buffer"
+                );
+            }
+        }
+
+        // 2. Non-contiguous disk entries + mixed Hot/Disk + cross-file boundary in execute_read_plans.
+        assert!(spool.begin_epoch(89).expect("begin 89"));
+        for fid in 0..10u32 {
+            let payload = Bytes::from(vec![(fid as u8).wrapping_add(0x40); 128 * 1024]);
+            assert_eq!(
+                spool.append_frame(89, mk_hdr(89, fid), payload).unwrap(),
+                SpoolAppendOutcome::Appended
+            );
+        }
+        while spool
+            .shared
+            .spill_one_batch_toward(0, 1 << 20)
+            .unwrap_or(false)
+        {}
+        // Open a second independent spool file to exercise cross-segment Arc<File> boundary.
+        let other_spool = EpochSpool::open(dir.path(), 90).expect("open 90");
+        let other_hdr = mk_hdr(90, 0);
+        let other_payload = Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut raw = Vec::with_capacity(LTP_FRAME_HEADER_LEN + other_payload.len());
+        raw.extend_from_slice(&other_hdr.encode());
+        raw.extend_from_slice(&other_payload);
+        write_all_at(&other_spool.file, 0, &raw).expect("write seg 90");
+
+        let mixed_plans = {
+            let guard = spool.shared.inner.lock().unwrap();
+            let sp = guard.get(&89).unwrap();
+            let d0 = sp.plan_read(0).expect("disk 0");
+            let d2 = sp.plan_read(2).expect("disk 2 (gap over 1)");
+            let hot_tail = sp.plan_read(9).expect("hot 9");
+            assert!(matches!(d0, FrameReadPlan::Disk { .. }));
+            assert!(matches!(d2, FrameReadPlan::Disk { .. }));
+            assert!(matches!(hot_tail, FrameReadPlan::Hot(_)));
+            vec![
+                d0,
+                FrameReadPlan::Disk {
+                    file: Arc::clone(&other_spool.file),
+                    entry: DiskFrameEntry {
+                        file_offset: 0,
+                        payload_len: other_payload.len() as u32,
+                        appended_mono_ms: 1234,
+                    },
+                },
+                hot_tail,
+                d2,
+            ]
+        };
+        let mixed = execute_read_plans(mixed_plans).expect("mixed read plans");
+        assert_eq!(mixed.len(), 4);
+        assert_eq!(mixed[0].header.epoch, 89);
+        assert_eq!(mixed[0].header.frame_id, 0);
+        assert_eq!(mixed[0].annexb[0], 0x40);
+        assert_eq!(mixed[1].header.epoch, 90);
+        assert_eq!(mixed[1].header.frame_id, 0);
+        assert_eq!(mixed[1].annexb.as_ref(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(mixed[1].appended_mono_ms, 1234);
+        assert_eq!(mixed[2].header.epoch, 89);
+        assert_eq!(mixed[2].header.frame_id, 9);
+        assert_eq!(mixed[2].annexb[0], 0x49);
+        assert_eq!(mixed[3].header.epoch, 89);
+        assert_eq!(mixed[3].header.frame_id, 2);
+        assert_eq!(mixed[3].annexb[0], 0x42);
     }
 }

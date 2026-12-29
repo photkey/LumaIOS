@@ -1,7 +1,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use iroh::SecretKey;
 use iroh::tls::CaTlsConfig;
@@ -9,6 +9,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+static EMPTY_RELAY_TOKEN_WARNED: AtomicBool = AtomicBool::new(false);
 
 const fn non_empty_or(opt: Option<&'static str>, fallback: &'static str) -> &'static str {
     match opt {
@@ -76,6 +77,90 @@ pub fn default_udp_relay_addr() -> String {
 /// empty when unconfigured).
 pub fn default_relay_token() -> String {
     env_or_default("LUMA_RELAY_TOKEN", DEFAULT_RELAY_TOKEN)
+}
+
+#[inline]
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Returns `true` when `target` (IP, `SocketAddr`, `host:port`, or URL) resolves to loopback.
+pub(crate) fn is_loopback_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        return is_loopback_ip(sa.ip());
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return is_loopback_ip(ip);
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((v6, after))
+                if after.is_empty()
+                    || after.strip_prefix(':').is_some_and(|p| {
+                        !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
+                    }) =>
+            {
+                v6
+            }
+            _ => return false,
+        }
+    } else if let Some((h, port)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        h
+    } else {
+        host_port
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return is_loopback_ip(ip);
+    }
+    let normalized = host.trim_end_matches('.');
+    normalized.eq_ignore_ascii_case("localhost")
+        || normalized
+            .rsplit_once('.')
+            .is_some_and(|(prefix, tld)| !prefix.is_empty() && tld.eq_ignore_ascii_case("localhost"))
+}
+
+#[inline]
+fn should_warn_empty_relay_token(target: &str, token: &str) -> bool {
+    token.trim().is_empty() && !target.trim().is_empty() && !is_loopback_target(target)
+}
+
+/// Logs a one-time warning when a relay endpoint is configured against a non-loopback target
+/// without an authentication token.
+pub(crate) fn warn_if_empty_relay_token(component: &str, target: &str, token: &str) {
+    if !should_warn_empty_relay_token(target, token) {
+        return;
+    }
+    if !EMPTY_RELAY_TOKEN_WARNED.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            component,
+            target = target.trim(),
+            "relay configured against non-loopback address with an empty token; \
+             set LUMA_DEFAULT_RELAY_TOKEN / state/relay_token at build time or LUMA_RELAY_TOKEN at runtime"
+        );
+    }
 }
 
 fn load_relay_ca_pem() -> Option<String> {
@@ -173,7 +258,7 @@ pub fn load_or_create_secret_key(path: &Path) -> Result<SecretKey, String> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key = SecretKey::generate();
-            write_file_atomic_inner(path, &key.to_bytes(), true)?;
+            write_secret_file_atomic(path, &key.to_bytes())?;
             Ok(key)
         }
         Err(e) => Err(format!("read secret key '{}': {e}", path.display())),
@@ -183,6 +268,12 @@ pub fn load_or_create_secret_key(path: &Path) -> Result<SecretKey, String> {
 /// Atomically writes `bytes` to `path` via a sibling temporary file + rename.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_file_atomic_inner(path, bytes, false)
+}
+
+/// Atomically writes secret `bytes` to `path` via a sibling temporary file + rename,
+/// restricting permissions to owner-only (`0o600`) on Unix.
+pub fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file_atomic_inner(path, bytes, true)
 }
 
 fn write_file_atomic_inner(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
@@ -418,11 +509,11 @@ mod tests {
         assert!(!DEFAULT_UDP_RELAY_ADDR.is_empty());
         assert!(DEFAULT_UDP_RELAY_ADDR.parse::<std::net::SocketAddr>().is_ok());
         assert!(!DEFAULT_RELAY_TOKEN.contains(['\r', '\n']));
-        if option_env!("LUMA_DEFAULT_RELAY_TOKEN").is_some()
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../state/relay_token")
-                .is_file()
-        {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let has_local_token_file = ["../../state/relay_token", "../../Luma/state/relay_token"]
+            .iter()
+            .any(|rel| manifest_dir.join(rel).is_file());
+        if option_env!("LUMA_DEFAULT_RELAY_TOKEN").is_some() || has_local_token_file {
             assert!(
                 DEFAULT_RELAY_TOKEN.len() >= 32,
                 "build.rs must inject configured LUMA_DEFAULT_RELAY_TOKEN"
@@ -516,5 +607,87 @@ AiEA0nuKZbxV+INmiaF8AiOUTyXAVy3P91PvhLseyCIL3kQ=
         let mut flipped = *b"0123456789abcdef";
         flipped[15] ^= 0x01;
         assert!(!constant_time_eq(b"0123456789abcdef", &flipped));
+    }
+
+    #[test]
+    fn write_secret_file_atomic_writes_atomically_with_owner_only_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("paired_host.json");
+        write_secret_file_atomic(&target, br#"{"token":"first"}"#).expect("first write");
+        write_secret_file_atomic(&target, br#"{"token":"second"}"#).expect("overwrite");
+        assert_eq!(
+            std::fs::read(&target).expect("read"),
+            br#"{"token":"second"}"#
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temporary files should remain");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret file must be owner-only (0o600)");
+        }
+    }
+
+    #[test]
+    fn loopback_target_detection_and_empty_token_warning_gate() {
+        for loopback in [
+            "127.0.0.1",
+            "127.0.1.5:39411",
+            "::1",
+            "[::1]:3340",
+            "::ffff:127.0.0.1",
+            "https://[::ffff:127.0.0.1]:3340/relay",
+            "localhost",
+            "localhost:39411",
+            "https://LOCALHOST.:3340",
+            "http://sub.localhost:8080/path",
+        ] {
+            assert!(
+                is_loopback_target(loopback),
+                "expected loopback for '{loopback}'"
+            );
+            assert!(
+                !should_warn_empty_relay_token(loopback, ""),
+                "must not warn on loopback '{loopback}'"
+            );
+        }
+
+        for remote in [
+            "101.132.79.194:39411",
+            "https://101.132.79.194:3340",
+            "relay.example.com:39411",
+            "https://notlocalhost:3340",
+            "[2001:db8::1]:39411",
+            "https://[::ffff:101.132.79.194]:3340",
+        ] {
+            assert!(
+                !is_loopback_target(remote),
+                "expected non-loopback for '{remote}'"
+            );
+            assert!(
+                should_warn_empty_relay_token(remote, ""),
+                "must warn on empty token for '{remote}'"
+            );
+            assert!(
+                should_warn_empty_relay_token(remote, "   "),
+                "must warn on whitespace token for '{remote}'"
+            );
+            assert!(
+                !should_warn_empty_relay_token(remote, "configured-token"),
+                "must not warn when token is present for '{remote}'"
+            );
+        }
+
+        assert!(!should_warn_empty_relay_token("", ""));
+        assert!(!is_loopback_target(""));
+        assert!(!is_loopback_target(".localhost"));
+        assert!(!is_loopback_target("127.0.0.1:"));
+        assert!(!is_loopback_target("localhost:"));
+        assert!(!is_loopback_target("[::1]:"));
+        assert!(!is_loopback_target("[::1]extra"));
     }
 }

@@ -1,4 +1,5 @@
 use std::cell::UnsafeCell;
+#[cfg(any(test, feature = "test-utils"))]
 use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -6,8 +7,11 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(test, feature = "test-utils"))]
+use std::time::Instant;
 
+#[cfg(any(test, feature = "test-utils"))]
 use bytes::Bytes;
 use iroh::endpoint::transports::{
     AddrKind, CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
@@ -16,13 +20,16 @@ use iroh::endpoint::transports::{
 use iroh::{EndpointId, SecretKey};
 use iroh_base::{CustomAddr, Signature};
 use n0_watcher::Watchable;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
+#[cfg(any(test, feature = "test-utils"))]
+use tokio::sync::mpsc;
 
 use crate::clock::clock_mono_us;
 use crate::protocol::LumaRoutingMode;
 
 pub const LUMALAN0_TRANSPORT_ID: u64 = 0x4C55_4D41_4C41_4E30;
 pub const LUMAUDP2_TRANSPORT_ID: u64 = 0x4C55_4D41_5544_5032;
+#[cfg(any(test, feature = "test-utils"))]
 pub const SIM_TRANSPORT_ID: u64 = 0x4C55_4D41_5349_4D30;
 
 pub const LUMAUDP2_MAGIC: u8 = 0x4C;
@@ -198,6 +205,7 @@ pub fn peer_short_id(id: &EndpointId) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Encodes `[16B ipv6/v4-mapped][2B port BE][4B scope_id BE][4B if_hint BE]` (26B inline).
+#[cfg(not(target_os = "ios"))]
 pub fn encode_lumalan0_addr(addr: SocketAddr, if_hint: u32) -> CustomAddr {
     let mut raw = [0u8; 26];
     let v6_octets = match addr.ip() {
@@ -215,6 +223,7 @@ pub fn encode_lumalan0_addr(addr: SocketAddr, if_hint: u32) -> CustomAddr {
     CustomAddr::from_parts(LUMALAN0_TRANSPORT_ID, &raw)
 }
 
+#[cfg(not(target_os = "ios"))]
 pub fn decode_lumalan0_addr(addr: &CustomAddr) -> Option<(SocketAddr, u32)> {
     if addr.id() != LUMALAN0_TRANSPORT_ID || addr.data().len() != 26 {
         return None;
@@ -233,8 +242,10 @@ pub fn decode_lumalan0_addr(addr: &CustomAddr) -> Option<(SocketAddr, u32)> {
     Some((sa, if_hint))
 }
 
+#[cfg(not(target_os = "ios"))]
 static LAN_NETWORK_HANDLE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(target_os = "ios"))]
 #[inline]
 pub fn current_lan_network_handle() -> u64 {
     LAN_NETWORK_HANDLE.load(Ordering::Acquire)
@@ -242,6 +253,7 @@ pub fn current_lan_network_handle() -> u64 {
 
 /// Sets the Android `Network.networkHandle` (`TRANSPORT_WIFI` / `TRANSPORT_ETHERNET`) used
 /// exclusively by `LUMALAN0` sockets via `android_setsocknetwork(network, fd)`.
+#[cfg(not(target_os = "ios"))]
 pub fn set_lan_network_handle(handle: i64) {
     let val = if handle <= 0 { 0 } else { handle as u64 };
     LAN_NETWORK_HANDLE.store(val, Ordering::Release);
@@ -362,39 +374,14 @@ pub fn send_target_addr(is_v6: bool, canonical_dst: SocketAddr) -> SocketAddr {
     }
 }
 
-fn bind_nonblocking_udp(
-    rt: &tokio::runtime::Handle,
-    loopback_only: bool,
-    lan_handle: u64,
-) -> io::Result<(Arc<tokio::net::UdpSocket>, SocketAddr, bool)> {
-    let (sock, is_v6) = if loopback_only {
-        (
-            socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )?,
-            false,
-        )
-    } else {
-        match socket2::Socket::new(
-            socket2::Domain::IPV6,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        ) {
-            Ok(s) => (s, true),
-            Err(_) => (
-                socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    Some(socket2::Protocol::UDP),
-                )?,
-                false,
-            ),
-        }
-    };
-    if is_v6 {
-        let _ = sock.set_only_v6(false);
+fn configure_and_bind_udp(
+    domain: socket2::Domain,
+    bind_addr: SocketAddr,
+    dual_stack: bool,
+) -> io::Result<socket2::Socket> {
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if dual_stack {
+        sock.set_only_v6(false)?;
     }
     if sock.set_recv_buffer_size(CUSTOM_UDP_SOCKET_BUF_BYTES).is_err() {
         let _ = sock.set_recv_buffer_size(CUSTOM_UDP_SOCKET_FALLBACK_BUF_BYTES);
@@ -403,14 +390,43 @@ fn bind_nonblocking_udp(
         let _ = sock.set_send_buffer_size(CUSTOM_UDP_SOCKET_FALLBACK_BUF_BYTES);
     }
     sock.set_nonblocking(true)?;
-    let bind_addr: SocketAddr = if loopback_only {
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-    } else if is_v6 {
-        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
-    } else {
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-    };
     sock.bind(&bind_addr.into())?;
+    Ok(sock)
+}
+
+fn bind_nonblocking_udp(
+    rt: &tokio::runtime::Handle,
+    loopback_only: bool,
+    lan_handle: u64,
+) -> io::Result<(Arc<tokio::net::UdpSocket>, SocketAddr, bool)> {
+    let (sock, is_v6) = if loopback_only {
+        (
+            configure_and_bind_udp(
+                socket2::Domain::IPV4,
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                false,
+            )?,
+            false,
+        )
+    } else {
+        // Require dual-stack IPv6 setup + bind([::]:0) together; if either fails (e.g. IPV6_V6ONLY
+        // locked or IPv6 disabled at interface level), drop the IPv6 socket and fall back to IPv4.
+        match configure_and_bind_udp(
+            socket2::Domain::IPV6,
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+            true,
+        ) {
+            Ok(s) => (s, true),
+            Err(_) => (
+                configure_and_bind_udp(
+                    socket2::Domain::IPV4,
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+                    false,
+                )?,
+                false,
+            ),
+        }
+    };
     let std_sock: std::net::UdpSocket = sock.into();
     disable_windows_udp_connreset(&std_sock);
     let tokio_sock = {
@@ -424,6 +440,7 @@ fn bind_nonblocking_udp(
     Ok((Arc::new(tokio_sock), local_sa, is_v6))
 }
 
+#[cfg(not(target_os = "ios"))]
 #[derive(Debug)]
 struct LanSocketState {
     rt_handle: tokio::runtime::Handle,
@@ -435,6 +452,7 @@ struct LanSocketState {
     loopback_only: bool,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl LanSocketState {
     fn current_socket(&self) -> (Arc<tokio::net::UdpSocket>, bool) {
         let desired = current_lan_network_handle();
@@ -474,12 +492,14 @@ impl LanSocketState {
 /// Dedicated `LUMALAN0` custom transport that binds directly to the Wi-Fi / Ethernet interface
 /// (via `android_setsocknetwork` on Android without `bindProcessToNetwork`) so LAN frames
 /// bypass cellular default routes cleanly.
+#[cfg(not(target_os = "ios"))]
 #[derive(Debug, Clone)]
 pub struct LumaLanTransport {
     loopback_only: bool,
     state: Arc<Mutex<Option<Arc<LanSocketState>>>>,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl LumaLanTransport {
     #[must_use]
     pub fn new(loopback_only: bool) -> Self {
@@ -498,6 +518,7 @@ impl LumaLanTransport {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl CustomTransport for LumaLanTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
         let rt_handle = tokio::runtime::Handle::current();
@@ -523,6 +544,7 @@ impl CustomTransport for LumaLanTransport {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[derive(Debug)]
 struct LumaLanEndpoint {
     state: Arc<LanSocketState>,
@@ -530,6 +552,7 @@ struct LumaLanEndpoint {
     cached_local: Option<CustomAddr>,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl CustomEndpoint for LumaLanEndpoint {
     fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
         self.state.local_addrs.watch()
@@ -614,11 +637,66 @@ impl CustomEndpoint for LumaLanEndpoint {
     }
 }
 
+/// Sends GSO-split UDP chunks without duplicating already-transmitted leading chunks when
+/// a later chunk hits `WouldBlock`: returns `Poll::Pending` only before any chunk has been sent,
+/// otherwise drops the remaining tail best-effort (`Poll::Ready(Ok(()))`) for QUIC loss recovery.
+fn poll_send_chunks_no_dup<'a, I, FSend, FReady>(
+    cx: &mut Context,
+    chunks: I,
+    mut try_send: FSend,
+    mut poll_ready: FReady,
+) -> Poll<io::Result<()>>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+    FSend: FnMut(&'a [u8]) -> io::Result<usize>,
+    FReady: FnMut(&mut Context) -> Poll<io::Result<()>>,
+{
+    const MAX_WOULDBLOCK_RETRIES: usize = 4;
+    let mut sent_any = false;
+    for chunk in chunks {
+        let mut retries = 0usize;
+        loop {
+            match try_send(chunk) {
+                Ok(_) => {
+                    sent_any = true;
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => match poll_ready(cx) {
+                    Poll::Pending => {
+                        return if sent_any {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Pending
+                        };
+                    }
+                    Poll::Ready(Ok(())) => {
+                        retries += 1;
+                        if retries >= MAX_WOULDBLOCK_RETRIES {
+                            return if sent_any {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                cx.waker().wake_by_ref();
+                                Poll::Pending
+                            };
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                },
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+    }
+    Poll::Ready(Ok(()))
+}
+
+#[cfg(not(target_os = "ios"))]
 #[derive(Debug)]
 struct LumaLanSender {
     state: Arc<LanSocketState>,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl LumaLanSender {
     fn poll_send_chunks(
         &self,
@@ -636,25 +714,16 @@ impl LumaLanSender {
         let (sock, is_v6) = self.state.current_socket();
         let dst_sa = send_target_addr(is_v6, canonical_socket_addr(dst_sa));
         let seg_size = segment_size.unwrap_or(contents.len()).max(1);
-        for chunk in contents.chunks(seg_size) {
-            loop {
-                match sock.try_send_to(chunk, dst_sa) {
-                    Ok(_) => break,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        match sock.poll_send_ready(cx) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Ok(())) => continue,
-                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        }
-                    }
-                    Err(err) => return Poll::Ready(Err(err)),
-                }
-            }
-        }
-        Poll::Ready(Ok(()))
+        poll_send_chunks_no_dup(
+            cx,
+            contents.chunks(seg_size),
+            |chunk| sock.try_send_to(chunk, dst_sa),
+            |cx| sock.poll_send_ready(cx),
+        )
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl CustomSender for LumaLanSender {
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
         decode_lumalan0_addr(addr).is_some()
@@ -1305,6 +1374,11 @@ impl LumaUdpRelayTransport {
         loopback_only: bool,
     ) -> Self {
         let relay_addr = relay_addr.map(canonical_socket_addr);
+        if let Some(sa) = relay_addr
+            && relay_token.trim().is_empty()
+        {
+            crate::crypto::warn_if_empty_relay_token("lumaudp2", &sa.to_string(), &relay_token);
+        }
         let initial_addrs = relay_addr
             .map(|sa| vec![encode_lumaudp2_addr(sa, peer_short_id(&secret_key.public()))])
             .unwrap_or_default();
@@ -1338,6 +1412,11 @@ impl LumaUdpRelayTransport {
 
     pub fn set_relay_config(&self, relay_addr: Option<SocketAddr>, relay_token: String) {
         let canon = relay_addr.map(canonical_socket_addr);
+        if let Some(sa) = canon
+            && relay_token.trim().is_empty()
+        {
+            crate::crypto::warn_if_empty_relay_token("lumaudp2", &sa.to_string(), &relay_token);
+        }
         let unchanged = {
             let cur_addr = *self
                 .inner
@@ -1610,6 +1689,16 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
         if bufs.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let needed = bufs
+            .iter()
+            .map(|b| b.len())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(LUMAUDP2_FWD_HDR_LEN)
+            .max(4096);
+        if self.scratch.len() < needed {
+            self.scratch.resize(needed, 0);
+        }
         // Register the recv waker BEFORE sampling `socket` so a concurrent cellular rebind never
         // misses waking `poll_recv`.
         self.inner.recv_waker.register(cx.waker());
@@ -1828,38 +1917,30 @@ impl LumaUdpRelaySender {
         let mut stack_pkt = [0u8; 1536];
         let mut heap_pkt: Vec<u8> = Vec::new();
         let short_id_le = dst_short_id.to_le_bytes();
-        for chunk in contents.chunks(seg_size) {
-            let pkt_len = LUMAUDP2_FWD_HDR_LEN + chunk.len();
-            let wire: &[u8] = if pkt_len <= stack_pkt.len() {
-                stack_pkt[0] = LUMAUDP2_MAGIC;
-                stack_pkt[1] = LUMAUDP2_MSG_FWD_DATA;
-                stack_pkt[2..10].copy_from_slice(&short_id_le);
-                stack_pkt[10..pkt_len].copy_from_slice(chunk);
-                &stack_pkt[..pkt_len]
-            } else {
-                heap_pkt.clear();
-                heap_pkt.reserve(pkt_len);
-                heap_pkt.push(LUMAUDP2_MAGIC);
-                heap_pkt.push(LUMAUDP2_MSG_FWD_DATA);
-                heap_pkt.extend_from_slice(&short_id_le);
-                heap_pkt.extend_from_slice(chunk);
-                &heap_pkt
-            };
-            loop {
-                match sock.try_send_to(wire, relay_sa) {
-                    Ok(_) => break,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        match sock.poll_send_ready(cx) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Ok(())) => continue,
-                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        }
-                    }
-                    Err(err) => return Poll::Ready(Err(err)),
-                }
-            }
-        }
-        Poll::Ready(Ok(()))
+        poll_send_chunks_no_dup(
+            cx,
+            contents.chunks(seg_size),
+            |chunk| {
+                let pkt_len = LUMAUDP2_FWD_HDR_LEN + chunk.len();
+                let wire: &[u8] = if pkt_len <= stack_pkt.len() {
+                    stack_pkt[0] = LUMAUDP2_MAGIC;
+                    stack_pkt[1] = LUMAUDP2_MSG_FWD_DATA;
+                    stack_pkt[2..10].copy_from_slice(&short_id_le);
+                    stack_pkt[10..pkt_len].copy_from_slice(chunk);
+                    &stack_pkt[..pkt_len]
+                } else {
+                    heap_pkt.clear();
+                    heap_pkt.reserve(pkt_len);
+                    heap_pkt.push(LUMAUDP2_MAGIC);
+                    heap_pkt.push(LUMAUDP2_MSG_FWD_DATA);
+                    heap_pkt.extend_from_slice(&short_id_le);
+                    heap_pkt.extend_from_slice(chunk);
+                    &heap_pkt
+                };
+                sock.try_send_to(wire, relay_sa)
+            },
+            |cx| sock.poll_send_ready(cx),
+        )
     }
 }
 
@@ -1947,7 +2028,11 @@ impl LumaPathSelector {
     fn classify_kind(kind: AddrKind, force_relay: bool) -> Option<(PathTier, i128)> {
         match kind {
             AddrKind::IpV4 | AddrKind::IpV6 => (!force_relay).then_some((PathTier::Primary, 0)),
-            AddrKind::Custom(id) if id == LUMALAN0_TRANSPORT_ID || id == SIM_TRANSPORT_ID => {
+            #[cfg(any(test, feature = "test-utils"))]
+            AddrKind::Custom(id) if id == SIM_TRANSPORT_ID => {
+                (!force_relay).then_some((PathTier::Primary, 0))
+            }
+            AddrKind::Custom(id) if id == LUMALAN0_TRANSPORT_ID => {
                 (!force_relay).then_some((PathTier::Primary, 0))
             }
             AddrKind::Custom(id) if id == LUMAUDP2_TRANSPORT_ID => {
@@ -2023,6 +2108,7 @@ impl PathSelector for LumaPathSelector {
 // SimImpairedTransport (in-process packet-loss, bandwidth & RTT simulator)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone)]
 pub struct SimImpairmentConfig {
     pub drop_rate: f64,
@@ -2033,6 +2119,7 @@ pub struct SimImpairmentConfig {
     pub enabled: bool,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for SimImpairmentConfig {
     fn default() -> Self {
         Self {
@@ -2046,12 +2133,14 @@ impl Default for SimImpairmentConfig {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 struct SimPacket {
     from: CustomAddr,
     data: Bytes,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 struct SimLinkState {
     config: SimImpairmentConfig,
@@ -2059,6 +2148,7 @@ struct SimLinkState {
     pacer_cursor: Instant,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl SimLinkState {
     fn next_rand_f64(&mut self) -> f64 {
         let mut x = self.prng;
@@ -2070,11 +2160,13 @@ impl SimLinkState {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone)]
 struct SimEndpointEntry {
     tx: mpsc::UnboundedSender<SimPacket>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone)]
 pub struct SimImpairedNetwork {
     peers: Arc<Mutex<HashMap<EndpointId, SimEndpointEntry>>>,
@@ -2082,6 +2174,7 @@ pub struct SimImpairedNetwork {
     rt: tokio::runtime::Handle,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl SimImpairedNetwork {
     pub fn new(config: SimImpairmentConfig) -> Self {
         Self {
@@ -2116,11 +2209,13 @@ impl SimImpairedNetwork {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[must_use]
 pub fn encode_sim_addr(id: EndpointId) -> CustomAddr {
     CustomAddr::from_parts(SIM_TRANSPORT_ID, &id.as_bytes()[..26])
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 pub struct SimImpairedTransport {
     id: EndpointId,
@@ -2129,6 +2224,7 @@ pub struct SimImpairedTransport {
     network: SimImpairedNetwork,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl CustomTransport for SimImpairedTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
         let rx = self
@@ -2146,6 +2242,7 @@ impl CustomTransport for SimImpairedTransport {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 struct SimImpairedEndpoint {
     id: EndpointId,
@@ -2154,6 +2251,7 @@ struct SimImpairedEndpoint {
     network: SimImpairedNetwork,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl CustomEndpoint for SimImpairedEndpoint {
     fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
         self.local_addrs.watch()
@@ -2224,12 +2322,14 @@ impl CustomEndpoint for SimImpairedEndpoint {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 struct SimImpairedSender {
     id: EndpointId,
     network: SimImpairedNetwork,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl CustomSender for SimImpairedSender {
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
         addr.id() == SIM_TRANSPORT_ID && addr.data().len() == 26
@@ -2705,6 +2805,7 @@ mod tests {
         assert_eq!(forced_relay_only, Some("relay"));
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[tokio::test]
     async fn dual_stack_non_loopback_lan_and_udp_relay_send_to_ipv4_loopback() {
         // Bind a plain IPv4 listener on 127.0.0.1 and verify dual-stack (loopback_only: false)
@@ -2913,6 +3014,7 @@ mod tests {
         relay_task.await.unwrap();
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[tokio::test]
     async fn non_tokio_thread_rebind_spoof_rejection_and_lease_expiry() {
         crate::crypto::ensure_rustls_crypto_provider();
@@ -3647,5 +3749,209 @@ mod tests {
         );
         assert_eq!(decode_lumaudp2_rebind(&pkt, "wrong-token"), None);
         assert_eq!(decode_lumaudp2_rebind(&[LUMAUDP2_MAGIC, LUMAUDP2_MSG_REBIND], tok), None);
+    }
+
+    #[test]
+    fn poll_send_chunks_no_dup_prevents_mid_batch_gso_duplication() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let chunks: [&[u8]; 3] = [b"seg0", b"seg1", b"seg2"];
+
+        // 1. First chunk WouldBlock + Pending -> returns Poll::Pending, nothing sent.
+        let mut sent = Vec::new();
+        let res = poll_send_chunks_no_dup(
+            &mut cx,
+            chunks,
+            |_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            |_| Poll::Pending,
+        );
+        assert!(res.is_pending());
+        assert!(sent.is_empty());
+
+        // 2. Chunk 0 succeeds, chunk 1 hits WouldBlock + Pending -> Ready(Ok(())), tail dropped,
+        //    so caller never re-sends chunk 0.
+        let mut attempt = 0usize;
+        let res = poll_send_chunks_no_dup(
+            &mut cx,
+            chunks,
+            |c| {
+                attempt += 1;
+                if attempt == 1 {
+                    sent.push(c.to_vec());
+                    Ok(c.len())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            },
+            |_| Poll::Pending,
+        );
+        assert!(matches!(res, Poll::Ready(Ok(()))));
+        assert_eq!(sent, vec![b"seg0".to_vec()]);
+        assert_eq!(attempt, 2, "must not attempt seg2 after mid-batch Pending");
+
+        // 3. Mid-batch WouldBlock followed by poll_ready == Ready(Ok(())) retries and completes all.
+        sent.clear();
+        let mut blocked_once = false;
+        let res = poll_send_chunks_no_dup(
+            &mut cx,
+            chunks,
+            |c| {
+                if c == b"seg1" && !blocked_once {
+                    blocked_once = true;
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                } else {
+                    sent.push(c.to_vec());
+                    Ok(c.len())
+                }
+            },
+            |_| Poll::Ready(Ok(())),
+        );
+        assert!(matches!(res, Poll::Ready(Ok(()))));
+        assert_eq!(
+            sent,
+            vec![b"seg0".to_vec(), b"seg1".to_vec(), b"seg2".to_vec()]
+        );
+
+        // 4. Hard I/O error propagates even after chunk 0 succeeded.
+        let mut idx = 0usize;
+        let res = poll_send_chunks_no_dup(
+            &mut cx,
+            chunks,
+            |c| {
+                idx += 1;
+                if idx == 1 {
+                    Ok(c.len())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                }
+            },
+            |_| Poll::Pending,
+        );
+        assert!(matches!(
+            res,
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[test]
+    fn poll_send_chunks_no_dup_handles_spurious_ready_retry_exhaustion() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingWaker(AtomicUsize);
+        impl std::task::Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let chunks: [&[u8]; 3] = [b"seg0", b"seg1", b"seg2"];
+
+        // 1. sent_any == false: poll_ready falsely reports Ready(Ok(())) repeatedly ->
+        //    exits after MAX_WOULDBLOCK_RETRIES (4) false readies, self-wakes, returns Pending.
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let mut send_calls = 0usize;
+        let mut ready_calls = 0usize;
+        let res = poll_send_chunks_no_dup(
+            &mut cx,
+            chunks,
+            |_| {
+                send_calls += 1;
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            },
+            |_| {
+                ready_calls += 1;
+                Poll::Ready(Ok(()))
+            },
+        );
+        assert!(res.is_pending());
+        assert_eq!(ready_calls, 4);
+        assert_eq!(send_calls, 4);
+        assert_eq!(wakes.0.load(Ordering::Acquire), 1);
+
+        // 2. sent_any == true: chunk 0 succeeds, chunk 1 hits spurious Ready(Ok(())) 4 times ->
+        //    exits with Ready(Ok(())) dropping tail without self-waking or attempting seg2.
+        wakes.0.store(0, Ordering::Release);
+        let mut sent = Vec::new();
+        let mut ready_calls = 0usize;
+        let mut saw_seg2 = false;
+        let res = poll_send_chunks_no_dup(
+            &mut cx,
+            chunks,
+            |c| {
+                if c == b"seg0" {
+                    sent.push(c.to_vec());
+                    Ok(c.len())
+                } else {
+                    if c == b"seg2" {
+                        saw_seg2 = true;
+                    }
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            },
+            |_| {
+                ready_calls += 1;
+                Poll::Ready(Ok(()))
+            },
+        );
+        assert!(matches!(res, Poll::Ready(Ok(()))));
+        assert_eq!(sent, vec![b"seg0".to_vec()]);
+        assert_eq!(ready_calls, 4);
+        assert!(!saw_seg2);
+        assert_eq!(wakes.0.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn lumaudp2_poll_recv_grows_scratch_dynamically_for_large_datagrams() {
+        const TEST_TOK: &str = "large-scratch-token";
+        let mock_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_sa = mock_relay.local_addr().unwrap();
+
+        let sk = SecretKey::from_bytes(&[0x33u8; 32]);
+        let tr = LumaUdpRelayTransport::new(sk, Some(relay_sa), TEST_TOK.into(), true);
+        let mut ep = tr.bind().expect("bind");
+
+        let large_payload: Vec<u8> = (0..6000usize).map(|i| (i % 251) as u8).collect();
+        let expected_payload = large_payload.clone();
+
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
+            let req = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
+            let ack = encode_lumaudp2_reg_ack(req.req_id, TEST_TOK);
+            mock_relay.send_to(&ack, peer).await.unwrap();
+
+            let mut fwd = Vec::with_capacity(LUMAUDP2_FWD_HDR_LEN + large_payload.len());
+            fwd.push(LUMAUDP2_MAGIC);
+            fwd.push(LUMAUDP2_MSG_FWD_DATA);
+            fwd.extend_from_slice(&0xCAFE_BABEu64.to_le_bytes());
+            fwd.extend_from_slice(&large_payload);
+            mock_relay.send_to(&fwd, peer).await.unwrap();
+        });
+
+        let mut storage = vec![0u8; 6144];
+        let mut metas = [noq_udp::RecvMeta::default()];
+        let dummy = encode_lumaudp2_addr(relay_sa, 0);
+        let mut infos = [RecvInfo::new(dummy, None)];
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut slices = [IoSliceMut::new(&mut storage)];
+                ep.poll_recv(cx, &mut slices, &mut metas, &mut infos)
+            }),
+        )
+        .await
+        .expect("recv large datagram")
+        .expect("poll_recv ok");
+
+        assert_eq!(got, 1);
+        assert_eq!(metas[0].len, expected_payload.len());
+        assert_eq!(&storage[..metas[0].len], expected_payload.as_slice());
+        relay_task.await.unwrap();
     }
 }

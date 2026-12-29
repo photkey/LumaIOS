@@ -525,6 +525,7 @@ impl HostShared {
                 }
             }
         }
+        #[cfg(any(test, feature = "test-utils"))]
         if !cfg.custom_transports.is_empty() {
             addr.addrs.insert(TransportAddr::Custom(
                 crate::transport_iroh::encode_sim_addr(peer_id),

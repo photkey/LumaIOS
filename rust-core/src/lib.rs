@@ -651,38 +651,44 @@ mod tests {
 
     #[test]
     fn video_post_params_and_control_frame_roundtrip() {
-        use crate::protocol::{
-            ExposureMode, HostMsg, PRESET_SMART_ANTI_BLUR, PersistedPairedDevice,
-            PersistedPairedStore, VideoPostParams, encode_ctrl_msg,
-        };
+        use crate::protocol::{ExposureMode, HostMsg, encode_ctrl_msg};
 
-        let post = VideoPostParams {
-            denoise_strength: 1200,
-            color_temp: -800,
-            brightness: 700,
-            ..VideoPostParams::low_light()
+        #[cfg(feature = "host")]
+        {
+            use crate::protocol::{
+                PRESET_SMART_ANTI_BLUR, PersistedPairedDevice, PersistedPairedStore,
+                VideoPostParams,
+            };
+
+            let post = VideoPostParams {
+                denoise_strength: 1200,
+                color_temp: -800,
+                brightness: 700,
+                ..VideoPostParams::low_light()
+            }
+            .clamped();
+            assert_eq!(post.denoise_strength, 1000);
+            assert_eq!(post.color_temp, -500);
+            assert_eq!(post.brightness, 500);
+
+            let store = PersistedPairedStore {
+                schema_version: crate::protocol::PAIRED_STORE_SCHEMA_VERSION,
+                devices: vec![PersistedPairedDevice {
+                    device_id: "582910473621".to_string(),
+                    peer_endpoint_id: "abc".to_string(),
+                    alias: "主视角".to_string(),
+                    saved_selection: None,
+                    mirror_vertical: false,
+                    active_preset: PRESET_SMART_ANTI_BLUR.to_string(),
+                    saved_post: VideoPostParams::smart_anti_blur(),
+                }],
+            };
+            assert_eq!(store.schema_version, 5);
+            let encoded = serde_json::to_string(&store).expect("encode store");
+            let parsed: PersistedPairedStore =
+                serde_json::from_str(&encoded).expect("decode store");
+            assert_eq!(parsed, store);
         }
-        .clamped();
-        assert_eq!(post.denoise_strength, 1000);
-        assert_eq!(post.color_temp, -500);
-        assert_eq!(post.brightness, 500);
-
-        let store = PersistedPairedStore {
-            schema_version: crate::protocol::PAIRED_STORE_SCHEMA_VERSION,
-            devices: vec![PersistedPairedDevice {
-                device_id: "582910473621".to_string(),
-                peer_endpoint_id: "abc".to_string(),
-                alias: "主视角".to_string(),
-                saved_selection: None,
-                mirror_vertical: false,
-                active_preset: PRESET_SMART_ANTI_BLUR.to_string(),
-                saved_post: VideoPostParams::smart_anti_blur(),
-            }],
-        };
-        assert_eq!(store.schema_version, 5);
-        let encoded = serde_json::to_string(&store).expect("encode store");
-        let parsed: PersistedPairedStore = serde_json::from_str(&encoded).expect("decode store");
-        assert_eq!(parsed, store);
 
         for msg in [
             HostMsg::RebalanceExposure {
@@ -742,14 +748,17 @@ mod tests {
     #[test]
     fn decoupled_1080p_portrait_profile_selection_policy() {
         use crate::protocol::{
-            MODE_RECORD, MediaProfile, VideoPostParams, compute_default_bitrate_bps,
-            is_full_frame_aspect, is_standard_widescreen, live_profile_priority_key,
-            record_profile_priority_key,
+            MODE_RECORD, MediaProfile, compute_default_bitrate_bps, is_full_frame_aspect,
+            is_standard_widescreen, live_profile_priority_key, record_profile_priority_key,
         };
 
-        let def_post = VideoPostParams::default();
-        assert_eq!(def_post, VideoPostParams::native_clear());
-        assert_eq!(def_post.denoise_strength, 0);
+        #[cfg(feature = "host")]
+        {
+            use crate::protocol::VideoPostParams;
+            let def_post = VideoPostParams::default();
+            assert_eq!(def_post, VideoPostParams::native_clear());
+            assert_eq!(def_post.denoise_strength, 0);
+        }
 
         assert!(is_standard_widescreen(1920, 1080));
         assert!(!is_standard_widescreen(1440, 1080));
