@@ -1621,4 +1621,200 @@ final class LumaCoreLogicTests: XCTestCase {
             XCTAssertTrue(isHevcSampleBufferKeyframe(sourceBuffer))
         }
     }
+
+    func testReduceIosControllerEventStorageFullZeroUnackedDisables5gAfterHysteresis() {
+        let initial = IosControllerEventState(
+            hostRequestedMode: .record,
+            activeCaptureMode: .record,
+            epoch: 7,
+            isPaired: true,
+            postStopDraining: true,
+            statusMessage: ""
+        )
+
+        let transition = reduceIosControllerEvent(
+            state: initial,
+            event: .storageFull(epoch: 7, unackedFrames: 0)
+        )
+        XCTAssertTrue(transition.handled)
+        XCTAssertEqual(transition.state.hostRequestedMode, .standby)
+        XCTAssertEqual(transition.state.activeCaptureMode, .standby)
+        XCTAssertFalse(transition.state.postStopDraining)
+        XCTAssertEqual(transition.state.statusMessage, iosStorageFullStatusMessage)
+        XCTAssertTrue(transition.invalidateClientTrack)
+        XCTAssertEqual(transition.cellularHysteresisAction, .start)
+        XCTAssertTrue(transition.endDrainBackgroundTask)
+        XCTAssertTrue(transition.syncCapturePipeline)
+        XCTAssertTrue(transition.syncCellularStandby)
+
+        // 5G hot-standby stays on during post-stop hysteresis, then disables cleanly once expired.
+        XCTAssertTrue(shouldEnableCellularHotStandby(
+            mode: transition.state.activeCaptureMode,
+            isPaired: transition.state.isPaired,
+            postStopDraining: transition.state.postStopDraining,
+            holdHysteresisActive: true
+        ))
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: transition.state.activeCaptureMode,
+            isPaired: transition.state.isPaired,
+            postStopDraining: transition.state.postStopDraining,
+            holdHysteresisActive: false
+        ))
+
+        // Unpaired storage-full cancels hysteresis and never enables 5G standby.
+        let unpaired = IosControllerEventState(
+            hostRequestedMode: .record,
+            activeCaptureMode: .record,
+            epoch: 7,
+            isPaired: false,
+            postStopDraining: true,
+            statusMessage: ""
+        )
+        let unpairedTx = reduceIosControllerEvent(
+            state: unpaired,
+            event: .storageFull(epoch: 0, unackedFrames: 10)
+        )
+        XCTAssertTrue(unpairedTx.handled)
+        XCTAssertFalse(unpairedTx.state.postStopDraining)
+        XCTAssertEqual(unpairedTx.cellularHysteresisAction, .cancel)
+        XCTAssertTrue(unpairedTx.endDrainBackgroundTask)
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: unpairedTx.state.activeCaptureMode,
+            isPaired: unpairedTx.state.isPaired,
+            postStopDraining: unpairedTx.state.postStopDraining,
+            holdHysteresisActive: false
+        ))
+
+        // Mismatched epoch or non-record mode is ignored without mutating state.
+        let wrongEpochTx = reduceIosControllerEvent(
+            state: initial,
+            event: .storageFull(epoch: 99, unackedFrames: 0)
+        )
+        XCTAssertFalse(wrongEpochTx.handled)
+        XCTAssertEqual(wrongEpochTx.state, initial)
+
+        let liveState = IosControllerEventState(
+            hostRequestedMode: .live,
+            activeCaptureMode: .live,
+            epoch: 7,
+            isPaired: true,
+            postStopDraining: false,
+            statusMessage: ""
+        )
+        let liveTx = reduceIosControllerEvent(
+            state: liveState,
+            event: .storageFull(epoch: 7, unackedFrames: 0)
+        )
+        XCTAssertFalse(liveTx.handled)
+        XCTAssertEqual(liveTx.state, liveState)
+    }
+
+    func testReduceIosControllerEventStorageFullWithUnackedHoldsDrainUntilBackfillCompletes() {
+        let initial = IosControllerEventState(
+            hostRequestedMode: .record,
+            activeCaptureMode: .record,
+            epoch: 12,
+            isPaired: true,
+            postStopDraining: false,
+            statusMessage: ""
+        )
+
+        let fullTx = reduceIosControllerEvent(
+            state: initial,
+            event: .storageFull(epoch: 12, unackedFrames: 24)
+        )
+        XCTAssertTrue(fullTx.handled)
+        XCTAssertEqual(fullTx.state.hostRequestedMode, .standby)
+        XCTAssertEqual(fullTx.state.activeCaptureMode, .standby)
+        XCTAssertTrue(fullTx.state.postStopDraining)
+        XCTAssertEqual(fullTx.state.statusMessage, iosStorageFullStatusMessage)
+        XCTAssertTrue(fullTx.invalidateClientTrack)
+        XCTAssertEqual(fullTx.cellularHysteresisAction, .start)
+        XCTAssertFalse(fullTx.endDrainBackgroundTask)
+
+        // Even after hysteresis expires, 5G standby stays active while unacked frames drain.
+        XCTAssertTrue(shouldEnableCellularHotStandby(
+            mode: fullTx.state.activeCaptureMode,
+            isPaired: fullTx.state.isPaired,
+            postStopDraining: fullTx.state.postStopDraining,
+            holdHysteresisActive: false
+        ))
+
+        // Partial drain progress keeps postStopDraining active.
+        let progressTx = reduceIosControllerEvent(
+            state: fullTx.state,
+            event: .backfillDrainStateChanged(active: true, remainingFrames: 5)
+        )
+        XCTAssertTrue(progressTx.handled)
+        XCTAssertTrue(progressTx.state.postStopDraining)
+        XCTAssertEqual(progressTx.cellularHysteresisAction, .keep)
+        XCTAssertFalse(progressTx.endDrainBackgroundTask)
+        XCTAssertTrue(progressTx.syncCellularStandby)
+
+        // Final backfill completion clears postStopDraining, ends background task, and disables 5G.
+        let doneTx = reduceIosControllerEvent(
+            state: progressTx.state,
+            event: .backfillDrainStateChanged(active: false, remainingFrames: 0)
+        )
+        XCTAssertTrue(doneTx.handled)
+        XCTAssertFalse(doneTx.state.postStopDraining)
+        XCTAssertTrue(doneTx.endDrainBackgroundTask)
+        XCTAssertFalse(doneTx.syncCapturePipeline)
+        XCTAssertTrue(doneTx.syncCellularStandby)
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: doneTx.state.activeCaptureMode,
+            isPaired: doneTx.state.isPaired,
+            postStopDraining: doneTx.state.postStopDraining,
+            holdHysteresisActive: false
+        ))
+
+        // Zero remaining frames clears drain even if active flag is still true; unpaired never re-arms drain.
+        let zeroRemTx = reduceIosControllerEvent(
+            state: progressTx.state,
+            event: .backfillDrainStateChanged(active: true, remainingFrames: 0)
+        )
+        XCTAssertFalse(zeroRemTx.state.postStopDraining)
+        XCTAssertTrue(zeroRemTx.endDrainBackgroundTask)
+
+        var unpairedProgress = doneTx.state
+        unpairedProgress.isPaired = false
+        let staleUnpairedTx = reduceIosControllerEvent(
+            state: unpairedProgress,
+            event: .backfillDrainStateChanged(active: true, remainingFrames: 12)
+        )
+        XCTAssertFalse(staleUnpairedTx.state.postStopDraining)
+    }
+
+    func testReduceIosControllerEventProtocolVersionMismatchResetsStandbyAndPreservesReason() {
+        let initial = IosControllerEventState(
+            hostRequestedMode: .record,
+            activeCaptureMode: .record,
+            epoch: 3,
+            isPaired: true,
+            postStopDraining: true,
+            statusMessage: "old status"
+        )
+        let mismatchReason = "协议版本不兼容 (桌面端 v4 / 移动端 v3)，请升级客户端"
+
+        let tx = reduceIosControllerEvent(
+            state: initial,
+            event: .protocolVersionMismatch(reason: mismatchReason)
+        )
+        XCTAssertTrue(tx.handled)
+        XCTAssertEqual(tx.state.hostRequestedMode, .standby)
+        XCTAssertEqual(tx.state.activeCaptureMode, .standby)
+        XCTAssertFalse(tx.state.postStopDraining)
+        XCTAssertEqual(tx.state.statusMessage, mismatchReason)
+        XCTAssertFalse(tx.invalidateClientTrack)
+        XCTAssertEqual(tx.cellularHysteresisAction, .cancel)
+        XCTAssertTrue(tx.endDrainBackgroundTask)
+        XCTAssertTrue(tx.syncCapturePipeline)
+        XCTAssertTrue(tx.syncCellularStandby)
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: tx.state.activeCaptureMode,
+            isPaired: tx.state.isPaired,
+            postStopDraining: tx.state.postStopDraining,
+            holdHysteresisActive: false
+        ))
+    }
 }

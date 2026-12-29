@@ -724,3 +724,101 @@ func classifyIosCameraHealthCode(_ code: String) -> IosCameraHealthKind {
     if code.hasPrefix("encoder_") || code.hasPrefix("vt_encode_error_") { return .encoderError }
     return .configFailed
 }
+
+let iosStorageFullStatusMessage = "存储空间不足 (<512MB)，已自动切回待命"
+
+enum IosCellularHysteresisAction: Equatable, Sendable {
+    case keep
+    case start
+    case cancel
+}
+
+struct IosControllerEventState: Equatable, Sendable {
+    var hostRequestedMode: CaptureMode
+    var activeCaptureMode: CaptureMode
+    var epoch: UInt32
+    var isPaired: Bool
+    var postStopDraining: Bool
+    var statusMessage: String
+}
+
+enum IosControllerEvent: Equatable, Sendable {
+    case storageFull(epoch: UInt32, unackedFrames: UInt32)
+    case backfillDrainStateChanged(active: Bool, remainingFrames: UInt32)
+    case protocolVersionMismatch(reason: String)
+}
+
+struct IosControllerEventTransition: Equatable, Sendable {
+    let state: IosControllerEventState
+    let handled: Bool
+    let invalidateClientTrack: Bool
+    let cellularHysteresisAction: IosCellularHysteresisAction
+    let endDrainBackgroundTask: Bool
+    let syncCapturePipeline: Bool
+    let syncCellularStandby: Bool
+}
+
+func reduceIosControllerEvent(
+    state: IosControllerEventState,
+    event: IosControllerEvent
+) -> IosControllerEventTransition {
+    switch event {
+    case let .storageFull(fullEpoch, unackedFrames):
+        guard state.hostRequestedMode == .record && (fullEpoch == state.epoch || fullEpoch == 0) else {
+            return IosControllerEventTransition(
+                state: state,
+                handled: false,
+                invalidateClientTrack: false,
+                cellularHysteresisAction: .keep,
+                endDrainBackgroundTask: false,
+                syncCapturePipeline: false,
+                syncCellularStandby: false
+            )
+        }
+        var next = state
+        next.hostRequestedMode = .standby
+        next.activeCaptureMode = .standby
+        let shouldDrain = state.isPaired && unackedFrames > 0
+        next.postStopDraining = shouldDrain
+        next.statusMessage = iosStorageFullStatusMessage
+        return IosControllerEventTransition(
+            state: next,
+            handled: true,
+            invalidateClientTrack: true,
+            cellularHysteresisAction: state.isPaired ? .start : .cancel,
+            endDrainBackgroundTask: !shouldDrain,
+            syncCapturePipeline: true,
+            syncCellularStandby: true
+        )
+
+    case let .backfillDrainStateChanged(active, remainingFrames):
+        var next = state
+        let draining = state.isPaired && active && remainingFrames > 0
+        next.postStopDraining = draining
+        return IosControllerEventTransition(
+            state: next,
+            handled: true,
+            invalidateClientTrack: false,
+            cellularHysteresisAction: .keep,
+            endDrainBackgroundTask: !draining && next.activeCaptureMode != .record,
+            syncCapturePipeline: false,
+            syncCellularStandby: true
+        )
+
+    case let .protocolVersionMismatch(reason):
+        var next = state
+        next.hostRequestedMode = .standby
+        next.activeCaptureMode = .standby
+        next.postStopDraining = false
+        next.statusMessage = reason
+        return IosControllerEventTransition(
+            state: next,
+            handled: true,
+            invalidateClientTrack: false,
+            cellularHysteresisAction: .cancel,
+            endDrainBackgroundTask: true,
+            syncCapturePipeline: true,
+            syncCellularStandby: true
+        )
+    }
+}

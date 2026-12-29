@@ -475,6 +475,58 @@ final class LumaController {
         }
     }
 
+    private func currentControllerEventState() -> IosControllerEventState {
+        IosControllerEventState(
+            hostRequestedMode: hostRequestedMode,
+            activeCaptureMode: activeCaptureMode,
+            epoch: epoch,
+            isPaired: isPaired && connState != .unpaired,
+            postStopDraining: postStopDraining,
+            statusMessage: statusMessage
+        )
+    }
+
+    private func applyControllerEventTransition(_ transition: IosControllerEventTransition) {
+        guard transition.handled else { return }
+        hostRequestedMode = transition.state.hostRequestedMode
+        postStopDraining = transition.state.postStopDraining
+        statusMessage = transition.state.statusMessage
+        if transition.invalidateClientTrack {
+            captureEngine?.invalidateClientTrack()
+        }
+        switch transition.cellularHysteresisAction {
+        case .keep:
+            break
+        case .start:
+            startCellularPostStopHoldHysteresis()
+        case .cancel:
+            cancelCellularPostStopHoldHysteresis()
+        }
+        if transition.endDrainBackgroundTask {
+            endDrainBackgroundTask()
+        }
+        if transition.syncCapturePipeline {
+            syncEffectiveCapturePipeline()
+        }
+        if transition.syncCellularStandby {
+            syncCellularHotStandbyGating()
+        }
+    }
+
+    private func dispatchMemoryPressure(underPressure: Bool) {
+        guard let activeClient = client else { return }
+        telemetryQueue.async {
+            activeClient.setMemoryPressure(underPressure: underPressure)
+        }
+    }
+
+    private func dispatchNetworkChange(clearLanAddrs: Bool) {
+        guard isStarted, let activeClient = client else { return }
+        telemetryQueue.async {
+            activeClient.notifyNetworkChange(clearLanAddrs: clearLanAddrs)
+        }
+    }
+
     private func syncEffectiveCapturePipeline() {
         let target = resolveEffectivePipelineTarget(
             isConnected: connState == .connected,
@@ -597,32 +649,32 @@ final class LumaController {
             }
 
         case let .storageFull(fullEpoch):
-            guard hostRequestedMode == .record && (fullEpoch == epoch || fullEpoch == 0) else {
-                break
-            }
-            hostRequestedMode = .standby
-            captureEngine?.invalidateClientTrack()
-            beginPostRecordDrainHold()
-            syncEffectiveCapturePipeline()
-            syncCellularHotStandbyGating()
-            statusMessage = "存储空间不足 (<512MB)，已自动切回待命"
+            let unackedFrames = client?.getTelemetry().unackedFrames ?? 0
+            applyControllerEventTransition(
+                reduceIosControllerEvent(
+                    state: currentControllerEventState(),
+                    event: .storageFull(epoch: fullEpoch, unackedFrames: unackedFrames)
+                )
+            )
 
         case let .protocolVersionMismatch(reason):
-            hostRequestedMode = .standby
-            postStopDraining = false
-            cancelCellularPostStopHoldHysteresis()
-            endDrainBackgroundTask()
-            statusMessage = reason
-            syncEffectiveCapturePipeline()
-            syncCellularHotStandbyGating()
+            applyControllerEventTransition(
+                reduceIosControllerEvent(
+                    state: currentControllerEventState(),
+                    event: .protocolVersionMismatch(reason: reason)
+                )
+            )
 
         case let .backfillDrainStateChanged(active, remainingFrames):
-            let draining = active && remainingFrames > 0
-            postStopDraining = draining
-            if !draining && activeCaptureMode != .record {
-                endDrainBackgroundTask()
-            }
-            syncCellularHotStandbyGating()
+            applyControllerEventTransition(
+                reduceIosControllerEvent(
+                    state: currentControllerEventState(),
+                    event: .backfillDrainStateChanged(
+                        active: active,
+                        remainingFrames: remainingFrames
+                    )
+                )
+            )
         }
     }
 
@@ -767,13 +819,13 @@ final class LumaController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.client?.setMemoryPressure(underPressure: true)
+                self.dispatchMemoryPressure(underPressure: true)
                 self.memoryPressureResetTask?.cancel()
                 self.memoryPressureResetTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(60))
                     guard !Task.isCancelled, let self else { return }
                     self.memoryPressureResetTask = nil
-                    self.client?.setMemoryPressure(underPressure: false)
+                    self.dispatchMemoryPressure(underPressure: false)
                 }
             }
         }
@@ -809,7 +861,7 @@ final class LumaController {
                 self.endDrainBackgroundTask()
                 self.memoryPressureResetTask?.cancel()
                 self.memoryPressureResetTask = nil
-                self.client?.setMemoryPressure(underPressure: false)
+                self.dispatchMemoryPressure(underPressure: false)
                 if self.isBlackoutActive, let screen = self.activeWindowScreen() {
                     if self.savedScreenBrightness == nil {
                         self.savedScreenBrightness = screen.brightness
@@ -821,6 +873,7 @@ final class LumaController {
                 let newlyAuthorized = (prevAuth != .authorized && self.cameraAuthStatus == .authorized)
                 self.captureEngine?.recoverIfNeeded(forceCapabilityRefresh: newlyAuthorized)
                 self.lanBridge?.recheckLocalNetworkIfNeeded()
+                self.dispatchNetworkChange(clearLanAddrs: false)
                 self.refreshLocalHealthMetrics()
             }
         }
