@@ -164,13 +164,11 @@ struct LumaDashboardView: View {
     }
 
     private var topBar: some View {
-        HStack {
+        HStack(spacing: 6) {
             Text("设备检测")
                 .font(.system(size: 18, weight: .semibold))
                 .tracking(-0.36)
                 .foregroundStyle(LumaPalette.textHeading)
-
-            Spacer()
 
             Button {
                 if reconnectEnabled {
@@ -187,6 +185,8 @@ struct LumaDashboardView: View {
             }
             .buttonStyle(.plain)
             .disabled(!reconnectEnabled)
+
+            Spacer()
         }
     }
 
