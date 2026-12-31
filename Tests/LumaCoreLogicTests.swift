@@ -1677,14 +1677,14 @@ final class LumaCoreLogicTests: XCTestCase {
             holdHysteresisActive: false
         ))
 
-        // Partial drain progress keeps postStopDraining active, cancels 5s fallback, and defers 45s hysteresis.
+        // Partial drain progress keeps postStopDraining active, keeps 5s fallback armed, and defers 45s hysteresis.
         let progressTx = reduceIosControllerEvent(
             state: fullTx.state,
             event: .backfillDrainStateChanged(active: true, remainingFrames: 5)
         )
         XCTAssertTrue(progressTx.handled)
         XCTAssertTrue(progressTx.state.postStopDraining)
-        XCTAssertEqual(progressTx.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(progressTx.postStopDrainFallbackAction, .start)
         XCTAssertEqual(progressTx.cellularHysteresisAction, .keep)
         XCTAssertFalse(progressTx.endDrainBackgroundTask)
         XCTAssertTrue(progressTx.syncCellularStandby)
@@ -1770,14 +1770,14 @@ final class LumaCoreLogicTests: XCTestCase {
         var drainingLive = stopToLive.state
         drainingLive.activeCaptureMode = .live
 
-        // 2. Encoder flushes while spool still has unacked frames -> stay draining, cancel 5s fallback, keep hysteresis off.
+        // 2. Encoder flushes while spool still has unacked frames -> stay draining, keep 5s fallback armed, keep hysteresis off.
         let trackEndedWithBacklog = reduceIosControllerEvent(
             state: drainingLive,
             event: .recordTrackEnded(unackedFrames: 42)
         )
         XCTAssertTrue(trackEndedWithBacklog.handled)
         XCTAssertTrue(trackEndedWithBacklog.state.postStopDraining)
-        XCTAssertEqual(trackEndedWithBacklog.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(trackEndedWithBacklog.postStopDrainFallbackAction, .start)
         XCTAssertEqual(trackEndedWithBacklog.cellularHysteresisAction, .keep)
         XCTAssertFalse(trackEndedWithBacklog.endDrainBackgroundTask)
 
@@ -1876,17 +1876,29 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertTrue(fallbackZero.endDrainBackgroundTask)
         XCTAssertTrue(fallbackZero.syncCellularStandby)
 
-        // Scenario C: 5s fallback timeout while real unacked frames are still draining keeps postStopDraining true
-        // and leaves 45s hysteresis deferred until backfillDrainStateChanged(false, 0) arrives.
+        // Scenario C: 5s fallback timeout while real unacked frames are still draining keeps postStopDraining true,
+        // re-arms the 5s periodic fallback check, and defers 45s hysteresis; a subsequent timeout observing 0 unacked
+        // frames (even if backfillDrainStateChanged was missed/reordered) releases drain and starts 45s hysteresis.
         let fallbackUnacked = reduceIosControllerEvent(
             state: stoppedState,
             event: .postStopDrainFallbackTimeout(unackedFrames: 7)
         )
         XCTAssertTrue(fallbackUnacked.handled)
         XCTAssertTrue(fallbackUnacked.state.postStopDraining)
-        XCTAssertEqual(fallbackUnacked.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(fallbackUnacked.postStopDrainFallbackAction, .start)
         XCTAssertEqual(fallbackUnacked.cellularHysteresisAction, .keep)
         XCTAssertFalse(fallbackUnacked.endDrainBackgroundTask)
+
+        let fallbackRecovered = reduceIosControllerEvent(
+            state: fallbackUnacked.state,
+            event: .postStopDrainFallbackTimeout(unackedFrames: 0)
+        )
+        XCTAssertTrue(fallbackRecovered.handled)
+        XCTAssertFalse(fallbackRecovered.state.postStopDraining)
+        XCTAssertEqual(fallbackRecovered.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(fallbackRecovered.cellularHysteresisAction, .start)
+        XCTAssertTrue(fallbackRecovered.endDrainBackgroundTask)
+        XCTAssertTrue(fallbackRecovered.syncCellularStandby)
 
         // Scenario D: Stale callback while already re-recording is ignored.
         let staleDuringRecord = reduceIosControllerEvent(
