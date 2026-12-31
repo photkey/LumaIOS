@@ -33,8 +33,9 @@ targets:
     sources:
       - path: Tests
       - path: Sources/Capture/CapturePolicy.swift
-      - path: Sources/Capture/ExposureMath.swift
       - path: Sources/Codec/HevcCsd.swift
+      - path: Sources/Codec/VideoToolboxRecoveryPolicy.swift
+      - path: Sources/Network/LanDiscoveryPolicy.swift
       - path: Sources/Network/SocketAddressFormatter.swift
       - path: Sources/UI/ScannerInteractionPolicy.swift
     settings:

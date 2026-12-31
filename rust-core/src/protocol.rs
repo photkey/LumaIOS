@@ -1539,6 +1539,246 @@ pub fn live_profile_priority_key(p: &MediaProfile) -> (bool, u8, bool, i32, bool
     )
 }
 
+#[cfg_attr(feature = "mobile", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposureAntibanding {
+    Off,
+    Hz50,
+    Hz60,
+}
+
+#[cfg_attr(feature = "mobile", derive(uniffi::Record))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatchedExposureParams {
+    pub exposure_time_ns: i64,
+    pub iso: f32,
+}
+
+const SHORT_SHUTTER_HARD_FLOOR_NS: i64 = 2_000_000;
+const SHORT_SHUTTER_KNEE_NS: i64 = 4_200_000;
+const SHORT_SHUTTER_KNEE_ISO_CAP: f64 = 2_000.0;
+const CYCLE1_ANALOG_ISO_CAP: f64 = 4_800.0;
+
+/// Graded flicker-safe anti-blur exposure solver shared identically by Android and iOS:
+/// 1. Bright light (`raw_iso < min_iso`): locks `min_iso` and shortens shutter below target.
+/// 2. Ultra-fast shutter (`target <= 2.0ms`): holds exact target shutter across `[min_iso, max_iso]`.
+/// 3. Ample indoor light (`target <= 4.2ms` and `raw_iso <= min(2000, analog_max_iso * 0.625)`):
+///    locks exact target shutter in pure analog gain.
+/// 4. Dimmer light:
+///    - `Off` (DC lighting): relaxes shutter smoothly at `<= min(4800, analog_max_iso)`.
+///    - `Hz50` (`[10ms, 20ms, 30ms]`) / `Hz60` (`[8.333333ms, 16.666667ms, 25ms, 33.333333ms]`):
+///      snaps to integer flicker-free half-cycles, using `<= 4800` on cycle 1, up to
+///      `analog_max_iso` on later cycles, then `max_iso` on the longest cycle before relaxing
+///      shutter up to `max_exposure_ns`.
+#[cfg_attr(feature = "mobile", uniffi::export)]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn solve_matched_exposure_params(
+    ae_exposure_ns: f64,
+    ae_iso: f64,
+    target_exposure_time_ns: i64,
+    min_exposure_ns: i64,
+    max_exposure_ns: i64,
+    min_iso: f32,
+    max_iso: f32,
+    analog_max_iso: f32,
+    antibanding: ExposureAntibanding,
+) -> MatchedExposureParams {
+    let safe_min_exp = min_exposure_ns.max(1);
+    let safe_max_exp = max_exposure_ns.max(safe_min_exp);
+    let clamped_target_ns = target_exposure_time_ns.clamp(safe_min_exp, safe_max_exp);
+
+    let safe_min_iso_f32: f32 = if min_iso.is_finite() {
+        min_iso.max(1.0)
+    } else {
+        50.0
+    };
+    let safe_max_iso_f32: f32 = if max_iso.is_finite() {
+        max_iso.max(safe_min_iso_f32)
+    } else {
+        safe_min_iso_f32.max(3200.0)
+    };
+    let safe_analog_max_f32: f32 = if analog_max_iso.is_finite() {
+        analog_max_iso.clamp(safe_min_iso_f32, safe_max_iso_f32)
+    } else {
+        safe_max_iso_f32
+    };
+
+    let min_iso_d = f64::from(safe_min_iso_f32);
+    let max_iso_d = f64::from(safe_max_iso_f32).max(min_iso_d);
+    let analog_max_d = f64::from(safe_analog_max_f32).clamp(min_iso_d, max_iso_d);
+
+    let safe_ae_exp_ns = if ae_exposure_ns.is_finite() {
+        ae_exposure_ns.max(1.0)
+    } else {
+        clamped_target_ns as f64
+    };
+    let safe_ae_iso = if ae_iso.is_finite() {
+        ae_iso.max(1.0)
+    } else {
+        min_iso_d
+    };
+    let total_ev = safe_ae_exp_ns * safe_ae_iso;
+    let raw_iso = total_ev / (clamped_target_ns as f64);
+
+    let clamp_ns = |raw: f64, lo: i64, hi: i64| -> i64 {
+        let lo_d = lo as f64;
+        let hi_d = hi as f64;
+        if raw.is_nan() || raw <= lo_d {
+            return lo;
+        }
+        if raw >= hi_d {
+            return hi;
+        }
+        let rounded = raw.round();
+        if rounded >= hi_d {
+            hi
+        } else if rounded <= lo_d {
+            lo
+        } else {
+            rounded as i64
+        }
+    };
+
+    let clamp_iso = |raw: f64, hi_f32: f32| -> f32 {
+        let hi = hi_f32.max(safe_min_iso_f32);
+        if !raw.is_finite() {
+            return if raw.is_sign_negative() {
+                safe_min_iso_f32
+            } else {
+                hi
+            };
+        }
+        (raw as f32).clamp(safe_min_iso_f32, hi)
+    };
+
+    if raw_iso < min_iso_d {
+        let faster_ns = clamp_ns(total_ev / min_iso_d, safe_min_exp, clamped_target_ns);
+        return MatchedExposureParams {
+            exposure_time_ns: faster_ns,
+            iso: safe_min_iso_f32,
+        };
+    }
+
+    if clamped_target_ns <= SHORT_SHUTTER_HARD_FLOOR_NS {
+        return MatchedExposureParams {
+            exposure_time_ns: clamped_target_ns,
+            iso: clamp_iso(raw_iso, safe_max_iso_f32),
+        };
+    }
+
+    let short_shutter_knee_iso = (analog_max_d * 0.625)
+        .min(SHORT_SHUTTER_KNEE_ISO_CAP)
+        .clamp(min_iso_d, analog_max_d);
+    if clamped_target_ns <= SHORT_SHUTTER_KNEE_NS && raw_iso <= short_shutter_knee_iso {
+        return MatchedExposureParams {
+            exposure_time_ns: clamped_target_ns,
+            iso: clamp_iso(raw_iso.min(short_shutter_knee_iso), safe_analog_max_f32),
+        };
+    }
+
+    let cycle1_iso_cap = analog_max_d
+        .min(CYCLE1_ANALOG_ISO_CAP)
+        .max(short_shutter_knee_iso);
+    if antibanding == ExposureAntibanding::Off {
+        let dc_shutter_ns = clamp_ns(total_ev / cycle1_iso_cap, clamped_target_ns, safe_max_exp);
+        return MatchedExposureParams {
+            exposure_time_ns: dc_shutter_ns,
+            iso: clamp_iso(total_ev / (dc_shutter_ns as f64), safe_max_iso_f32),
+        };
+    }
+
+    let raw_cycles: &[i64] = match antibanding {
+        ExposureAntibanding::Hz60 => &[8_333_333, 16_666_667, 25_000_000, 33_333_333],
+        ExposureAntibanding::Hz50 => &[10_000_000, 20_000_000, 30_000_000],
+        ExposureAntibanding::Off => unreachable!("DC Off handled above"),
+    };
+    let min_cycle_ns = clamped_target_ns.max(raw_cycles[0]);
+    let mut cycles = [0i64; 4];
+    let mut cycle_count = 0usize;
+    for &c in raw_cycles {
+        if c >= min_cycle_ns && c <= safe_max_exp {
+            cycles[cycle_count] = c;
+            cycle_count += 1;
+        }
+    }
+    let cycles = &cycles[..cycle_count];
+
+    if let Some((&first_cycle, rest_cycles)) = cycles.split_first() {
+        let iso_at_first = total_ev / (first_cycle as f64);
+        if iso_at_first <= cycle1_iso_cap {
+            return MatchedExposureParams {
+                exposure_time_ns: first_cycle,
+                iso: clamp_iso(iso_at_first, cycle1_iso_cap as f32),
+            };
+        }
+        for &cycle_ns in rest_cycles {
+            let iso_at_cycle = total_ev / (cycle_ns as f64);
+            if iso_at_cycle <= analog_max_d {
+                return MatchedExposureParams {
+                    exposure_time_ns: cycle_ns,
+                    iso: clamp_iso(iso_at_cycle, safe_analog_max_f32),
+                };
+            }
+        }
+        let longest_cycle = cycles[cycles.len() - 1];
+        let iso_at_longest = total_ev / (longest_cycle as f64);
+        if iso_at_longest <= analog_max_d {
+            return MatchedExposureParams {
+                exposure_time_ns: longest_cycle,
+                iso: clamp_iso(iso_at_longest, safe_analog_max_f32),
+            };
+        }
+        if iso_at_longest <= max_iso_d {
+            return MatchedExposureParams {
+                exposure_time_ns: longest_cycle,
+                iso: clamp_iso(iso_at_longest, safe_max_iso_f32),
+            };
+        }
+        let relaxed_ns = clamp_ns(total_ev / max_iso_d, longest_cycle, safe_max_exp);
+        return MatchedExposureParams {
+            exposure_time_ns: relaxed_ns,
+            iso: clamp_iso(total_ev / (relaxed_ns as f64), safe_max_iso_f32),
+        };
+    }
+
+    let fallback_ns = clamp_ns(total_ev / analog_max_d, clamped_target_ns, safe_max_exp);
+    MatchedExposureParams {
+        exposure_time_ns: fallback_ns,
+        iso: clamp_iso(total_ev / (fallback_ns as f64), safe_max_iso_f32),
+    }
+}
+
+/// Selects the index of the best default `MODE_RECORD` profile via [`record_profile_priority_key`].
+#[cfg_attr(feature = "mobile", uniffi::export)]
+#[must_use]
+pub fn select_default_record_profile_index(profiles: Vec<MediaProfile>) -> Option<u32> {
+    profiles
+        .iter()
+        .enumerate()
+        .max_by(|(idx_a, a), (idx_b, b)| {
+            record_profile_priority_key(a)
+                .cmp(&record_profile_priority_key(b))
+                .then_with(|| idx_b.cmp(idx_a))
+        })
+        .and_then(|(idx, _)| u32::try_from(idx).ok())
+}
+
+/// Selects the index of the best default `MODE_LIVE` profile via [`live_profile_priority_key`].
+#[cfg_attr(feature = "mobile", uniffi::export)]
+#[must_use]
+pub fn select_default_live_profile_index(profiles: Vec<MediaProfile>) -> Option<u32> {
+    profiles
+        .iter()
+        .enumerate()
+        .max_by(|(idx_a, a), (idx_b, b)| {
+            live_profile_priority_key(a)
+                .cmp(&live_profile_priority_key(b))
+                .then_with(|| idx_b.cmp(idx_a))
+        })
+        .and_then(|(idx, _)| u32::try_from(idx).ok())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackSpec {
     pub width: u16,
@@ -1856,6 +2096,8 @@ pub enum HostMsg {
 }
 
 const MAX_CTRL_FRAME_LEN: usize = 4 * 1024 * 1024;
+/// Upper bound on any unauthenticated control frame accepted prior to peer verification.
+pub const MAX_PREAUTH_CTRL_FRAME_LEN: usize = 64 * 1024;
 const CTRL_FRAME_INIT_CAP: usize = 16 * 1024;
 
 pub fn encode_ctrl_msg<T: Serialize>(msg: &T) -> Result<Vec<u8>, String> {
@@ -2236,5 +2478,353 @@ mod ctrl_framing_tests {
             .await
             .expect_err("truncated payload must fail");
         assert!(matches!(err, CtrlFrameError::Io(_)));
+    }
+
+    #[test]
+    fn solve_matched_exposure_params_covers_all_inflection_points_and_edge_cases() {
+        // 1. Bright light (< min_iso): locks min_iso and shortens shutter below target.
+        let bright = solve_matched_exposure_params(
+            1_000_000.0,
+            100.0,
+            4_000_000,
+            100_000,
+            33_333_333,
+            50.0,
+            3200.0,
+            3200.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(bright.exposure_time_ns, 2_000_000);
+        assert!((bright.iso - 50.0).abs() < 0.01);
+
+        // Extremely bright light clamps shutter at min_exposure_ns.
+        let ultra_bright = solve_matched_exposure_params(
+            10_000.0,
+            50.0,
+            4_000_000,
+            100_000,
+            33_333_333,
+            50.0,
+            3200.0,
+            3200.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(ultra_bright.exposure_time_ns, 100_000);
+        assert!((ultra_bright.iso - 50.0).abs() < 0.01);
+
+        // 2. Ultra-fast target <= 2.0ms hard floor holds exact shutter even at high ISO.
+        let floor_1ms = solve_matched_exposure_params(
+            2_000_000.0,
+            1000.0,
+            1_000_000,
+            100_000,
+            33_333_333,
+            50.0,
+            3200.0,
+            3200.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(floor_1ms.exposure_time_ns, 1_000_000);
+        assert!((floor_1ms.iso - 2000.0).abs() < 0.01);
+
+        let floor_2ms = solve_matched_exposure_params(
+            10_000_000.0,
+            1000.0,
+            2_000_000,
+            100_000,
+            33_333_333,
+            50.0,
+            6400.0,
+            3200.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(floor_2ms.exposure_time_ns, 2_000_000);
+        assert!((floor_2ms.iso - 5000.0).abs() < 0.5);
+
+        // 3. <= 4.2ms knee: min(2000, analog_max_iso * 0.625).
+        // With analog_max_iso = 6400 -> knee capped at 2000.
+        let within_knee = solve_matched_exposure_params(
+            4_200_000.0,
+            1900.0,
+            4_200_000,
+            100_000,
+            33_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(within_knee.exposure_time_ns, 4_200_000);
+        assert!((within_knee.iso - 1900.0).abs() < 0.5);
+
+        // With analog_max_iso = 1600 -> knee = 1600 * 0.625 = 1000.
+        // raw_iso = 1200 > 1000 must leave short-shutter knee and snap to 50Hz 10ms cycle.
+        let scaled_knee_exceeded = solve_matched_exposure_params(
+            4_000_000.0,
+            1200.0,
+            4_000_000,
+            100_000,
+            33_333_333,
+            50.0,
+            3200.0,
+            1600.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(scaled_knee_exceeded.exposure_time_ns, 10_000_000);
+        assert!((scaled_knee_exceeded.iso - 480.0).abs() < 0.5);
+
+        // 4. DC (Off) smooth relaxation at cycle1_iso_cap = min(4800, analog_max_iso).
+        let dc_3200 = solve_matched_exposure_params(
+            10_000_000.0,
+            3000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            3200.0,
+            3200.0,
+            ExposureAntibanding::Off,
+        );
+        assert_eq!(dc_3200.exposure_time_ns, 9_375_000);
+        assert!((dc_3200.iso - 3200.0).abs() < 0.5);
+
+        let dc_analog_cap = solve_matched_exposure_params(
+            10_000_000.0,
+            4800.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Off,
+        );
+        assert_eq!(dc_analog_cap.exposure_time_ns, 10_000_000);
+        assert!((dc_analog_cap.iso - 4800.0).abs() < 0.5);
+
+        // 5. 50Hz cycles: [10ms, 20ms, 30ms], cycle1 cap 4800, later cycles analog_max, then max_iso, then relax.
+        let hz50_c1 = solve_matched_exposure_params(
+            5_000_000.0,
+            3000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(hz50_c1.exposure_time_ns, 10_000_000);
+        assert!((hz50_c1.iso - 1500.0).abs() < 0.5);
+
+        // iso at 10ms = 6000 > 4800 -> steps to 20ms at ISO 3000 (<= analog_max 6400).
+        let hz50_c2 = solve_matched_exposure_params(
+            10_000_000.0,
+            6000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(hz50_c2.exposure_time_ns, 20_000_000);
+        assert!((hz50_c2.iso - 3000.0).abs() < 0.5);
+
+        // iso at 20ms = 7500 > analog_max 6400 -> steps to 30ms at ISO 5000 (<= analog_max 6400).
+        let hz50_c3_analog = solve_matched_exposure_params(
+            15_000_000.0,
+            10_000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(hz50_c3_analog.exposure_time_ns, 30_000_000);
+        assert!((hz50_c3_analog.iso - 5000.0).abs() < 0.5);
+
+        // iso at 30ms = 9000 in (analog_max 6400, max_iso 12800] -> holds 30ms using digital boost before relaxing shutter.
+        let hz50_c3_digital = solve_matched_exposure_params(
+            30_000_000.0,
+            9_000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(hz50_c3_digital.exposure_time_ns, 30_000_000);
+        assert!((hz50_c3_digital.iso - 9000.0).abs() < 0.5);
+
+        // Darker still: exceeds max_iso even at 30ms -> relaxes shutter toward max_exposure_ns.
+        let hz50_dark = solve_matched_exposure_params(
+            20_000_000.0,
+            10_000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            3200.0,
+            3200.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(hz50_dark.exposure_time_ns, 33_333_333);
+        assert!((hz50_dark.iso - 3200.0).abs() < 0.01);
+
+        // Single-cycle ceiling (e.g. 60fps max_exposure=16.6ms under 50Hz): uses analog_max then max_iso on 10ms before relaxing.
+        let hz50_single_cycle = solve_matched_exposure_params(
+            10_000_000.0,
+            5_500.0,
+            3_333_333,
+            100_000,
+            16_666_667,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(hz50_single_cycle.exposure_time_ns, 10_000_000);
+        assert!((hz50_single_cycle.iso - 5500.0).abs() < 0.5);
+
+        // 6. 60Hz exact cycles: [8_333_333, 16_666_667, 25_000_000, 33_333_333].
+        let hz60_c1 = solve_matched_exposure_params(
+            5_000_000.0,
+            3000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            6400.0,
+            6400.0,
+            ExposureAntibanding::Hz60,
+        );
+        assert_eq!(hz60_c1.exposure_time_ns, 8_333_333);
+        assert!((hz60_c1.iso - 1800.0).abs() < 1.0);
+
+        let hz60_c2 = solve_matched_exposure_params(
+            10_000_000.0,
+            5000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            6400.0,
+            6400.0,
+            ExposureAntibanding::Hz60,
+        );
+        assert_eq!(hz60_c2.exposure_time_ns, 16_666_667);
+        assert!((hz60_c2.iso - 3000.0).abs() < 1.0);
+
+        let hz60_c3 = solve_matched_exposure_params(
+            20_000_000.0,
+            6000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz60,
+        );
+        assert_eq!(hz60_c3.exposure_time_ns, 25_000_000);
+        assert!((hz60_c3.iso - 4800.0).abs() < 1.0);
+
+        let hz60_c4 = solve_matched_exposure_params(
+            30_000_000.0,
+            6000.0,
+            3_333_333,
+            100_000,
+            33_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz60,
+        );
+        assert_eq!(hz60_c4.exposure_time_ns, 33_333_333);
+        assert!((hz60_c4.iso - 5400.0).abs() < 1.0);
+
+        // 7. No cycle fits (e.g. 120fps max_exposure=8.3ms under 50Hz): relaxes shutter via analog_max first, then boosts ISO.
+        let high_fps_fallback = solve_matched_exposure_params(
+            8_000_000.0,
+            4000.0,
+            3_333_333,
+            100_000,
+            8_333_333,
+            50.0,
+            12800.0,
+            6400.0,
+            ExposureAntibanding::Hz50,
+        );
+        assert_eq!(high_fps_fallback.exposure_time_ns, 5_000_000);
+        assert!((high_fps_fallback.iso - 6400.0).abs() < 1.0);
+
+        // 8. NaN / Inf / zero / negative / inverted-bound safety.
+        for &(ae_exp, ae_iso, target, min_e, max_e, min_i, max_i, analog_i) in &[
+            (f64::NAN, f64::INFINITY, 3_333_333, 0, 33_333_333, f32::NAN, f32::INFINITY, f32::NAN),
+            (0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0.0),
+            (-100.0, -50.0, -1, 10_000_000, 1_000_000, 800.0, 100.0, 99999.0),
+            (1e300, 1e300, 3_333_333, 100_000, 33_333_333, 50.0, 3200.0, f32::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::NAN, 5_000_000, 100_000, 33_333_333, -10.0, f32::NAN, 10.0),
+        ] {
+            for ab in [
+                ExposureAntibanding::Off,
+                ExposureAntibanding::Hz50,
+                ExposureAntibanding::Hz60,
+            ] {
+                let res = solve_matched_exposure_params(
+                    ae_exp, ae_iso, target, min_e, max_e, min_i, max_i, analog_i, ab,
+                );
+                let lo = min_e.max(1);
+                let hi = max_e.max(lo);
+                assert!(
+                    (lo..=hi).contains(&res.exposure_time_ns),
+                    "out-of-bounds shutter {res:?}"
+                );
+                assert!(res.iso.is_finite() && res.iso >= 1.0, "non-finite iso {res:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn select_default_record_and_live_profile_index_prefers_near_1080p_4_3() {
+        assert_eq!(select_default_record_profile_index(Vec::new()), None);
+        assert_eq!(select_default_live_profile_index(Vec::new()), None);
+
+        let mk = |id: &str, w: i32, h: i32, fps: i32, hs: bool, ff: bool| MediaProfile {
+            profile_id: id.to_string(),
+            width: w,
+            height: h,
+            frames_per_second: fps,
+            bitrate_bps: compute_default_bitrate_bps(MODE_RECORD, w, h, fps),
+            lens_id: "0".to_string(),
+            constrained_high_speed: hs,
+            is_full_frame: ff,
+        };
+        let profiles = vec![
+            mk("hs_1920x1080_240", 1920, 1080, 240, true, false),
+            mk("reg_4032x3024_60", 4032, 3024, 60, false, true),
+            mk("hs_1440x1080_120", 1440, 1080, 120, true, true),
+            mk("reg_1440x1080_60", 1440, 1080, 60, false, true),
+            mk("reg_1440x1080_30", 1440, 1080, 30, false, true),
+            mk("reg_1920x1080_60", 1920, 1080, 60, false, false),
+        ];
+
+        assert_eq!(select_default_record_profile_index(profiles.clone()), Some(2));
+        assert_eq!(select_default_live_profile_index(profiles), Some(3));
+
+        // Exact ties prefer first occurrence; regular session beats constrained_high_speed at same fps.
+        let tie_profiles = vec![
+            mk("hs_1440x1080_60", 1440, 1080, 60, true, true),
+            mk("reg_1440x1080_60_first", 1440, 1080, 60, false, true),
+            mk("reg_1440x1080_60_second", 1440, 1080, 60, false, true),
+        ];
+        assert_eq!(select_default_record_profile_index(tie_profiles.clone()), Some(1));
+        assert_eq!(select_default_live_profile_index(tie_profiles), Some(1));
     }
 }

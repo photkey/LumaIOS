@@ -272,7 +272,9 @@ struct LensCandidateRankInput: Equatable, Sendable {
     let lensId: String
     let isBackFacing: Bool
     let isPreferredWide: Bool
-    let bestRecordProfile: ProfilePriorityKey?
+    let hasRecordProfile: Bool
+    let bestRecordIsFullFrame: Bool
+    let recordPriorityRank: Int
 }
 
 func selectBestLensId(candidates: [LensCandidateRankInput]) -> String {
@@ -280,23 +282,16 @@ func selectBestLensId(candidates: [LensCandidateRankInput]) -> String {
         if lhs.isBackFacing != rhs.isBackFacing {
             return !lhs.isBackFacing && rhs.isBackFacing
         }
-        let hasRecL = lhs.bestRecordProfile != nil
-        let hasRecR = rhs.bestRecordProfile != nil
-        if hasRecL != hasRecR {
-            return !hasRecL && hasRecR
+        if lhs.hasRecordProfile != rhs.hasRecordProfile {
+            return !lhs.hasRecordProfile && rhs.hasRecordProfile
         }
-        let fullL = lhs.bestRecordProfile?.isFullFrame ?? false
-        let fullR = rhs.bestRecordProfile?.isFullFrame ?? false
-        if fullL != fullR {
-            return !fullL && fullR
+        if lhs.bestRecordIsFullFrame != rhs.bestRecordIsFullFrame {
+            return !lhs.bestRecordIsFullFrame && rhs.bestRecordIsFullFrame
         }
         if lhs.isPreferredWide != rhs.isPreferredWide {
             return !lhs.isPreferredWide && rhs.isPreferredWide
         }
-        if let bestL = lhs.bestRecordProfile, let bestR = rhs.bestRecordProfile {
-            return ProfilePriorityKey.isHigherRecordPriority(bestR, bestL)
-        }
-        return false
+        return lhs.recordPriorityRank < rhs.recordPriorityRank
     }?.lensId ?? ""
 }
 
@@ -317,10 +312,9 @@ struct LocalLensSelectionPlan: Equatable, Sendable {
     let exposureCompensation: Int32
 }
 
-struct LocalLensProfileOption: Equatable, Sendable {
+struct LocalLensSelectedProfile: Equatable, Sendable {
     let profileId: String
-    let lensId: String
-    let key: ProfilePriorityKey
+    let bitrateBps: Int32
 }
 
 func planLocalLensSwitch(
@@ -329,93 +323,25 @@ func planLocalLensSwitch(
     defaultExposureCompensation: Int32,
     previousRotationAdjustmentDegrees: Int32,
     previousMirrorHorizontal: Bool,
-    liveProfiles: [LocalLensProfileOption],
-    recordProfiles: [LocalLensProfileOption]
+    bestLiveProfile: LocalLensSelectedProfile?,
+    bestRecordProfile: LocalLensSelectedProfile?
 ) -> LocalLensSelectionPlan? {
-    guard let bestLive = liveProfiles
-        .filter({ $0.lensId == targetLensId })
-        .sorted(by: { ProfilePriorityKey.isHigherLivePriority($0.key, $1.key) })
-        .first,
-        let bestRecord = recordProfiles
-        .filter({ $0.lensId == targetLensId })
-        .sorted(by: { ProfilePriorityKey.isHigherRecordPriority($0.key, $1.key) })
-        .first
+    guard let bestLive = bestLiveProfile,
+          let bestRecord = bestRecordProfile
     else {
         return nil
     }
     return LocalLensSelectionPlan(
         lensId: targetLensId,
         liveProfileId: bestLive.profileId,
-        liveBitrateBps: bestLive.key.bitrateBps,
+        liveBitrateBps: bestLive.bitrateBps,
         recordProfileId: bestRecord.profileId,
-        recordBitrateBps: bestRecord.key.bitrateBps,
+        recordBitrateBps: bestRecord.bitrateBps,
         rotationAdjustmentDegrees: previousRotationAdjustmentDegrees,
         mirrorHorizontal: previousMirrorHorizontal,
         zoomRatioX100: defaultZoomRatioX100,
         exposureCompensation: defaultExposureCompensation
     )
-}
-
-struct ProfilePriorityKey: Equatable, Sendable {
-    let isFullFrame: Bool
-    let width: Int32
-    let height: Int32
-    let framesPerSecond: Int32
-    let bitrateBps: Int32
-
-    var near1080pTier: UInt8 {
-        let short = max(0, min(width, height))
-        let pixels = Int64(max(1, width)) * Int64(max(1, height))
-        if short >= 1080 && pixels <= 2_800_000 {
-            return 2
-        } else if short >= 720 && pixels <= 2_800_000 {
-            return 1
-        } else {
-            return 0
-        }
-    }
-
-    private var shortSide1080Distance: Int32 {
-        let short = max(0, min(width, height))
-        return abs(short - 1080)
-    }
-
-    static func isHigherRecordPriority(_ lhs: ProfilePriorityKey, _ rhs: ProfilePriorityKey) -> Bool {
-        if lhs.near1080pTier != rhs.near1080pTier {
-            return lhs.near1080pTier > rhs.near1080pTier
-        }
-        if lhs.isFullFrame != rhs.isFullFrame {
-            return lhs.isFullFrame
-        }
-        if lhs.framesPerSecond != rhs.framesPerSecond {
-            return lhs.framesPerSecond > rhs.framesPerSecond
-        }
-        if lhs.shortSide1080Distance != rhs.shortSide1080Distance {
-            return lhs.shortSide1080Distance < rhs.shortSide1080Distance
-        }
-        return lhs.bitrateBps > rhs.bitrateBps
-    }
-
-    static func isHigherLivePriority(_ lhs: ProfilePriorityKey, _ rhs: ProfilePriorityKey) -> Bool {
-        let lhsLe60 = lhs.framesPerSecond <= 60
-        let rhsLe60 = rhs.framesPerSecond <= 60
-        if lhsLe60 != rhsLe60 {
-            return lhsLe60
-        }
-        if lhs.near1080pTier != rhs.near1080pTier {
-            return lhs.near1080pTier > rhs.near1080pTier
-        }
-        if lhs.isFullFrame != rhs.isFullFrame {
-            return lhs.isFullFrame
-        }
-        if lhs.framesPerSecond != rhs.framesPerSecond {
-            return lhs.framesPerSecond > rhs.framesPerSecond
-        }
-        if lhs.shortSide1080Distance != rhs.shortSide1080Distance {
-            return lhs.shortSide1080Distance < rhs.shortSide1080Distance
-        }
-        return lhs.bitrateBps > rhs.bitrateBps
-    }
 }
 
 func shouldEnableCellularHotStandby(
@@ -727,11 +653,14 @@ func classifyIosCameraHealthCode(_ code: String) -> IosCameraHealthKind {
 
 let iosStorageFullStatusMessage = "存储空间不足 (<512MB)，已自动切回待命"
 
-enum IosCellularHysteresisAction: Equatable, Sendable {
+enum IosTimerAction: Equatable, Sendable {
     case keep
     case start
     case cancel
 }
+
+typealias IosCellularHysteresisAction = IosTimerAction
+typealias IosPostStopDrainFallbackAction = IosTimerAction
 
 struct IosControllerEventState: Equatable, Sendable {
     var hostRequestedMode: CaptureMode
@@ -743,8 +672,11 @@ struct IosControllerEventState: Equatable, Sendable {
 }
 
 enum IosControllerEvent: Equatable, Sendable {
-    case storageFull(epoch: UInt32, unackedFrames: UInt32)
-    case backfillDrainStateChanged(active: Bool, remainingFrames: UInt32)
+    case setCaptureState(mode: CaptureMode, epoch: UInt32)
+    case recordTrackEnded(unackedFrames: UInt64)
+    case postStopDrainFallbackTimeout(unackedFrames: UInt64)
+    case storageFull(epoch: UInt32, unackedFrames: UInt64)
+    case backfillDrainStateChanged(active: Bool, remainingFrames: UInt64)
     case protocolVersionMismatch(reason: String)
 }
 
@@ -752,6 +684,8 @@ struct IosControllerEventTransition: Equatable, Sendable {
     let state: IosControllerEventState
     let handled: Bool
     let invalidateClientTrack: Bool
+    let closeAlignmentPreview: Bool
+    let postStopDrainFallbackAction: IosPostStopDrainFallbackAction
     let cellularHysteresisAction: IosCellularHysteresisAction
     let endDrainBackgroundTask: Bool
     let syncCapturePipeline: Bool
@@ -763,12 +697,136 @@ func reduceIosControllerEvent(
     event: IosControllerEvent
 ) -> IosControllerEventTransition {
     switch event {
+    case let .setCaptureState(newMode, newEpoch):
+        var next = state
+        let wasRecord = state.hostRequestedMode == .record
+        next.hostRequestedMode = newMode
+        next.epoch = newEpoch
+        if newMode == .record {
+            next.postStopDraining = false
+            if next.statusMessage.contains("存储空间不足") {
+                next.statusMessage = ""
+            }
+            return IosControllerEventTransition(
+                state: next,
+                handled: true,
+                invalidateClientTrack: false,
+                closeAlignmentPreview: true,
+                postStopDrainFallbackAction: .cancel,
+                cellularHysteresisAction: .cancel,
+                endDrainBackgroundTask: false,
+                syncCapturePipeline: true,
+                syncCellularStandby: true
+            )
+        }
+        if wasRecord {
+            if state.isPaired {
+                next.postStopDraining = true
+                return IosControllerEventTransition(
+                    state: next,
+                    handled: true,
+                    invalidateClientTrack: false,
+                    closeAlignmentPreview: false,
+                    postStopDrainFallbackAction: .start,
+                    cellularHysteresisAction: .cancel,
+                    endDrainBackgroundTask: false,
+                    syncCapturePipeline: true,
+                    syncCellularStandby: true
+                )
+            }
+            next.postStopDraining = false
+            return IosControllerEventTransition(
+                state: next,
+                handled: true,
+                invalidateClientTrack: false,
+                closeAlignmentPreview: false,
+                postStopDrainFallbackAction: .cancel,
+                cellularHysteresisAction: .cancel,
+                endDrainBackgroundTask: true,
+                syncCapturePipeline: true,
+                syncCellularStandby: true
+            )
+        }
+        return IosControllerEventTransition(
+            state: next,
+            handled: true,
+            invalidateClientTrack: false,
+            closeAlignmentPreview: false,
+            postStopDrainFallbackAction: .keep,
+            cellularHysteresisAction: .keep,
+            endDrainBackgroundTask: false,
+            syncCapturePipeline: true,
+            syncCellularStandby: true
+        )
+
+    case let .recordTrackEnded(unackedFrames),
+         let .postStopDrainFallbackTimeout(unackedFrames):
+        guard state.postStopDraining,
+              state.hostRequestedMode != .record,
+              state.activeCaptureMode != .record
+        else {
+            return IosControllerEventTransition(
+                state: state,
+                handled: false,
+                invalidateClientTrack: false,
+                closeAlignmentPreview: false,
+                postStopDrainFallbackAction: .keep,
+                cellularHysteresisAction: .keep,
+                endDrainBackgroundTask: false,
+                syncCapturePipeline: false,
+                syncCellularStandby: false
+            )
+        }
+        if !state.isPaired {
+            var next = state
+            next.postStopDraining = false
+            return IosControllerEventTransition(
+                state: next,
+                handled: true,
+                invalidateClientTrack: false,
+                closeAlignmentPreview: false,
+                postStopDrainFallbackAction: .cancel,
+                cellularHysteresisAction: .cancel,
+                endDrainBackgroundTask: true,
+                syncCapturePipeline: false,
+                syncCellularStandby: true
+            )
+        }
+        if unackedFrames > 0 {
+            return IosControllerEventTransition(
+                state: state,
+                handled: true,
+                invalidateClientTrack: false,
+                closeAlignmentPreview: false,
+                postStopDrainFallbackAction: .cancel,
+                cellularHysteresisAction: .keep,
+                endDrainBackgroundTask: false,
+                syncCapturePipeline: false,
+                syncCellularStandby: false
+            )
+        }
+        var next = state
+        next.postStopDraining = false
+        return IosControllerEventTransition(
+            state: next,
+            handled: true,
+            invalidateClientTrack: false,
+            closeAlignmentPreview: false,
+            postStopDrainFallbackAction: .cancel,
+            cellularHysteresisAction: .start,
+            endDrainBackgroundTask: true,
+            syncCapturePipeline: false,
+            syncCellularStandby: true
+        )
+
     case let .storageFull(fullEpoch, unackedFrames):
         guard state.hostRequestedMode == .record && (fullEpoch == state.epoch || fullEpoch == 0) else {
             return IosControllerEventTransition(
                 state: state,
                 handled: false,
                 invalidateClientTrack: false,
+                closeAlignmentPreview: false,
+                postStopDrainFallbackAction: .keep,
                 cellularHysteresisAction: .keep,
                 endDrainBackgroundTask: false,
                 syncCapturePipeline: false,
@@ -781,11 +839,20 @@ func reduceIosControllerEvent(
         let shouldDrain = state.isPaired && unackedFrames > 0
         next.postStopDraining = shouldDrain
         next.statusMessage = iosStorageFullStatusMessage
+        let hysteresisAction: IosCellularHysteresisAction = if !state.isPaired {
+            .cancel
+        } else if shouldDrain {
+            .cancel
+        } else {
+            .start
+        }
         return IosControllerEventTransition(
             state: next,
             handled: true,
             invalidateClientTrack: true,
-            cellularHysteresisAction: state.isPaired ? .start : .cancel,
+            closeAlignmentPreview: false,
+            postStopDrainFallbackAction: shouldDrain ? .start : .cancel,
+            cellularHysteresisAction: hysteresisAction,
             endDrainBackgroundTask: !shouldDrain,
             syncCapturePipeline: true,
             syncCellularStandby: true
@@ -794,12 +861,22 @@ func reduceIosControllerEvent(
     case let .backfillDrainStateChanged(active, remainingFrames):
         var next = state
         let draining = state.isPaired && active && remainingFrames > 0
+        let finishedDraining = state.postStopDraining && !draining
         next.postStopDraining = draining
+        let hysteresisAction: IosCellularHysteresisAction = if !state.isPaired {
+            .cancel
+        } else if finishedDraining && next.hostRequestedMode != .record && next.activeCaptureMode != .record {
+            .start
+        } else {
+            .keep
+        }
         return IosControllerEventTransition(
             state: next,
             handled: true,
             invalidateClientTrack: false,
-            cellularHysteresisAction: .keep,
+            closeAlignmentPreview: false,
+            postStopDrainFallbackAction: (draining || finishedDraining || !state.isPaired) ? .cancel : .keep,
+            cellularHysteresisAction: hysteresisAction,
             endDrainBackgroundTask: !draining && next.activeCaptureMode != .record,
             syncCapturePipeline: false,
             syncCellularStandby: true
@@ -815,6 +892,8 @@ func reduceIosControllerEvent(
             state: next,
             handled: true,
             invalidateClientTrack: false,
+            closeAlignmentPreview: false,
+            postStopDrainFallbackAction: .cancel,
             cellularHysteresisAction: .cancel,
             endDrainBackgroundTask: true,
             syncCapturePipeline: true,

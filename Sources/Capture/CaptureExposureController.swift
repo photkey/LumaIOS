@@ -59,21 +59,24 @@ final class CaptureExposureController: @unchecked Sendable {
         let (minDur, maxDur) = exposureDurationBounds(device: device, frameDuration: frameDuration)
         let minExpNs = max(1_000, CaptureEngine.safeDurationNs(minDur, fallback: 100_000))
         let maxExpNs = max(minExpNs, CaptureEngine.safeDurationNs(maxDur, fallback: 33_333_333))
-        let mode: ExposureAntibanding = switch antibandingMode {
+        let mode: LumaCore.ExposureAntibanding = switch antibandingMode {
         case .off: .off
         case .hz60: .hz60
         case .auto, .hz50: .hz50
         }
-        return solveMatchedExposureParams(
-            minExpNs: minExpNs,
-            maxExpNs: maxExpNs,
-            minIso: device.activeFormat.minISO,
-            maxIso: device.activeFormat.maxISO,
+        let maxIso = device.activeFormat.maxISO
+        let matched = solveMatchedExposureParams(
             aeExposureNs: aeExposureNs,
             aeIso: aeIso,
             targetExposureTimeNs: targetExposureTimeNs,
+            minExposureNs: minExpNs,
+            maxExposureNs: maxExpNs,
+            minIso: device.activeFormat.minISO,
+            maxIso: maxIso,
+            analogMaxIso: maxIso,
             antibanding: mode
         )
+        return (matched.exposureTimeNs, matched.iso)
     }
 
     private func anchorExposureInputsLocked() -> (aeExpNs: Double, aeIso: Double) {

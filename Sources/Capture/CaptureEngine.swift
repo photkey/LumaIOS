@@ -93,6 +93,7 @@ final class CaptureEngine: NSObject,
     var desiredMode: CaptureMode = .standby
     var desiredEpoch: UInt32 = 1
     var desiredEmitTrack: Bool = false
+    var pendingRecordTrackExit: Bool = false
     var cachedCapabilities: DeviceCapabilities
     var cachedLensCatalogById: [String: CachedLensFormatCatalog]
     var cachedOrderedDevices: [AVCaptureDevice]
@@ -100,7 +101,7 @@ final class CaptureEngine: NSObject,
     var primaryLensId: String
     var unsupportedProfileIds: Set<String> = []
     var activeTrackKey: ActiveTrackKey?
-    var lastEncoderRecoveryAt: TimeInterval = 0
+    var encoderRecoveryPolicy = VideoToolboxRecoveryPolicy()
 
     let capabilitiesLock = NSLock()
     private let pendingSelectionLock = NSLock()
@@ -284,6 +285,12 @@ final class CaptureEngine: NSObject,
     func applyTarget(mode: CaptureMode, epoch: UInt32, emitTrackToHost: Bool) {
         configQueue.async { [weak self] in
             guard let self else { return }
+            let leavingRecordTarget = self.desiredMode == .record && (mode != .record || !emitTrackToHost)
+            if mode == .record && emitTrackToHost {
+                self.pendingRecordTrackExit = false
+            } else if leavingRecordTarget {
+                self.pendingRecordTrackExit = true
+            }
             let skip = shouldSkipCapturePipelineApply(
                 previousMode: self.desiredMode,
                 previousEpoch: self.desiredEpoch,
@@ -300,6 +307,10 @@ final class CaptureEngine: NSObject,
             self.desiredEpoch = epoch
             self.desiredEmitTrack = emitTrackToHost
             if skip {
+                if self.pendingRecordTrackExit {
+                    self.pendingRecordTrackExit = false
+                    self.onRecordTrackEnded()
+                }
                 return
             }
             self.applyCapturePipelineLocked()
@@ -491,6 +502,9 @@ final class CaptureEngine: NSObject,
     func invalidateClientTrack() {
         configQueue.async { [weak self] in
             guard let self else { return }
+            if self.activeTrackKey?.mode == CaptureMode.record.rawValue || self.desiredMode == .record {
+                self.pendingRecordTrackExit = true
+            }
             self.activeTrackKey = nil
         }
     }
@@ -528,7 +542,7 @@ final class CaptureEngine: NSObject,
             desiredMode = .standby
             exposureController.resetAntiBlurLockLocked(engine: self)
             focusController.resetLocked()
-            teardownEncoderAndTrackLocked()
+            teardownEncoderAndTrackLocked(notifyRecordTrackEnded: false)
             if session.isRunning {
                 session.stopRunning()
             }

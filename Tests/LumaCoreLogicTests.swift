@@ -65,58 +65,6 @@ final class LumaCoreLogicTests: XCTestCase {
         )
     }
 
-    func testSolveMatchedExposureParams() {
-        let bright = solveMatchedExposureParams(
-            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
-            aeExposureNs: 1_000_000, aeIso: 100, targetExposureTimeNs: 4_000_000, antibanding: .hz50
-        )
-        XCTAssertEqual(bright.0, 2_000_000)
-        XCTAssertEqual(bright.1, 50, accuracy: 0.01)
-
-        let short = solveMatchedExposureParams(
-            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
-            aeExposureNs: 2_000_000, aeIso: 1000, targetExposureTimeNs: 1_000_000, antibanding: .hz50
-        )
-        XCTAssertEqual(short.0, 1_000_000)
-        XCTAssertEqual(short.1, 2000, accuracy: 0.01)
-
-        let dc = solveMatchedExposureParams(
-            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
-            aeExposureNs: 10_000_000, aeIso: 3000, targetExposureTimeNs: 3_333_333, antibanding: .off
-        )
-        XCTAssertEqual(dc.0, 9_375_000)
-        XCTAssertEqual(dc.1, 3200, accuracy: 0.5)
-
-        let hz50 = solveMatchedExposureParams(
-            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
-            aeExposureNs: 5_000_000, aeIso: 3000, targetExposureTimeNs: 3_333_333, antibanding: .hz50
-        )
-        XCTAssertEqual(hz50.0, 10_000_000)
-        XCTAssertEqual(hz50.1, 1500, accuracy: 0.5)
-
-        let hz60 = solveMatchedExposureParams(
-            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
-            aeExposureNs: 5_000_000, aeIso: 3000, targetExposureTimeNs: 3_333_333, antibanding: .hz60
-        )
-        XCTAssertEqual(hz60.0, 8_333_333)
-        XCTAssertEqual(hz60.1, 1800, accuracy: 1.0)
-
-        let dark = solveMatchedExposureParams(
-            minExpNs: 100_000, maxExpNs: 33_333_333, minIso: 50, maxIso: 3200,
-            aeExposureNs: 20_000_000, aeIso: 10_000, targetExposureTimeNs: 3_333_333, antibanding: .hz50
-        )
-        XCTAssertEqual(dark.0, 33_333_333)
-        XCTAssertEqual(dark.1, 3200, accuracy: 0.01)
-
-        let nonFinite = solveMatchedExposureParams(
-            minExpNs: 0, maxExpNs: 33_333_333, minIso: .nan, maxIso: .infinity,
-            aeExposureNs: .nan, aeIso: .infinity, targetExposureTimeNs: 3_333_333, antibanding: .hz50
-        )
-        XCTAssertGreaterThanOrEqual(nonFinite.0, 1)
-        XCTAssertLessThanOrEqual(nonFinite.0, 33_333_333)
-        XCTAssertTrue(nonFinite.1.isFinite && nonFinite.1 >= 1.0)
-    }
-
     func testExtractHevcCsdPrependsAnnexBStartCodes() {
         // Valid 64x64 HEVC Main profile VPS/SPS/PPS parameter sets (ISO/IEC 23008-2 / libx265).
         let vps: [UInt8] = [
@@ -173,81 +121,6 @@ final class LumaCoreLogicTests: XCTestCase {
 
         XCTAssertEqual(nalLenSize, 4)
         XCTAssertEqual(csd, expected)
-    }
-
-    func testLiveAndRecordProfilePriorityOrdering() {
-        let full12Mp30 = ProfilePriorityKey(
-            isFullFrame: true, width: 4032, height: 3024, framesPerSecond: 30,
-            bitrateBps: 25_000_000
-        )
-        let cropped4k60 = ProfilePriorityKey(
-            isFullFrame: false, width: 3840, height: 2160, framesPerSecond: 60,
-            bitrateBps: 20_000_000
-        )
-        let full4x3_1440_120 = ProfilePriorityKey(
-            isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 120,
-            bitrateBps: 24_000_000
-        )
-        let full4x3_1080_120 = ProfilePriorityKey(
-            isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 120,
-            bitrateBps: 18_000_000
-        )
-        let full4x3_1440_60 = ProfilePriorityKey(
-            isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 60,
-            bitrateBps: 12_000_000
-        )
-        let full4x3_1080_60 = ProfilePriorityKey(
-            isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 60,
-            bitrateBps: 10_000_000
-        )
-        let full4x3_1080_30 = ProfilePriorityKey(
-            isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 30,
-            bitrateBps: 6_000_000
-        )
-        let cropped1080p240 = ProfilePriorityKey(
-            isFullFrame: false, width: 1920, height: 1080, framesPerSecond: 240,
-            bitrateBps: 30_000_000
-        )
-
-        let liveSorted = [
-            full12Mp30,
-            cropped4k60,
-            full4x3_1440_120,
-            full4x3_1080_60,
-            full4x3_1440_60,
-            full4x3_1080_30,
-            cropped1080p240,
-        ].sorted(by: ProfilePriorityKey.isHigherLivePriority)
-
-        XCTAssertEqual(liveSorted, [
-            full4x3_1080_60,
-            full4x3_1440_60,
-            full4x3_1080_30,
-            full12Mp30,
-            cropped4k60,
-            full4x3_1440_120,
-            cropped1080p240,
-        ])
-
-        let recordSorted = [
-            full12Mp30,
-            cropped4k60,
-            full4x3_1440_120,
-            full4x3_1080_120,
-            full4x3_1440_60,
-            full4x3_1080_30,
-            cropped1080p240,
-        ].sorted(by: ProfilePriorityKey.isHigherRecordPriority)
-
-        XCTAssertEqual(recordSorted, [
-            full4x3_1080_120,
-            full4x3_1440_120,
-            full4x3_1440_60,
-            full4x3_1080_30,
-            cropped1080p240,
-            full12Mp30,
-            cropped4k60,
-        ])
     }
 
     func testShouldEnableCellularHotStandby() {
@@ -758,38 +631,22 @@ final class LumaCoreLogicTests: XCTestCase {
             ["front-wide:前置", "back-wide:后置"]
         )
 
-        let liveOpts = [
-            LocalLensProfileOption(
-                profileId: "front:1440x1080@30",
-                lensId: "front-wide",
-                key: ProfilePriorityKey(isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 30, bitrateBps: 5_000_000)
-            ),
-            LocalLensProfileOption(
-                profileId: "front:1440x1080@60",
-                lensId: "front-wide",
-                key: ProfilePriorityKey(isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 60, bitrateBps: 8_000_000)
-            ),
-        ]
-        let recOpts = [
-            LocalLensProfileOption(
-                profileId: "front:1440x1080@60",
-                lensId: "front-wide",
-                key: ProfilePriorityKey(isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 60, bitrateBps: 12_000_000)
-            ),
-            LocalLensProfileOption(
-                profileId: "front:1920x1080@120",
-                lensId: "front-wide",
-                key: ProfilePriorityKey(isFullFrame: false, width: 1920, height: 1080, framesPerSecond: 120, bitrateBps: 18_000_000)
-            ),
-        ]
+        let bestLive = LocalLensSelectedProfile(
+            profileId: "front:1440x1080@60",
+            bitrateBps: 8_000_000
+        )
+        let bestRecord = LocalLensSelectedProfile(
+            profileId: "front:1440x1080@60",
+            bitrateBps: 12_000_000
+        )
         let plan = planLocalLensSwitch(
             targetLensId: "front-wide",
             defaultZoomRatioX100: 100,
             defaultExposureCompensation: 0,
             previousRotationAdjustmentDegrees: 90,
             previousMirrorHorizontal: false,
-            liveProfiles: liveOpts,
-            recordProfiles: recOpts
+            bestLiveProfile: bestLive,
+            bestRecordProfile: bestRecord
         )
         XCTAssertEqual(
             plan,
@@ -812,32 +669,44 @@ final class LumaCoreLogicTests: XCTestCase {
                 defaultExposureCompensation: 0,
                 previousRotationAdjustmentDegrees: 0,
                 previousMirrorHorizontal: false,
-                liveProfiles: liveOpts,
-                recordProfiles: recOpts
+                bestLiveProfile: nil,
+                bestRecordProfile: bestRecord
+            )
+        )
+        XCTAssertNil(
+            planLocalLensSwitch(
+                targetLensId: "missing-lens",
+                defaultZoomRatioX100: 100,
+                defaultExposureCompensation: 0,
+                previousRotationAdjustmentDegrees: 0,
+                previousMirrorHorizontal: false,
+                bestLiveProfile: bestLive,
+                bestRecordProfile: nil
             )
         )
     }
 
     func testSelectBestLensId() {
-        let full1080p60 = ProfilePriorityKey(
-            isFullFrame: true, width: 1920, height: 1440, framesPerSecond: 60,
-            bitrateBps: 12_000_000
-        )
-        let full1080p120 = ProfilePriorityKey(
-            isFullFrame: true, width: 1440, height: 1080, framesPerSecond: 120,
-            bitrateBps: 18_000_000
-        )
-        let cropped1080p240 = ProfilePriorityKey(
-            isFullFrame: false, width: 1920, height: 1080, framesPerSecond: 240,
-            bitrateBps: 25_000_000
-        )
-
         // 1. Back camera always outranks front camera for initial default lens, even when front has full-frame 120fps.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "front", isBackFacing: false, isPreferredWide: false, bestRecordProfile: full1080p120),
-                    LensCandidateRankInput(lensId: "back-wide", isBackFacing: true, isPreferredWide: true, bestRecordProfile: cropped1080p240),
+                    LensCandidateRankInput(
+                        lensId: "front",
+                        isBackFacing: false,
+                        isPreferredWide: false,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: true,
+                        recordPriorityRank: 10
+                    ),
+                    LensCandidateRankInput(
+                        lensId: "back-wide",
+                        isBackFacing: true,
+                        isPreferredWide: true,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: false,
+                        recordPriorityRank: 1
+                    ),
                 ]
             ),
             "back-wide"
@@ -847,41 +716,97 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "wide", isBackFacing: true, isPreferredWide: true, bestRecordProfile: cropped1080p240),
-                    LensCandidateRankInput(lensId: "ultra", isBackFacing: true, isPreferredWide: false, bestRecordProfile: full1080p120),
+                    LensCandidateRankInput(
+                        lensId: "wide",
+                        isBackFacing: true,
+                        isPreferredWide: true,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: false,
+                        recordPriorityRank: 1
+                    ),
+                    LensCandidateRankInput(
+                        lensId: "ultra",
+                        isBackFacing: true,
+                        isPreferredWide: false,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: true,
+                        recordPriorityRank: 5
+                    ),
                 ]
             ),
             "ultra"
         )
 
-        // 3. Preferred back wide wins full-frame tie even when another back lens has higher-fps full-frame profile.
+        // 3. Preferred back wide wins full-frame tie even when another back lens has higher-ranked full-frame profile.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "ultra", isBackFacing: true, isPreferredWide: false, bestRecordProfile: full1080p120),
-                    LensCandidateRankInput(lensId: "wide", isBackFacing: true, isPreferredWide: true, bestRecordProfile: full1080p60),
+                    LensCandidateRankInput(
+                        lensId: "ultra",
+                        isBackFacing: true,
+                        isPreferredWide: false,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: true,
+                        recordPriorityRank: 10
+                    ),
+                    LensCandidateRankInput(
+                        lensId: "wide",
+                        isBackFacing: true,
+                        isPreferredWide: true,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: true,
+                        recordPriorityRank: 5
+                    ),
                 ]
             ),
             "wide"
         )
 
-        // 4. ProfilePriorityKey.isHigherRecordPriority breaks ties when neither candidate is preferred wide.
+        // 4. Higher recordPriorityRank (derived from Rust UniFFI selector) breaks ties when neither is preferred wide.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "tele", isBackFacing: true, isPreferredWide: false, bestRecordProfile: full1080p60),
-                    LensCandidateRankInput(lensId: "ultra", isBackFacing: true, isPreferredWide: false, bestRecordProfile: full1080p120),
+                    LensCandidateRankInput(
+                        lensId: "tele",
+                        isBackFacing: true,
+                        isPreferredWide: false,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: true,
+                        recordPriorityRank: 1
+                    ),
+                    LensCandidateRankInput(
+                        lensId: "ultra",
+                        isBackFacing: true,
+                        isPreferredWide: false,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: true,
+                        recordPriorityRank: 2
+                    ),
                 ]
             ),
             "ultra"
         )
 
-        // 5. Non-nil bestRecordProfile beats nil profile.
+        // 5. Lens with a record profile beats one without.
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "tele", isBackFacing: true, isPreferredWide: false, bestRecordProfile: nil),
-                    LensCandidateRankInput(lensId: "ultra", isBackFacing: true, isPreferredWide: false, bestRecordProfile: cropped1080p240),
+                    LensCandidateRankInput(
+                        lensId: "tele",
+                        isBackFacing: true,
+                        isPreferredWide: false,
+                        hasRecordProfile: false,
+                        bestRecordIsFullFrame: false,
+                        recordPriorityRank: 0
+                    ),
+                    LensCandidateRankInput(
+                        lensId: "ultra",
+                        isBackFacing: true,
+                        isPreferredWide: false,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: false,
+                        recordPriorityRank: 1
+                    ),
                 ]
             ),
             "ultra"
@@ -891,7 +816,14 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(
             selectBestLensId(
                 candidates: [
-                    LensCandidateRankInput(lensId: "front", isBackFacing: false, isPreferredWide: false, bestRecordProfile: full1080p60),
+                    LensCandidateRankInput(
+                        lensId: "front",
+                        isBackFacing: false,
+                        isPreferredWide: false,
+                        hasRecordProfile: true,
+                        bestRecordIsFullFrame: true,
+                        recordPriorityRank: 1
+                    ),
                 ]
             ),
             "front"
@@ -1622,7 +1554,7 @@ final class LumaCoreLogicTests: XCTestCase {
         }
     }
 
-    func testReduceIosControllerEventStorageFullZeroUnackedDisables5gAfterHysteresis() {
+    func testReduceIosControllerEventStorageFullZeroUnackedStartsHysteresisImmediately() {
         let initial = IosControllerEventState(
             hostRequestedMode: .record,
             activeCaptureMode: .record,
@@ -1642,6 +1574,7 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertFalse(transition.state.postStopDraining)
         XCTAssertEqual(transition.state.statusMessage, iosStorageFullStatusMessage)
         XCTAssertTrue(transition.invalidateClientTrack)
+        XCTAssertEqual(transition.postStopDrainFallbackAction, .cancel)
         XCTAssertEqual(transition.cellularHysteresisAction, .start)
         XCTAssertTrue(transition.endDrainBackgroundTask)
         XCTAssertTrue(transition.syncCapturePipeline)
@@ -1661,7 +1594,7 @@ final class LumaCoreLogicTests: XCTestCase {
             holdHysteresisActive: false
         ))
 
-        // Unpaired storage-full cancels hysteresis and never enables 5G standby.
+        // Unpaired storage-full cancels fallback and hysteresis and never enables 5G standby.
         let unpaired = IosControllerEventState(
             hostRequestedMode: .record,
             activeCaptureMode: .record,
@@ -1676,6 +1609,7 @@ final class LumaCoreLogicTests: XCTestCase {
         )
         XCTAssertTrue(unpairedTx.handled)
         XCTAssertFalse(unpairedTx.state.postStopDraining)
+        XCTAssertEqual(unpairedTx.postStopDrainFallbackAction, .cancel)
         XCTAssertEqual(unpairedTx.cellularHysteresisAction, .cancel)
         XCTAssertTrue(unpairedTx.endDrainBackgroundTask)
         XCTAssertFalse(shouldEnableCellularHotStandby(
@@ -1709,7 +1643,7 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertEqual(liveTx.state, liveState)
     }
 
-    func testReduceIosControllerEventStorageFullWithUnackedHoldsDrainUntilBackfillCompletes() {
+    func testReduceIosControllerEventStorageFullWithUnackedDefersHysteresisUntilDrainCompletes() {
         let initial = IosControllerEventState(
             hostRequestedMode: .record,
             activeCaptureMode: .record,
@@ -1719,6 +1653,8 @@ final class LumaCoreLogicTests: XCTestCase {
             statusMessage: ""
         )
 
+        // When unacked frames remain on storageFull, hysteresis MUST NOT start prematurely;
+        // postStopDraining holds 5G open and arms the 5s fallback guard.
         let fullTx = reduceIosControllerEvent(
             state: initial,
             event: .storageFull(epoch: 12, unackedFrames: 24)
@@ -1729,10 +1665,11 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertTrue(fullTx.state.postStopDraining)
         XCTAssertEqual(fullTx.state.statusMessage, iosStorageFullStatusMessage)
         XCTAssertTrue(fullTx.invalidateClientTrack)
-        XCTAssertEqual(fullTx.cellularHysteresisAction, .start)
+        XCTAssertEqual(fullTx.postStopDrainFallbackAction, .start)
+        XCTAssertEqual(fullTx.cellularHysteresisAction, .cancel)
         XCTAssertFalse(fullTx.endDrainBackgroundTask)
 
-        // Even after hysteresis expires, 5G standby stays active while unacked frames drain.
+        // 5G standby stays active strictly via postStopDraining while unacked frames drain.
         XCTAssertTrue(shouldEnableCellularHotStandby(
             mode: fullTx.state.activeCaptureMode,
             isPaired: fullTx.state.isPaired,
@@ -1740,27 +1677,36 @@ final class LumaCoreLogicTests: XCTestCase {
             holdHysteresisActive: false
         ))
 
-        // Partial drain progress keeps postStopDraining active.
+        // Partial drain progress keeps postStopDraining active, cancels 5s fallback, and defers 45s hysteresis.
         let progressTx = reduceIosControllerEvent(
             state: fullTx.state,
             event: .backfillDrainStateChanged(active: true, remainingFrames: 5)
         )
         XCTAssertTrue(progressTx.handled)
         XCTAssertTrue(progressTx.state.postStopDraining)
+        XCTAssertEqual(progressTx.postStopDrainFallbackAction, .cancel)
         XCTAssertEqual(progressTx.cellularHysteresisAction, .keep)
         XCTAssertFalse(progressTx.endDrainBackgroundTask)
         XCTAssertTrue(progressTx.syncCellularStandby)
 
-        // Final backfill completion clears postStopDraining, ends background task, and disables 5G.
+        // Final backfill completion (postStopDraining: true -> false) starts the 45s hysteresis window.
         let doneTx = reduceIosControllerEvent(
             state: progressTx.state,
             event: .backfillDrainStateChanged(active: false, remainingFrames: 0)
         )
         XCTAssertTrue(doneTx.handled)
         XCTAssertFalse(doneTx.state.postStopDraining)
+        XCTAssertEqual(doneTx.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(doneTx.cellularHysteresisAction, .start)
         XCTAssertTrue(doneTx.endDrainBackgroundTask)
         XCTAssertFalse(doneTx.syncCapturePipeline)
         XCTAssertTrue(doneTx.syncCellularStandby)
+        XCTAssertTrue(shouldEnableCellularHotStandby(
+            mode: doneTx.state.activeCaptureMode,
+            isPaired: doneTx.state.isPaired,
+            postStopDraining: doneTx.state.postStopDraining,
+            holdHysteresisActive: true
+        ))
         XCTAssertFalse(shouldEnableCellularHotStandby(
             mode: doneTx.state.activeCaptureMode,
             isPaired: doneTx.state.isPaired,
@@ -1768,12 +1714,21 @@ final class LumaCoreLogicTests: XCTestCase {
             holdHysteresisActive: false
         ))
 
-        // Zero remaining frames clears drain even if active flag is still true; unpaired never re-arms drain.
+        // Repeated backfillDrainStateChanged(active: false, 0) when already false must NOT restart hysteresis.
+        let dupDoneTx = reduceIosControllerEvent(
+            state: doneTx.state,
+            event: .backfillDrainStateChanged(active: false, remainingFrames: 0)
+        )
+        XCTAssertFalse(dupDoneTx.state.postStopDraining)
+        XCTAssertEqual(dupDoneTx.cellularHysteresisAction, .keep)
+
+        // Zero remaining frames clears drain (true -> false) and starts 45s hysteresis even if active flag is still true.
         let zeroRemTx = reduceIosControllerEvent(
             state: progressTx.state,
             event: .backfillDrainStateChanged(active: true, remainingFrames: 0)
         )
         XCTAssertFalse(zeroRemTx.state.postStopDraining)
+        XCTAssertEqual(zeroRemTx.cellularHysteresisAction, .start)
         XCTAssertTrue(zeroRemTx.endDrainBackgroundTask)
 
         var unpairedProgress = doneTx.state
@@ -1783,6 +1738,162 @@ final class LumaCoreLogicTests: XCTestCase {
             event: .backfillDrainStateChanged(active: true, remainingFrames: 12)
         )
         XCTAssertFalse(staleUnpairedTx.state.postStopDraining)
+        XCTAssertEqual(staleUnpairedTx.cellularHysteresisAction, .cancel)
+    }
+
+    func testReduceIosControllerEventStopRecordNormalDrainAndDeferredHysteresis() {
+        let recording = IosControllerEventState(
+            hostRequestedMode: .record,
+            activeCaptureMode: .record,
+            epoch: 21,
+            isPaired: true,
+            postStopDraining: false,
+            statusMessage: ""
+        )
+
+        // 1. Leaving .record -> .live arms postStopDraining + 5s fallback, NEVER starts 45s hysteresis early.
+        let stopToLive = reduceIosControllerEvent(
+            state: recording,
+            event: .setCaptureState(mode: .live, epoch: 22)
+        )
+        XCTAssertTrue(stopToLive.handled)
+        XCTAssertEqual(stopToLive.state.hostRequestedMode, .live)
+        XCTAssertEqual(stopToLive.state.epoch, 22)
+        XCTAssertTrue(stopToLive.state.postStopDraining)
+        XCTAssertEqual(stopToLive.postStopDrainFallbackAction, .start)
+        XCTAssertEqual(stopToLive.cellularHysteresisAction, .cancel)
+        XCTAssertFalse(stopToLive.endDrainBackgroundTask)
+        XCTAssertTrue(stopToLive.syncCapturePipeline)
+        XCTAssertTrue(stopToLive.syncCellularStandby)
+
+        // Simulate syncEffectiveCapturePipeline updating activeCaptureMode -> .live.
+        var drainingLive = stopToLive.state
+        drainingLive.activeCaptureMode = .live
+
+        // 2. Encoder flushes while spool still has unacked frames -> stay draining, cancel 5s fallback, keep hysteresis off.
+        let trackEndedWithBacklog = reduceIosControllerEvent(
+            state: drainingLive,
+            event: .recordTrackEnded(unackedFrames: 42)
+        )
+        XCTAssertTrue(trackEndedWithBacklog.handled)
+        XCTAssertTrue(trackEndedWithBacklog.state.postStopDraining)
+        XCTAssertEqual(trackEndedWithBacklog.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(trackEndedWithBacklog.cellularHysteresisAction, .keep)
+        XCTAssertFalse(trackEndedWithBacklog.endDrainBackgroundTask)
+
+        // 3. Long-tail backfill finishes (>45s later) -> postStopDraining: true -> false starts full 45s hysteresis now.
+        let backfillDone = reduceIosControllerEvent(
+            state: trackEndedWithBacklog.state,
+            event: .backfillDrainStateChanged(active: false, remainingFrames: 0)
+        )
+        XCTAssertTrue(backfillDone.handled)
+        XCTAssertFalse(backfillDone.state.postStopDraining)
+        XCTAssertEqual(backfillDone.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(backfillDone.cellularHysteresisAction, .start)
+        XCTAssertTrue(backfillDone.endDrainBackgroundTask)
+
+        // 4. Re-entering .record clears storage-full banner, closes alignment preview, and cancels both timers.
+        var withBanner = backfillDone.state
+        withBanner.statusMessage = iosStorageFullStatusMessage
+        let reRecord = reduceIosControllerEvent(
+            state: withBanner,
+            event: .setCaptureState(mode: .record, epoch: 23)
+        )
+        XCTAssertTrue(reRecord.handled)
+        XCTAssertEqual(reRecord.state.hostRequestedMode, .record)
+        XCTAssertEqual(reRecord.state.epoch, 23)
+        XCTAssertFalse(reRecord.state.postStopDraining)
+        XCTAssertEqual(reRecord.state.statusMessage, "")
+        XCTAssertTrue(reRecord.closeAlignmentPreview)
+        XCTAssertEqual(reRecord.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(reRecord.cellularHysteresisAction, .cancel)
+
+        // 5. Leaving .record -> .standby when already unpaired never arms drain or hysteresis.
+        let unpairedRec = IosControllerEventState(
+            hostRequestedMode: .record,
+            activeCaptureMode: .record,
+            epoch: 23,
+            isPaired: false,
+            postStopDraining: false,
+            statusMessage: ""
+        )
+        let unpairedStop = reduceIosControllerEvent(
+            state: unpairedRec,
+            event: .setCaptureState(mode: .standby, epoch: 24)
+        )
+        XCTAssertFalse(unpairedStop.state.postStopDraining)
+        XCTAssertEqual(unpairedStop.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(unpairedStop.cellularHysteresisAction, .cancel)
+        XCTAssertTrue(unpairedStop.endDrainBackgroundTask)
+    }
+
+    func testReduceIosControllerEventZeroTrackRecordExitAnd5sFallbackRelease5g() {
+        let recording = IosControllerEventState(
+            hostRequestedMode: .record,
+            activeCaptureMode: .record,
+            epoch: 30,
+            isPaired: true,
+            postStopDraining: false,
+            statusMessage: ""
+        )
+
+        // Scenario A: Track never opened (e.g. permission denied / encoder init failed / invalidated),
+        // pipeline still fires recordTrackEnded(unackedFrames: 0) -> clears drain and starts 45s hysteresis.
+        let stopTx = reduceIosControllerEvent(
+            state: recording,
+            event: .setCaptureState(mode: .standby, epoch: 31)
+        )
+        var stoppedState = stopTx.state
+        stoppedState.activeCaptureMode = .standby
+
+        let zeroTrackEnded = reduceIosControllerEvent(
+            state: stoppedState,
+            event: .recordTrackEnded(unackedFrames: 0)
+        )
+        XCTAssertTrue(zeroTrackEnded.handled)
+        XCTAssertFalse(zeroTrackEnded.state.postStopDraining)
+        XCTAssertEqual(zeroTrackEnded.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(zeroTrackEnded.cellularHysteresisAction, .start)
+        XCTAssertTrue(zeroTrackEnded.endDrainBackgroundTask)
+        XCTAssertTrue(zeroTrackEnded.syncCellularStandby)
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: zeroTrackEnded.state.activeCaptureMode,
+            isPaired: zeroTrackEnded.state.isPaired,
+            postStopDraining: zeroTrackEnded.state.postStopDraining,
+            holdHysteresisActive: false
+        ))
+
+        // Scenario B: Even if onRecordTrackEnded never arrived, 5s fallback timeout with 0 unacked frames
+        // guarantees postStopDraining clears and 5G releases after hysteresis (never stuck forever).
+        let fallbackZero = reduceIosControllerEvent(
+            state: stoppedState,
+            event: .postStopDrainFallbackTimeout(unackedFrames: 0)
+        )
+        XCTAssertTrue(fallbackZero.handled)
+        XCTAssertFalse(fallbackZero.state.postStopDraining)
+        XCTAssertEqual(fallbackZero.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(fallbackZero.cellularHysteresisAction, .start)
+        XCTAssertTrue(fallbackZero.endDrainBackgroundTask)
+        XCTAssertTrue(fallbackZero.syncCellularStandby)
+
+        // Scenario C: 5s fallback timeout while real unacked frames are still draining keeps postStopDraining true
+        // and leaves 45s hysteresis deferred until backfillDrainStateChanged(false, 0) arrives.
+        let fallbackUnacked = reduceIosControllerEvent(
+            state: stoppedState,
+            event: .postStopDrainFallbackTimeout(unackedFrames: 7)
+        )
+        XCTAssertTrue(fallbackUnacked.handled)
+        XCTAssertTrue(fallbackUnacked.state.postStopDraining)
+        XCTAssertEqual(fallbackUnacked.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(fallbackUnacked.cellularHysteresisAction, .keep)
+        XCTAssertFalse(fallbackUnacked.endDrainBackgroundTask)
+
+        // Scenario D: Stale callback while already re-recording is ignored.
+        let staleDuringRecord = reduceIosControllerEvent(
+            state: recording,
+            event: .recordTrackEnded(unackedFrames: 0)
+        )
+        XCTAssertFalse(staleDuringRecord.handled)
     }
 
     func testReduceIosControllerEventProtocolVersionMismatchResetsStandbyAndPreservesReason() {
@@ -1806,6 +1917,7 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertFalse(tx.state.postStopDraining)
         XCTAssertEqual(tx.state.statusMessage, mismatchReason)
         XCTAssertFalse(tx.invalidateClientTrack)
+        XCTAssertEqual(tx.postStopDrainFallbackAction, .cancel)
         XCTAssertEqual(tx.cellularHysteresisAction, .cancel)
         XCTAssertTrue(tx.endDrainBackgroundTask)
         XCTAssertTrue(tx.syncCapturePipeline)
@@ -1816,5 +1928,265 @@ final class LumaCoreLogicTests: XCTestCase {
             postStopDraining: tx.state.postStopDraining,
             holdHysteresisActive: false
         ))
+    }
+
+    func testLanDiscoveryPolicyDebounceAndBonjourProbeTimeout() {
+        var policy = LanDiscoveryPolicyState(debounceMs: 150)
+
+        // Cold start reconciles immediately without debounce delay.
+        XCTAssertEqual(policy.onPathUpdate(nowMs: 1_000), .reconcileImmediately)
+        let wifiSnap = LanPathSnapshot(
+            defaultPathSatisfied: true,
+            usesWiredEthernet: false,
+            usesWifi: true,
+            usesCellular: false,
+            defaultInterfaces: ["en0"],
+            defaultLanInterfaces: ["en0"],
+            defaultGateways: ["192.168.1.1"],
+            wifiLanUp: true,
+            wifiLanInterfaces: ["en0"]
+        )
+        let initialDecision = policy.reconcile(
+            snapshot: wifiSnap,
+            isStarted: true,
+            isConnected: false,
+            isLanPath: false
+        )
+        XCTAssertTrue(initialDecision.forceReportNetworkKind)
+        XCTAssertTrue(initialDecision.fingerprintChanged)
+        XCTAssertNil(initialDecision.notifyNetworkChangeClearLanAddrs)
+        XCTAssertEqual(initialDecision.browserAction, .restart)
+        XCTAssertTrue(policy.hasLanPath)
+
+        // Subsequent updates arm 150ms debounce and coalesce until deadline passes.
+        XCTAssertEqual(policy.onPathUpdate(nowMs: 1_050), .scheduleDebounce(delayMs: 150))
+        XCTAssertFalse(policy.isDebounceDue(nowMs: 1_199))
+        XCTAssertTrue(policy.isDebounceDue(nowMs: 1_200))
+
+        // Identical fingerprint produces no network-change notification or browser churn.
+        let noopDecision = policy.reconcile(
+            snapshot: wifiSnap,
+            isStarted: true,
+            isConnected: false,
+            isLanPath: false
+        )
+        XCTAssertFalse(noopDecision.forceReportNetworkKind)
+        XCTAssertFalse(noopDecision.fingerprintChanged)
+        XCTAssertNil(noopDecision.notifyNetworkChangeClearLanAddrs)
+        XCTAssertEqual(noopDecision.browserAction, .keep)
+
+        // Cellular-only change while LAN gateway/interfaces stay identical preserves LAN addrs and browser.
+        let wifiPlusCell = LanPathSnapshot(
+            defaultPathSatisfied: true,
+            usesWiredEthernet: false,
+            usesWifi: true,
+            usesCellular: true,
+            defaultInterfaces: ["en0", "pdp_ip0"],
+            defaultLanInterfaces: ["en0"],
+            defaultGateways: ["192.168.1.1"],
+            wifiLanUp: true,
+            wifiLanInterfaces: ["en0"]
+        )
+        let cellChange = policy.reconcile(
+            snapshot: wifiPlusCell,
+            isStarted: true,
+            isConnected: true,
+            isLanPath: false
+        )
+        XCTAssertTrue(cellChange.fingerprintChanged)
+        XCTAssertEqual(cellChange.notifyNetworkChangeClearLanAddrs, false)
+        XCTAssertEqual(cellChange.browserAction, .keep)
+
+        // Gateway change clears cached LAN addrs and restarts Bonjour when not already on LAN.
+        let newRouterSnap = LanPathSnapshot(
+            defaultPathSatisfied: true,
+            usesWiredEthernet: false,
+            usesWifi: true,
+            usesCellular: true,
+            defaultInterfaces: ["en0", "pdp_ip0"],
+            defaultLanInterfaces: ["en0"],
+            defaultGateways: ["10.0.0.1"],
+            wifiLanUp: true,
+            wifiLanInterfaces: ["en0"]
+        )
+        let routeChanged = policy.reconcile(
+            snapshot: newRouterSnap,
+            isStarted: true,
+            isConnected: true,
+            isLanPath: false
+        )
+        XCTAssertEqual(routeChanged.notifyNetworkChangeClearLanAddrs, true)
+        XCTAssertEqual(routeChanged.browserAction, .restart)
+
+        // Losing LAN stops Bonjour and clears cached LAN addrs.
+        let cellOnlySnap = LanPathSnapshot(
+            defaultPathSatisfied: true,
+            usesWiredEthernet: false,
+            usesWifi: false,
+            usesCellular: true,
+            defaultInterfaces: ["pdp_ip0"],
+            defaultLanInterfaces: [],
+            defaultGateways: [],
+            wifiLanUp: false,
+            wifiLanInterfaces: []
+        )
+        let lanLost = policy.reconcile(
+            snapshot: cellOnlySnap,
+            isStarted: true,
+            isConnected: false,
+            isLanPath: false
+        )
+        XCTAssertEqual(lanLost.notifyNetworkChangeClearLanAddrs, true)
+        XCTAssertEqual(lanLost.browserAction, .stop)
+        XCTAssertFalse(policy.hasLanPath)
+
+        // Bonjour dual-stack probe timeout tracker: bounds probes to 3.0s and rejects stale callbacks.
+        var tracker = LanBonjourProbeTracker(timeoutSec: 3.0)
+        let keyV4 = LanBonjourProbeKey(serviceId: "host-a", isIPv6: false)
+        let keyV6 = LanBonjourProbeKey(serviceId: "host-a", isIPv6: true)
+        let pV4 = tracker.beginProbe(for: keyV4, nowSec: 10.0)
+        let pV6 = tracker.beginProbe(for: keyV6, nowSec: 10.5)
+        XCTAssertNil(pV4.replacedToken)
+        XCTAssertEqual(pV4.deadlineSec, 13.0, accuracy: 1e-6)
+        XCTAssertEqual(tracker.activeCount, 2)
+
+        // Re-starting IPv4 probe supersedes previous token cleanly.
+        let pV4Retry = tracker.beginProbe(for: keyV4, nowSec: 11.0)
+        XCTAssertEqual(pV4Retry.replacedToken, pV4.token)
+        XCTAssertFalse(tracker.completeProbe(for: keyV4, token: pV4.token))
+        XCTAssertFalse(tracker.expireProbe(for: keyV4, token: pV4.token))
+
+        // At t = 13.5, IPv6 probe expires while retried IPv4 (deadline 14.0) stays active.
+        let expired = tracker.collectExpiredProbes(nowSec: 13.5)
+        XCTAssertEqual(expired, [LanBonjourExpiredProbe(key: keyV6, token: pV6.token)])
+        XCTAssertEqual(tracker.activeCount, 1)
+        XCTAssertFalse(tracker.completeProbe(for: keyV6, token: pV6.token))
+
+        // Active IPv4 probe completes before deadline; duplicate completion rejected.
+        XCTAssertTrue(tracker.completeProbe(for: keyV4, token: pV4Retry.token))
+        XCTAssertFalse(tracker.completeProbe(for: keyV4, token: pV4Retry.token))
+        XCTAssertEqual(tracker.activeCount, 0)
+    }
+
+    func testVideoToolboxRecoveryPolicyDrainAndErrorRecovery() {
+        // 1. Encoder lifecycle: first frame forces IDR, PLI cooldown gates rapid duplicates, force bypasses cooldown.
+        var lifecycle = VideoToolboxEncoderLifecycleState()
+        XCTAssertTrue(lifecycle.canAcceptInputFrame)
+        XCTAssertTrue(lifecycle.canDeliverEncodedOutput)
+        XCTAssertEqual(
+            lifecycle.consumeInputEncodeDecision(),
+            VideoToolboxInputEncodeDecision(shouldEncode: true, forceKeyFrame: true)
+        )
+        XCTAssertEqual(
+            lifecycle.consumeInputEncodeDecision(),
+            VideoToolboxInputEncodeDecision(shouldEncode: true, forceKeyFrame: false)
+        )
+        XCTAssertTrue(lifecycle.requestKeyFrame(force: false, nowSec: 10.0))
+        XCTAssertFalse(lifecycle.requestKeyFrame(force: false, nowSec: 10.05))
+        XCTAssertTrue(lifecycle.requestKeyFrame(force: true, nowSec: 10.06))
+        XCTAssertEqual(
+            lifecycle.consumeInputEncodeDecision(),
+            VideoToolboxInputEncodeDecision(shouldEncode: true, forceKeyFrame: true)
+        )
+
+        // 2. Drain stop rejects new camera inputs immediately while keeping output delivery open until finishDrain().
+        XCTAssertEqual(lifecycle.beginStop(drain: true), .drainThenInvalidate)
+        XCTAssertFalse(lifecycle.canAcceptInputFrame)
+        XCTAssertTrue(lifecycle.canDeliverEncodedOutput)
+        XCTAssertEqual(
+            lifecycle.consumeInputEncodeDecision(),
+            VideoToolboxInputEncodeDecision(shouldEncode: false, forceKeyFrame: false)
+        )
+        // Errors emitted during teardown drain are suppressed.
+        XCTAssertEqual(lifecycle.recordEncodeStatus(vtInvalidSessionStatus), .ignore)
+        lifecycle.finishDrain()
+        XCTAssertFalse(lifecycle.canDeliverEncodedOutput)
+        XCTAssertEqual(lifecycle.beginStop(drain: false), .alreadyStopped)
+
+        // 3. Running encoder reports session-invalidated error exactly once (suppresses callback storm).
+        var failing = VideoToolboxEncoderLifecycleState()
+        XCTAssertEqual(
+            failing.recordEncodeStatus(vtInvalidSessionStatus),
+            .report(status: vtInvalidSessionStatus, isSessionInvalidated: true)
+        )
+        XCTAssertEqual(failing.recordEncodeStatus(vtEncoderMalfunctionStatus), .ignore)
+        XCTAssertEqual(failing.beginStop(drain: false), .invalidateImmediately)
+        XCTAssertFalse(failing.canDeliverEncodedOutput)
+        XCTAssertTrue(isVideoToolboxSessionInvalidatedStatus(vtInvalidSessionStatus))
+        XCTAssertTrue(isVideoToolboxSessionInvalidatedStatus(vtEncoderMalfunctionStatus))
+        XCTAssertTrue(isVideoToolboxSessionInvalidatedStatus(vtEncoderNotAvailableNowStatus))
+        XCTAssertTrue(isVideoToolboxSessionInvalidatedStatus(vtEncoderRemovedStatus))
+        XCTAssertFalse(isVideoToolboxSessionInvalidatedStatus(0))
+        XCTAssertFalse(isVideoToolboxSessionInvalidatedStatus(-12900))
+
+        // 4. Recovery cooldown policy: first active error recovers immediately, rapid repeat backs off to 1.0s ceiling.
+        var recovery = VideoToolboxRecoveryPolicy(cooldownSec: 1.0, minDelaySec: 0.1)
+        XCTAssertEqual(
+            recovery.evaluateError(
+                status: vtInvalidSessionStatus,
+                isActiveEncoder: false,
+                isStandby: false,
+                emitTrack: true,
+                nowSec: 100.0
+            ),
+            .ignore
+        )
+        XCTAssertEqual(
+            recovery.evaluateError(
+                status: vtInvalidSessionStatus,
+                isActiveEncoder: true,
+                isStandby: true,
+                emitTrack: true,
+                nowSec: 100.0
+            ),
+            .ignore
+        )
+        XCTAssertEqual(
+            recovery.evaluateError(
+                status: vtInvalidSessionStatus,
+                isActiveEncoder: true,
+                isStandby: false,
+                emitTrack: true,
+                nowSec: 100.0
+            ),
+            .recoverImmediately(healthCode: "vt_encode_error_-12903")
+        )
+        // Wait until cooldown has elapsed; delay matches exact remaining cooldown.
+        if case let .recoverAfterDelay(delaySec, healthCode) = recovery.evaluateError(
+            status: vtEncoderMalfunctionStatus,
+            isActiveEncoder: true,
+            isStandby: false,
+            emitTrack: true,
+            nowSec: 100.3
+        ) {
+            XCTAssertEqual(delaySec, 0.7, accuracy: 1e-6)
+            XCTAssertEqual(healthCode, "vt_encode_error_-12911")
+        } else {
+            XCTFail("expected recoverAfterDelay")
+        }
+        // Near-boundary retry clamps to minimum delay 0.1s.
+        if case let .recoverAfterDelay(delaySec, healthCode) = recovery.evaluateError(
+            status: vtEncoderMalfunctionStatus,
+            isActiveEncoder: true,
+            isStandby: false,
+            emitTrack: true,
+            nowSec: 100.96
+        ) {
+            XCTAssertEqual(delaySec, 0.1, accuracy: 1e-6)
+            XCTAssertEqual(healthCode, "vt_encode_error_-12911")
+        } else {
+            XCTFail("expected recoverAfterDelay")
+        }
+        // Once cooldown elapses, immediate recovery is allowed again.
+        XCTAssertEqual(
+            recovery.evaluateError(
+                status: vtEncoderNotAvailableNowStatus,
+                isActiveEncoder: true,
+                isStandby: false,
+                emitTrack: true,
+                nowSec: 101.2
+            ),
+            .recoverImmediately(healthCode: "vt_encode_error_-12915")
+        )
     }
 }

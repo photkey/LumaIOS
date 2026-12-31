@@ -28,27 +28,53 @@ private let kMaxDynamicDim: Int32 = 4096
 private let kLiveReferenceSteps: [Int32] = [15, 20, 24, 30, 60]
 private let kRecordReferenceSteps: [Int32] = [30, 60, 120, 240]
 
-private extension MediaProfile {
-    var priorityKey: ProfilePriorityKey {
-        ProfilePriorityKey(
-            isFullFrame: isFullFrame,
-            width: width,
-            height: height,
-            framesPerSecond: framesPerSecond,
-            bitrateBps: bitrateBps
-        )
-    }
-}
-
 extension CaptureEngine {
     // MARK: - Open Gate Priority Policy, Format Scoring & Capability Discovery
 
-    static func liveProfileHigherPriority(_ lhs: MediaProfile, _ rhs: MediaProfile) -> Bool {
-        ProfilePriorityKey.isHigherLivePriority(lhs.priorityKey, rhs.priorityKey)
+    /// Orders profiles from highest to lowest priority using `LumaCore`'s authoritative UniFFI
+    /// selector (`selectDefaultLiveProfileIndex` / `selectDefaultRecordProfileIndex`) as the
+    /// single source of truth across all platforms.
+    static func orderProfilesByPriority(
+        _ profiles: [MediaProfile],
+        selectBestIndex: ([MediaProfile]) -> UInt32?
+    ) -> [MediaProfile] {
+        guard profiles.count > 1 else { return profiles }
+        var remaining = profiles
+        var ordered: [MediaProfile] = []
+        ordered.reserveCapacity(profiles.count)
+        while !remaining.isEmpty {
+            guard let rawIdx = selectBestIndex(remaining) else {
+                ordered.append(contentsOf: remaining)
+                break
+            }
+            let idx = Int(rawIdx)
+            guard remaining.indices.contains(idx) else {
+                ordered.append(contentsOf: remaining)
+                break
+            }
+            ordered.append(remaining.remove(at: idx))
+        }
+        return ordered
     }
 
-    static func recordProfileHigherPriority(_ lhs: MediaProfile, _ rhs: MediaProfile) -> Bool {
-        ProfilePriorityKey.isHigherRecordPriority(lhs.priorityKey, rhs.priorityKey)
+    static func selectBestLiveProfile(in profiles: [MediaProfile]) -> MediaProfile? {
+        guard let rawIdx = selectDefaultLiveProfileIndex(profiles: profiles) else { return nil }
+        let idx = Int(rawIdx)
+        return profiles.indices.contains(idx) ? profiles[idx] : nil
+    }
+
+    static func selectBestRecordProfile(in profiles: [MediaProfile]) -> MediaProfile? {
+        guard let rawIdx = selectDefaultRecordProfileIndex(profiles: profiles) else { return nil }
+        let idx = Int(rawIdx)
+        return profiles.indices.contains(idx) ? profiles[idx] : nil
+    }
+
+    static func orderLiveProfiles(_ profiles: [MediaProfile]) -> [MediaProfile] {
+        orderProfilesByPriority(profiles, selectBestIndex: selectDefaultLiveProfileIndex(profiles:))
+    }
+
+    static func orderRecordProfiles(_ profiles: [MediaProfile]) -> [MediaProfile] {
+        orderProfilesByPriority(profiles, selectBestIndex: selectDefaultRecordProfileIndex(profiles:))
     }
 
     static func safeDurationNs(_ time: CMTime, fallback: Int64) -> Int64 {
@@ -174,20 +200,20 @@ extension CaptureEngine {
         guard let lens = capabilities.lenses.first(where: { $0.lensId == targetLensId }) else {
             return nil
         }
-        let liveOptions = capabilities.liveProfiles.map {
-            LocalLensProfileOption(profileId: $0.profileId, lensId: $0.lensId, key: $0.priorityKey)
-        }
-        let recordOptions = capabilities.recordProfiles.map {
-            LocalLensProfileOption(profileId: $0.profileId, lensId: $0.lensId, key: $0.priorityKey)
-        }
+        let bestLive = selectBestLiveProfile(
+            in: capabilities.liveProfiles.filter { $0.lensId == targetLensId }
+        ).map { LocalLensSelectedProfile(profileId: $0.profileId, bitrateBps: $0.bitrateBps) }
+        let bestRecord = selectBestRecordProfile(
+            in: capabilities.recordProfiles.filter { $0.lensId == targetLensId }
+        ).map { LocalLensSelectedProfile(profileId: $0.profileId, bitrateBps: $0.bitrateBps) }
         guard let plan = planLocalLensSwitch(
             targetLensId: targetLensId,
             defaultZoomRatioX100: lens.defaultZoomRatioX100,
             defaultExposureCompensation: lens.defaultExposureCompensation,
             previousRotationAdjustmentDegrees: previous?.rotationAdjustmentDegrees ?? 0,
             previousMirrorHorizontal: previous?.mirrorHorizontal ?? false,
-            liveProfiles: liveOptions,
-            recordProfiles: recordOptions
+            bestLiveProfile: bestLive,
+            bestRecordProfile: bestRecord
         ) else {
             return nil
         }
@@ -531,10 +557,8 @@ extension CaptureEngine {
                 appendProfiles(fpsSet: liveFpsSet, mode: .live, allowCroppedAbove60Fps: false, into: &lensLive)
                 appendProfiles(fpsSet: recordFpsSet, mode: .record, allowCroppedAbove60Fps: true, into: &lensRecord)
             }
-            lensLive.sort(by: liveProfileHigherPriority)
-            lensRecord.sort(by: recordProfileHigherPriority)
-            liveProfiles.append(contentsOf: lensLive)
-            recordProfiles.append(contentsOf: lensRecord)
+            liveProfiles.append(contentsOf: orderLiveProfiles(lensLive))
+            recordProfiles.append(contentsOf: orderRecordProfiles(lensRecord))
         }
 
         let usableLensIds = Set(
@@ -579,13 +603,29 @@ extension CaptureEngine {
             $0.descriptor.position == .back && $0.descriptor.lensKind == .wide
         }?.device.uniqueID
 
+        let bestRecordByLensId: [String: MediaProfile] = Dictionary(
+            uniqueKeysWithValues: lenses.compactMap { lens in
+                let lensRecords = recordProfiles.filter { $0.lensId == lens.lensId }
+                guard let best = selectBestRecordProfile(in: lensRecords) else { return nil }
+                return (lens.lensId, best)
+            }
+        )
+        let orderedBestRecords = orderRecordProfiles(Array(bestRecordByLensId.values))
+        var rankByLensId: [String: Int] = [:]
+        for (idx, profile) in orderedBestRecords.enumerated() {
+            rankByLensId[profile.lensId] = orderedBestRecords.count - idx
+        }
+
         let lensRankInputs = lenses.map { lens in
             let meta = discoveredById[lens.lensId]
+            let bestRecord = bestRecordByLensId[lens.lensId]
             return LensCandidateRankInput(
                 lensId: lens.lensId,
                 isBackFacing: meta?.descriptor.position == .back,
                 isPreferredWide: lens.lensId == preferredBackWideId,
-                bestRecordProfile: recordProfiles.first { $0.lensId == lens.lensId }?.priorityKey
+                hasRecordProfile: bestRecord != nil,
+                bestRecordIsFullFrame: bestRecord?.isFullFrame ?? false,
+                recordPriorityRank: rankByLensId[lens.lensId] ?? 0
             )
         }
         let defaultPrimaryLensId = selectBestLensId(candidates: lensRankInputs)
@@ -596,10 +636,10 @@ extension CaptureEngine {
         let initialLensId = activePersistedLensId ?? defaultPrimaryLensId
         let initialLocalOverride = activePersistedLensId != nil && (persistedLocalLens?.pendingOverride == true)
 
-        let defaultLive = liveProfiles.first { $0.lensId == initialLensId }
-            ?? liveProfiles.first
-        let defaultRecord = recordProfiles.first { $0.lensId == initialLensId }
-            ?? recordProfiles.first
+        let defaultLive = selectBestLiveProfile(in: liveProfiles.filter { $0.lensId == initialLensId })
+            ?? selectBestLiveProfile(in: liveProfiles)
+        let defaultRecord = selectBestRecordProfile(in: recordProfiles.filter { $0.lensId == initialLensId })
+            ?? selectBestRecordProfile(in: recordProfiles)
         let initialLensCap = lenses.first { $0.lensId == initialLensId }
 
         let selection = MediaSelection(

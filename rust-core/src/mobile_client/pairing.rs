@@ -16,10 +16,10 @@ use tracing::{debug, warn};
 use crate::crypto::{jitter_duration, write_file_atomic, write_secret_file_atomic};
 use crate::protocol::{
     ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientMsg, CtrlStreamStatus, HostMsg,
-    LTP_PROTOCOL_VERSION, LinkPathKind, LumaRoutingMode, MobileConnState, MobileEvent,
-    TransportPolicy, accept_ctrl_uni, encode_endpoint_id, format_protocol_version_mismatch,
-    next_conn_gen, normalize_device_code, open_ctrl_uni, parse_endpoint_id, read_ctrl_msg_bounded,
-    reject_ctrl_uni, write_ctrl_msg,
+    LTP_PROTOCOL_VERSION, LinkPathKind, LumaRoutingMode, MAX_PREAUTH_CTRL_FRAME_LEN,
+    MobileConnState, MobileEvent, TransportPolicy, accept_ctrl_uni, encode_endpoint_id,
+    format_protocol_version_mismatch, next_conn_gen, normalize_device_code, open_ctrl_uni,
+    parse_endpoint_id, read_ctrl_msg_bounded, reject_ctrl_uni, write_ctrl_msg,
 };
 use crate::registry::acquire_device_code_udp;
 use crate::transport_iroh::{collect_conn_ip_addrs, resolve_socket_addr_async};
@@ -27,7 +27,6 @@ use crate::transport_iroh::{collect_conn_ip_addrs, resolve_socket_addr_async};
 use super::session::{MobileTestOptions, SessionShared, select_udp_relay_config};
 use super::supervisor::spawn_reconnect_supervisor;
 
-const MAX_PREAUTH_CTRL_FRAME_LEN: usize = 64 * 1024;
 const MAX_CONCURRENT_BIND_ACCEPTS: usize = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

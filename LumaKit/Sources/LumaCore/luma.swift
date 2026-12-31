@@ -589,6 +589,38 @@ fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
+    typealias FfiType = Float
+    typealias SwiftType = Float
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Float {
+        return try lift(readFloat(&buf))
+    }
+
+    public static func write(_ value: Float, into buf: inout [UInt8]) {
+        writeFloat(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
+    typealias FfiType = Double
+    typealias SwiftType = Double
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Double {
+        return try lift(readDouble(&buf))
+    }
+
+    public static func write(_ value: Double, into buf: inout [UInt8]) {
+        writeDouble(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterBool : FfiConverter {
     typealias FfiType = Int8
     typealias SwiftType = Bool
@@ -1356,6 +1388,60 @@ public func FfiConverterTypeLensCapability_lift(_ buf: RustBuffer) throws -> Len
 #endif
 @Sendable public func FfiConverterTypeLensCapability_lower(_ value: LensCapability) -> RustBuffer {
     return FfiConverterTypeLensCapability.lower(value)
+}
+
+
+public struct MatchedExposureParams: Equatable, Hashable {
+    public var exposureTimeNs: Int64
+    public var iso: Float
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(exposureTimeNs: Int64, iso: Float) {
+        self.exposureTimeNs = exposureTimeNs
+        self.iso = iso
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MatchedExposureParams: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMatchedExposureParams: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MatchedExposureParams {
+        return
+            try MatchedExposureParams(
+                exposureTimeNs: FfiConverterInt64.read(from: &buf), 
+                iso: FfiConverterFloat.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MatchedExposureParams, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.exposureTimeNs, into: &buf)
+        FfiConverterFloat.write(value.iso, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMatchedExposureParams_lift(_ buf: RustBuffer) throws -> MatchedExposureParams {
+    return try FfiConverterTypeMatchedExposureParams.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMatchedExposureParams_lower(_ value: MatchedExposureParams) -> RustBuffer {
+    return FfiConverterTypeMatchedExposureParams.lower(value)
 }
 
 
@@ -2209,6 +2295,79 @@ public func FfiConverterTypeColorRange_lift(_ buf: RustBuffer) throws -> ColorRa
 #endif
 @Sendable public func FfiConverterTypeColorRange_lower(_ value: ColorRange) -> RustBuffer {
     return FfiConverterTypeColorRange.lower(value)
+}
+
+
+
+
+public enum ExposureAntibanding: Equatable, Hashable {
+    
+    case off
+    case hz50
+    case hz60
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ExposureAntibanding: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeExposureAntibanding: FfiConverterRustBuffer {
+    typealias SwiftType = ExposureAntibanding
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ExposureAntibanding {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .off
+        
+        case 2: return .hz50
+        
+        case 3: return .hz60
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ExposureAntibanding, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .off:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .hz50:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .hz60:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeExposureAntibanding_lift(_ buf: RustBuffer) throws -> ExposureAntibanding {
+    return try FfiConverterTypeExposureAntibanding.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeExposureAntibanding_lower(_ value: ExposureAntibanding) -> RustBuffer {
+    return FfiConverterTypeExposureAntibanding.lower(value)
 }
 
 
@@ -3179,6 +3338,30 @@ public func FfiConverterCallbackInterfaceMobileEventListener_lift(_ handle: UInt
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeLensCapability: FfiConverterRustBuffer {
     typealias SwiftType = [LensCapability]
 
@@ -3294,6 +3477,57 @@ public func isFullFrameAspect(width: Int32, height: Int32, sensorWidth: Int32, s
     )
 })
 }
+/**
+ * Selects the index of the best default `MODE_LIVE` profile via [`live_profile_priority_key`].
+ */
+public func selectDefaultLiveProfileIndex(profiles: [MediaProfile]) -> UInt32?  {
+    return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_func_select_default_live_profile_index(
+        FfiConverterSequenceTypeMediaProfile.lower(profiles),uniffiCallStatus
+    )
+})
+}
+/**
+ * Selects the index of the best default `MODE_RECORD` profile via [`record_profile_priority_key`].
+ */
+public func selectDefaultRecordProfileIndex(profiles: [MediaProfile]) -> UInt32?  {
+    return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_func_select_default_record_profile_index(
+        FfiConverterSequenceTypeMediaProfile.lower(profiles),uniffiCallStatus
+    )
+})
+}
+/**
+ * Graded flicker-safe anti-blur exposure solver shared identically by Android and iOS:
+ * 1. Bright light (`raw_iso < min_iso`): locks `min_iso` and shortens shutter below target.
+ * 2. Ultra-fast shutter (`target <= 2.0ms`): holds exact target shutter across `[min_iso, max_iso]`.
+ * 3. Ample indoor light (`target <= 4.2ms` and `raw_iso <= min(2000, analog_max_iso * 0.625)`):
+ * locks exact target shutter in pure analog gain.
+ * 4. Dimmer light:
+ * - `Off` (DC lighting): relaxes shutter smoothly at `<= min(4800, analog_max_iso)`.
+ * - `Hz50` (`[10ms, 20ms, 30ms]`) / `Hz60` (`[8.333333ms, 16.666667ms, 25ms, 33.333333ms]`):
+ * snaps to integer flicker-free half-cycles, using `<= 4800` on cycle 1, up to
+ * `analog_max_iso` on later cycles, then `max_iso` on the longest cycle before relaxing
+ * shutter up to `max_exposure_ns`.
+ */
+public func solveMatchedExposureParams(aeExposureNs: Double, aeIso: Double, targetExposureTimeNs: Int64, minExposureNs: Int64, maxExposureNs: Int64, minIso: Float, maxIso: Float, analogMaxIso: Float, antibanding: ExposureAntibanding) -> MatchedExposureParams  {
+    return try!  FfiConverterTypeMatchedExposureParams_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_luma_fn_func_solve_matched_exposure_params(
+        FfiConverterDouble.lower(aeExposureNs),
+        FfiConverterDouble.lower(aeIso),
+        FfiConverterInt64.lower(targetExposureTimeNs),
+        FfiConverterInt64.lower(minExposureNs),
+        FfiConverterInt64.lower(maxExposureNs),
+        FfiConverterFloat.lower(minIso),
+        FfiConverterFloat.lower(maxIso),
+        FfiConverterFloat.lower(analogMaxIso),
+        FfiConverterTypeExposureAntibanding_lower(antibanding),uniffiCallStatus
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -3317,6 +3551,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_func_is_full_frame_aspect() != 29409) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_func_select_default_live_profile_index() != 41386) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_func_select_default_record_profile_index() != 13855) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_luma_checksum_func_solve_matched_exposure_params() != 57826) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_luma_checksum_method_lumamobileclient_add_lan_addr() != 59537) {

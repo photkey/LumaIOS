@@ -42,18 +42,27 @@ extension CaptureEngine {
         onCapabilitiesRefreshed(refreshed)
     }
 
-    func teardownEncoderAndTrackLocked() {
+    func teardownEncoderAndTrackLocked(notifyRecordTrackEnded: Bool = true) {
         let hadTrack = (activeTrackKey != nil)
-        let shouldDrain = (activeTrackKey?.mode == CaptureMode.record.rawValue)
+        let hadRecordTrack = (activeTrackKey?.mode == CaptureMode.record.rawValue)
+        let exitingRecord = hadRecordTrack || pendingRecordTrackExit
         activeTrackKey = nil
+        if exitingRecord {
+            pendingRecordTrackExit = false
+        }
         lastAppliedBitrateBps = 0
-        swapEncoder(nil)?.stop(drain: shouldDrain)
+        swapEncoder(nil)?.stop(drain: hadRecordTrack)
         if hadTrack {
             try? client.endTrack()
-            if shouldDrain {
-                onRecordTrackEnded()
-            }
         }
+        if exitingRecord && notifyRecordTrackEnded {
+            onRecordTrackEnded()
+        }
+    }
+
+    private func flushPendingRecordTrackExitIfNeededLocked() {
+        guard pendingRecordTrackExit else { return }
+        teardownEncoderAndTrackLocked(notifyRecordTrackEnded: true)
     }
 
     func applyCapturePipelineLocked() {
@@ -87,6 +96,7 @@ extension CaptureEngine {
         }
 
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            flushPendingRecordTrackExitIfNeededLocked()
             setHealthCode("camera_permission_denied")
             return
         }
@@ -97,6 +107,7 @@ extension CaptureEngine {
 
         let candidates = buildProfileCandidatesLocked(mode: mode, selection: selection)
         guard !candidates.isEmpty else {
+            flushPendingRecordTrackExitIfNeededLocked()
             setHealthCode("no_camera_profile")
             return
         }
@@ -145,6 +156,7 @@ extension CaptureEngine {
             }
         }
 
+        flushPendingRecordTrackExitIfNeededLocked()
         if shouldStopCaptureSessionOnFailure(
             sessionRunning: session.isRunning,
             hasInput: currentInput != nil,
@@ -185,10 +197,9 @@ extension CaptureEngine {
             updatedSel.recordProfileId = candidate.profileId
             updatedSel.recordBitrateBps = effectiveBitrate
             if crossLens,
-               let companionLive = capsSnapshot.liveProfiles
-                .filter({ $0.lensId == candidate.lensId })
-                .sorted(by: Self.liveProfileHigherPriority)
-                .first
+               let companionLive = Self.selectBestLiveProfile(
+                   in: capsSnapshot.liveProfiles.filter { $0.lensId == candidate.lensId }
+               )
             {
                 updatedSel.liveProfileId = companionLive.profileId
                 updatedSel.liveBitrateBps = companionLive.bitrateBps
@@ -197,10 +208,9 @@ extension CaptureEngine {
             updatedSel.liveProfileId = candidate.profileId
             updatedSel.liveBitrateBps = effectiveBitrate
             if crossLens,
-               let companionRecord = capsSnapshot.recordProfiles
-                .filter({ $0.lensId == candidate.lensId })
-                .sorted(by: Self.recordProfileHigherPriority)
-                .first
+               let companionRecord = Self.selectBestRecordProfile(
+                   in: capsSnapshot.recordProfiles.filter { $0.lensId == candidate.lensId }
+               )
             {
                 updatedSel.recordProfileId = companionRecord.profileId
                 updatedSel.recordBitrateBps = companionRecord.bitrateBps
@@ -294,22 +304,25 @@ extension CaptureEngine {
             onEncoderError: { [weak self] failedEnc, status in
                 guard let self else { return }
                 self.configQueue.async {
-                    guard self.currentEncoder() === failedEnc,
-                          self.desiredMode != .standby,
-                          self.desiredEmitTrack
-                    else {
-                        return
-                    }
-                    self.setHealthCode("vt_encode_error_\(status)")
-                    self.swapEncoder(nil)?.stop(drain: false)
                     let now = ProcessInfo.processInfo.systemUptime
-                    let elapsed = now - self.lastEncoderRecoveryAt
-                    if elapsed >= 1.0 {
-                        self.lastEncoderRecoveryAt = now
+                    let decision = self.encoderRecoveryPolicy.evaluateError(
+                        status: status,
+                        isActiveEncoder: self.currentEncoder() === failedEnc,
+                        isStandby: self.desiredMode == .standby,
+                        emitTrack: self.desiredEmitTrack,
+                        nowSec: now
+                    )
+                    switch decision {
+                    case .ignore:
+                        return
+                    case let .recoverImmediately(healthCode):
+                        self.setHealthCode(healthCode)
+                        self.swapEncoder(nil)?.stop(drain: false)
                         self.applyCapturePipelineLocked()
-                    } else {
-                        let delay = max(0.1, 1.0 - elapsed)
-                        self.configQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    case let .recoverAfterDelay(delaySec, healthCode):
+                        self.setHealthCode(healthCode)
+                        self.swapEncoder(nil)?.stop(drain: false)
+                        self.configQueue.asyncAfter(deadline: .now() + delaySec) { [weak self] in
                             guard let self,
                                   self.desiredMode != .standby,
                                   self.desiredEmitTrack,
@@ -317,7 +330,9 @@ extension CaptureEngine {
                             else {
                                 return
                             }
-                            self.lastEncoderRecoveryAt = ProcessInfo.processInfo.systemUptime
+                            self.encoderRecoveryPolicy.markDelayedRecoveryStarted(
+                                nowSec: ProcessInfo.processInfo.systemUptime
+                            )
                             self.applyCapturePipelineLocked()
                         }
                     }
@@ -384,10 +399,11 @@ extension CaptureEngine {
             return (params, key)
         }
 
-        let leavingRecord = activeTrackKey.map { prev in
+        let hadActiveRecordTrack = activeTrackKey.map { prev in
             prev.mode == CaptureMode.record.rawValue
                 && (!emitTrack || prev.mode != mode.rawValue || prev.epoch != epoch)
         } ?? false
+        let leavingRecord = hadActiveRecordTrack || (pendingRecordTrackExit && (mode != .record || !emitTrack))
 
         let formatAlreadyActive = session.isRunning
             && session.outputs.contains(videoOutput)
@@ -497,18 +513,21 @@ extension CaptureEngine {
 
         // Release previous hardware encoder synchronously before creating the next one
         // so full-throughput 1080p@240 HEVC sessions never contend on single-VPU hardware.
-        // Drain final 1-3 frames ONLY when sealing an active `.record` track (`leavingRecord`).
+        // Drain final 1-3 frames ONLY when sealing an active `.record` track (`hadActiveRecordTrack`),
+        // and ALWAYS notify `onRecordTrackEnded()` when leaving `.record` (even if track creation failed
+        // or was invalidated earlier) so post-stop drain state never sticks.
         let shouldEndTrack = activeTrackKey.map { prev in
             !emitTrack || prev.mode != mode.rawValue || prev.epoch != epoch
         } ?? false
-        swapEncoder(nil)?.stop(drain: leavingRecord)
+        swapEncoder(nil)?.stop(drain: hadActiveRecordTrack)
         lastAppliedBitrateBps = 0
         if shouldEndTrack {
             activeTrackKey = nil
             try? client.endTrack()
-            if leavingRecord {
-                onRecordTrackEnded()
-            }
+        }
+        if leavingRecord {
+            pendingRecordTrackExit = false
+            onRecordTrackEnded()
         }
 
         var newEncoder: VideoToolboxEncoder?
@@ -792,9 +811,9 @@ extension CaptureEngine {
             let exact = pool.first {
                 $0.profileId == selection.recordProfileId && $0.lensId == selection.lensId
             }
-            let sameLensSorted = pool
-                .filter { $0.lensId == selection.lensId }
-                .sorted(by: Self.recordProfileHigherPriority)
+            let sameLensSorted = Self.orderRecordProfiles(
+                pool.filter { $0.lensId == selection.lensId }
+            )
 
             if let exact {
                 appendUnique(exact)
@@ -811,11 +830,13 @@ extension CaptureEngine {
             }
 
             if primaryLensId != selection.lensId {
-                for p in pool.filter({ $0.lensId == primaryLensId }).sorted(by: Self.recordProfileHigherPriority) {
+                for p in Self.orderRecordProfiles(pool.filter { $0.lensId == primaryLensId }) {
                     appendUnique(p)
                 }
             }
-            for p in pool.filter({ $0.lensId != selection.lensId && $0.lensId != primaryLensId }).sorted(by: Self.recordProfileHigherPriority) {
+            for p in Self.orderRecordProfiles(
+                pool.filter { $0.lensId != selection.lensId && $0.lensId != primaryLensId }
+            ) {
                 appendUnique(p)
             }
             return ordered
@@ -833,10 +854,10 @@ extension CaptureEngine {
         if let exact = livePool.first(where: { $0.profileId == selection.liveProfileId && $0.lensId == selection.lensId }) {
             appendUnique(exact)
         }
-        for p in livePool.filter({ $0.lensId == selection.lensId }).sorted(by: Self.liveProfileHigherPriority) {
+        for p in Self.orderLiveProfiles(livePool.filter { $0.lensId == selection.lensId }) {
             appendUnique(p)
         }
-        for p in livePool.sorted(by: Self.liveProfileHigherPriority) {
+        for p in Self.orderLiveProfiles(livePool) {
             appendUnique(p)
         }
         return ordered

@@ -8,10 +8,8 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     private let client: LumaMobileClient
     private let onEncoderError: (@Sendable (VideoToolboxEncoder, OSStatus) -> Void)?
 
-    private static let pliCooldownSeconds: TimeInterval = 0.12
-
     // Non-nested lock design:
-    // - `stateLock` protects lightweight flags & format/CSD caches (never held across VT calls).
+    // - `stateLock` protects lightweight lifecycle & format/CSD caches (never held across VT calls).
     // - `sessionLock` serializes `VTCompressionSession` encode/property calls against `stop()`.
     //   `VTCompressionSessionCompleteFrames` runs outside all locks after detaching `session`.
     private let sessionLock = NSLock()
@@ -21,11 +19,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     private var appliedGopFrames: UInt16
     private var appliedExpectedFps: Int32
 
-    private var acceptingFrames: Bool = true
-    private var forceNextKeyframe: Bool = true
-    private var lastKeyFrameRequestUptime: TimeInterval? = nil
-    private var isStopped: Bool = false
-    private var hasReportedError: Bool = false
+    private var lifecycle = VideoToolboxEncoderLifecycleState()
 
     private var cachedFormatDesc: CMFormatDescription?
     private var cachedCsdAnnexb: Data = Data()
@@ -178,12 +172,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     func requestKeyFrame(force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
-        if !force, let prev = lastKeyFrameRequestUptime, (now - prev) < Self.pliCooldownSeconds {
-            stateLock.unlock()
-            return
-        }
-        lastKeyFrameRequestUptime = now
-        forceNextKeyframe = true
+        _ = lifecycle.requestKeyFrame(force: force, nowSec: now)
         stateLock.unlock()
     }
 
@@ -192,17 +181,13 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         let inputPixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer)
 
         stateLock.lock()
-        guard acceptingFrames && !isStopped else {
-            stateLock.unlock()
-            return
-        }
-        let shouldForceKey = forceNextKeyframe
-        forceNextKeyframe = false
+        let inputDecision = lifecycle.consumeInputEncodeDecision()
         stateLock.unlock()
+        guard inputDecision.shouldEncode else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let duration = CMSampleBufferGetDuration(sampleBuffer)
-        let frameProps: CFDictionary? = shouldForceKey
+        let frameProps: CFDictionary? = inputDecision.forceKeyFrame
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
             : nil
 
@@ -236,14 +221,17 @@ final class VideoToolboxEncoder: @unchecked Sendable {
     }
 
     func stop(drain: Bool = false) {
-        if drain {
-            // Stop accepting new camera frames first, while keeping `isStopped == false`
-            // so `VTCompressionSessionCompleteFrames` flushes the final 1-3 encoded frames
-            // into Rust `MobileEpochSpool` before the session is invalidated.
-            stateLock.lock()
-            acceptingFrames = false
-            stateLock.unlock()
+        stateLock.lock()
+        let stopPlan = lifecycle.beginStop(drain: drain)
+        stateLock.unlock()
 
+        switch stopPlan {
+        case .alreadyStopped:
+            return
+        case .drainThenInvalidate:
+            // Stop accepting new camera frames first, while keeping encoded output delivery open
+            // so `VTCompressionSessionCompleteFrames` flushes the final 1-3 encoded frames into
+            // Rust `MobileEpochSpool` before the session is invalidated.
             sessionLock.lock()
             let activeSession = session
             session = nil
@@ -252,20 +240,15 @@ final class VideoToolboxEncoder: @unchecked Sendable {
             if let activeSession {
                 VTCompressionSessionCompleteFrames(activeSession, untilPresentationTimeStamp: .invalid)
                 stateLock.lock()
-                isStopped = true
+                lifecycle.finishDrain()
                 stateLock.unlock()
                 VTCompressionSessionInvalidate(activeSession)
             } else {
                 stateLock.lock()
-                isStopped = true
+                lifecycle.finishDrain()
                 stateLock.unlock()
             }
-        } else {
-            stateLock.lock()
-            acceptingFrames = false
-            isStopped = true
-            stateLock.unlock()
-
+        case .invalidateImmediately:
             sessionLock.lock()
             let activeSession = session
             session = nil
@@ -297,13 +280,10 @@ final class VideoToolboxEncoder: @unchecked Sendable {
 
     private func reportEncoderErrorIfActive(_ status: OSStatus) {
         stateLock.lock()
-        let shouldReport = !isStopped && !hasReportedError
-        if shouldReport {
-            hasReportedError = true
-        }
+        let decision = lifecycle.recordEncodeStatus(status)
         stateLock.unlock()
-        if shouldReport {
-            onEncoderError?(self, status)
+        if case let .report(reportedStatus, _) = decision {
+            onEncoderError?(self, reportedStatus)
         }
     }
 
@@ -356,7 +336,7 @@ final class VideoToolboxEncoder: @unchecked Sendable {
         var colorSpecToReport: ColorSpec?
 
         stateLock.lock()
-        if isStopped {
+        if !lifecycle.canDeliverEncodedOutput {
             stateLock.unlock()
             return
         }

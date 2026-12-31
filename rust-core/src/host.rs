@@ -14,27 +14,28 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::task::JoinSet;
 pub use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::clock::{CLOCK_PING_LEN, ClockPing, ClockPong, clock_mono_us, host_timeline_us};
 use crate::crypto::{
-    default_iroh_relay_url, default_relay_token, default_udp_relay_addr,
-    is_transient_fs_lock_error, rename_file_with_retry, write_file_atomic,
+    backup_corrupt_file, default_iroh_relay_url, default_relay_token, default_udp_relay_addr,
+    is_transient_fs_lock_error, write_file_atomic,
 };
 use crate::protocol::{
     ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, CtrlStreamStatus,
     EpochSpoolSummary, FLAG_KEYFRAME, HostMsg, IrohRelayMode, LTP_FRAME_HEADER_LEN,
     LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader,
-    LumaRoutingMode, MODE_LIVE, MODE_RECORD, MODE_STANDBY, MediaSelection, NetHostEvent,
-    PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR, PairedStoreAlert, PeerMetadataUpdate,
-    PersistedPairedDevice, PersistedPairedStore, TrackDrainProgress, TrackSpec, TrackStopReason,
-    TransportPolicy, UNI_STREAM_BACKFILL, UNI_STREAM_LIVE_FRAME, VideoPostParams, accept_ctrl_uni,
-    accept_host_ctrl_uni, drain_uni_to_fin_bounded, encode_endpoint_id, format_device_display_name,
+    LumaRoutingMode, MAX_PREAUTH_CTRL_FRAME_LEN, MODE_LIVE, MODE_RECORD, MODE_STANDBY,
+    MediaSelection, NetHostEvent, PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR,
+    PairedStoreAlert, PeerMetadataUpdate, PersistedPairedDevice, PersistedPairedStore,
+    TrackDrainProgress, TrackSpec, TrackStopReason, TransportPolicy, UNI_STREAM_BACKFILL,
+    UNI_STREAM_LIVE_FRAME, VideoPostParams, accept_ctrl_uni, accept_host_ctrl_uni,
+    drain_uni_to_fin_bounded, encode_endpoint_id, format_device_display_name,
     format_protocol_version_mismatch, next_conn_gen, normalize_device_code, open_ctrl_uni,
-    parse_endpoint_id, read_ctrl_msg, reject_ctrl_uni, write_ctrl_msg,
+    parse_endpoint_id, read_ctrl_msg, read_ctrl_msg_bounded, reject_ctrl_uni, write_ctrl_msg,
 };
 use crate::registry::resolve_device_code_udp;
 use crate::transport_iroh::{
@@ -54,6 +55,10 @@ const ARCHIVE_WATERMARK_INTERVAL: Duration = Duration::from_millis(200);
 const ARCHIVE_WATERMARK_IMMEDIATE_BYTES: usize = 512 * 1024;
 const HOST_STREAM_SLAB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MEDIA_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CONCURRENT_PRE_AUTH_CONNS: usize = 32;
+const MAX_CONCURRENT_BACKFILL_STREAMS: usize = 16;
+const BACKFILL_READ_INIT_BYTES: usize = 64 * 1024;
+const BACKFILL_READ_CHUNK_BYTES: usize = 256 * 1024;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_PENDING_LIVE_UNI_STREAMS: usize = 256;
 const MAX_DRAINING_LIVE_UNI_STREAMS: usize = 256;
@@ -315,6 +320,7 @@ struct HostShared {
     code_hints: RwLock<HashMap<String, EndpointId>>,
     unpaired_lan_hints: RwLock<HashMap<EndpointId, UnpairedLanHint>>,
     device_consumers: RwLock<HashMap<String, (bool, bool)>>,
+    pre_auth_permits: Arc<Semaphore>,
     peers: Mutex<HashMap<String, PeerHandle>>,
     live_frame_sink: RwLock<Option<Arc<dyn LiveFrameSink>>>,
     ingest_tx: mpsc::Sender<HostIngestCmd>,
@@ -631,10 +637,11 @@ impl HostShared {
         }
     }
 
-    fn persist_paired_devices(&self) {
+    fn persist_paired_devices(&self) -> Result<(), String> {
         if self.paired_db_readonly.load(Ordering::Acquire) {
-            warn!("skipping paired_devices.json write: store is in read-only protection mode");
-            return;
+            return Err(
+                "已配对设备库处于只读保护状态，无法写入 paired_devices.json".to_string(),
+            );
         }
         let _io_guard = self
             .paired_io_lock
@@ -647,7 +654,7 @@ impl HostShared {
             .paired_db_path
             .clone()
         else {
-            return;
+            return Ok(());
         };
         let devices: Vec<PersistedPairedDevice> = {
             let guard = self
@@ -662,8 +669,19 @@ impl HostShared {
             schema_version: PAIRED_STORE_SCHEMA_VERSION,
             devices,
         };
-        if let Err(err) = save_paired_store_file(&path, &payload) {
-            warn!(path = %path.display(), "failed persisting paired devices: {err}");
+        save_paired_store_file(&path, &payload)
+    }
+
+    fn rollback_paired_device(&self, device_id: &str, peer_endpoint_id: &str) {
+        let mut paired = self
+            .paired_devices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if paired
+            .get(device_id)
+            .is_some_and(|entry| entry.peer_endpoint_id == peer_endpoint_id)
+        {
+            paired.remove(device_id);
         }
     }
 
@@ -700,7 +718,9 @@ impl HostShared {
                 }
                 let s = Arc::clone(&shared);
                 let _ = tokio::task::spawn_blocking(move || {
-                    s.persist_paired_devices();
+                    if let Err(err) = s.persist_paired_devices() {
+                        warn!("failed persisting paired devices: {err}");
+                    }
                 })
                 .await;
                 let mut st = shared
@@ -811,8 +831,13 @@ impl std::fmt::Debug for LtpHostAcceptor {
 
 impl ProtocolHandler for LtpHostAcceptor {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let Ok(pre_auth_permit) = Arc::clone(&self.shared.pre_auth_permits).try_acquire_owned()
+        else {
+            connection.close(1u32.into(), b"host_busy");
+            return Ok(());
+        };
         let shared = Arc::clone(&self.shared);
-        if let Err(err) = handle_incoming_ltp_v2(shared, connection).await {
+        if let Err(err) = handle_incoming_ltp_v2(shared, connection, pre_auth_permit).await {
             debug!("host incoming LTP v2 ended: {err}");
         }
         Ok(())
@@ -964,6 +989,7 @@ impl LumaHost {
             code_hints: RwLock::new(HashMap::new()),
             unpaired_lan_hints: RwLock::new(HashMap::new()),
             device_consumers: RwLock::new(HashMap::new()),
+            pre_auth_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PRE_AUTH_CONNS)),
             peers: Mutex::new(HashMap::new()),
             live_frame_sink: RwLock::new(None),
             ingest_tx,
@@ -1323,17 +1349,28 @@ impl LumaHost {
                 format_device_display_name(&existing_dev_id, &existing_alias)
             )));
         }
+        let persist_shared = Arc::clone(&self.shared);
+        let persist_res = tokio::task::spawn_blocking(move || persist_shared.persist_paired_devices())
+            .await
+            .map_err(|e| format!("persist task failed: {e}"))
+            .and_then(|r| r);
+        if let Err(err) = persist_res {
+            self.shared
+                .rollback_paired_device(&device_code, &canonical_peer_code);
+            let reason = format!("保存已配对设备失败，已回滚本次绑定: {err}");
+            self.shared.emit(NetHostEvent::BindFailed {
+                reason: reason.clone(),
+            });
+            conn.close(1u32.into(), b"bind_persist_failed");
+            return Err(ClientError::Io(reason));
+        }
+
         self.shared.record_conn_addr_hints(&conn);
         self.shared
             .unpaired_lan_hints
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&peer_id);
-        let persist_shared = Arc::clone(&self.shared);
-        let _ = tokio::task::spawn_blocking(move || {
-            persist_shared.persist_paired_devices();
-        })
-        .await;
 
         self.shared.emit(NetHostEvent::BindSucceeded {
             device_id: device_code.clone(),
@@ -1747,13 +1784,17 @@ async fn accept_and_read_bind_resp(
     if status != CtrlStreamStatus::Ok {
         return Err(format!("手机端返回异常控制流状态 ({status:?})"));
     }
-    let msg = read_ctrl_msg::<_, ClientMsg>(&mut recv)
+    let msg = read_ctrl_msg_bounded::<_, ClientMsg>(&mut recv, MAX_PREAUTH_CTRL_FRAME_LEN)
         .await
         .map_err(|e| e.to_string())?;
     Ok(msg.map(|m| (m, recv)))
 }
 
-async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Result<(), String> {
+async fn handle_incoming_ltp_v2(
+    shared: Arc<HostShared>,
+    conn: Connection,
+    pre_auth_permit: OwnedSemaphorePermit,
+) -> Result<(), String> {
     let remote_id = conn.remote_id();
 
     let (mut ctrl_recv, status, peer_ver, early_media) =
@@ -1778,7 +1819,7 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
 
     let Some(first_msg) = tokio::time::timeout(
         Duration::from_secs(6),
-        read_ctrl_msg::<_, ClientMsg>(&mut ctrl_recv),
+        read_ctrl_msg_bounded::<_, ClientMsg>(&mut ctrl_recv, MAX_PREAUTH_CTRL_FRAME_LEN),
     )
     .await
     .map_err(|_| {
@@ -1809,6 +1850,8 @@ async fn handle_incoming_ltp_v2(shared: Arc<HostShared>, conn: Connection) -> Re
                     .await;
                 return Err("untrusted mobile Hello".into());
             };
+            // Authentication succeeded: release pre-auth admission slot before entering session.
+            drop(pre_auth_permit);
 
             let mut ctrl_send = match open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await {
                 Ok(s) => s,
@@ -2089,9 +2132,10 @@ async fn run_active_peer_session(
 
     // Task C: Zero-Spawn Strictly-FIFO Two-Stage Uni-Stream Demuxer
     // Stage 1 (`unclassified`) reads 1B preludes in strict arrival order with a 4s timeout and
-    // zero per-frame task spawning: 0x03 backfill goes directly to isolated `backfill_set`
-    // (immune to live congestion), while 0x02 live enters bounded FIFO `live_streams` whose
-    // overflow evictions drain to FIN via `drain_uni_to_fin_bounded` (strictly zero STOP_SENDING).
+    // zero per-frame task spawning: 0x03 backfill goes directly to bounded `BackfillStreamPool`
+    // (reaped + capped at `MAX_CONCURRENT_BACKFILL_STREAMS`, immune to live congestion), while
+    // 0x02 live enters bounded FIFO `live_streams` whose overflow evictions drain to FIN via
+    // `drain_uni_to_fin_bounded` (strictly zero STOP_SENDING).
     let media_handle = {
         let s = Arc::clone(&shared);
         let tok = session_cancel.clone();
@@ -2108,180 +2152,151 @@ async fn run_active_peer_session(
             let mut free_live_bufs: Vec<bytes::BytesMut> = Vec::with_capacity(16);
             let mut live_payload_slab = bytes::BytesMut::with_capacity(HOST_STREAM_SLAB_BYTES);
             let mut drain_set: JoinSet<()> = JoinSet::new();
-            let mut backfill_set: JoinSet<()> = JoinSet::new();
+            let mut backfill_pool = BackfillStreamPool::new(
+                Arc::clone(&s),
+                c.clone(),
+                Arc::clone(&dev),
+                tx.clone(),
+                Arc::clone(&ingest_ok_m),
+                Arc::clone(&tracker_m),
+                tok.clone(),
+                Arc::clone(&inbound_ms),
+            );
             let mut prelude_check = tokio::time::interval(Duration::from_secs(1));
             let mut next_accept_seq: u64 = 0;
 
-            for (kind, mut uni) in early_media {
+            let mut early_overflow = false;
+            let mut early_iter = early_media.into_iter();
+            for (kind, uni) in early_iter.by_ref() {
                 let seq = next_accept_seq;
                 next_accept_seq = next_accept_seq.wrapping_add(1);
-                match kind {
-                    UNI_STREAM_LIVE_FRAME => {
-                        live_streams.push_back(LiveUniReader {
-                            accept_seq: seq,
-                            stream: uni,
-                            buf: bytes::BytesMut::with_capacity(32 * 1024),
-                        });
-                    }
-                    UNI_STREAM_BACKFILL => {
-                        let s2 = Arc::clone(&s);
-                        let c2 = c.clone();
-                        let dev2 = Arc::clone(&dev);
-                        let tx2 = tx.clone();
-                        let ingest2 = Arc::clone(&ingest_ok_m);
-                        let tracker2 = Arc::clone(&tracker_m);
-                        let tok2 = tok.clone();
-                        let inbound2 = Arc::clone(&inbound_ms);
-                        backfill_set.spawn(async move {
-                            handle_backfill_stream(
-                                &s2,
-                                &c2,
-                                &dev2,
-                                &tx2,
-                                &ingest2,
-                                &tracker2,
-                                &tok2,
-                                &mut uni,
-                                inbound2,
-                            )
-                            .await;
-                        });
-                    }
-                    _ => {}
+                if kind == UNI_STREAM_LIVE_FRAME {
+                    live_streams.push_back(LiveUniReader {
+                        accept_seq: seq,
+                        stream: uni,
+                        buf: bytes::BytesMut::with_capacity(32 * 1024),
+                    });
+                } else if kind == UNI_STREAM_BACKFILL && !backfill_pool.try_spawn(uni) {
+                    early_overflow = true;
+                    break;
                 }
             }
+            drop(early_iter);
 
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = tok.cancelled() => break,
-                    ev = poll_uni_demux(&mut unclassified, &mut live_streams) => {
-                        inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
-                        match ev {
-                            UniDemuxEvent::LiveFrame(mut raw_buf) => {
-                                if ingest_ok_m.load(Ordering::Acquire) {
-                                    dispatch_live_frame_bytes(
-                                        &s,
-                                        &dev,
-                                        &tx,
-                                        &alive_m,
-                                        &ingest_ok_m,
-                                        &tracker_m,
-                                        &raw_buf,
-                                        &mut live_payload_slab,
-                                    );
+            if !early_overflow {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = tok.cancelled() => break,
+                        ev = poll_uni_demux(&mut unclassified, &mut live_streams) => {
+                            inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
+                            match ev {
+                                UniDemuxEvent::LiveFrame(mut raw_buf) => {
+                                    if ingest_ok_m.load(Ordering::Acquire) {
+                                        dispatch_live_frame_bytes(
+                                            &s,
+                                            &dev,
+                                            &tx,
+                                            &alive_m,
+                                            &ingest_ok_m,
+                                            &tracker_m,
+                                            &raw_buf,
+                                            &mut live_payload_slab,
+                                        );
+                                    }
+                                    raw_buf.clear();
+                                    if free_live_bufs.len() < MAX_PENDING_LIVE_UNI_STREAMS
+                                        && raw_buf.capacity() <= 256 * 1024
+                                    {
+                                        free_live_bufs.push(raw_buf);
+                                    }
                                 }
-                                raw_buf.clear();
-                                if free_live_bufs.len() < MAX_PENDING_LIVE_UNI_STREAMS
-                                    && raw_buf.capacity() <= 256 * 1024
-                                {
-                                    free_live_bufs.push(raw_buf);
+                                UniDemuxEvent::LiveClassified(accept_seq, uni) => {
+                                    while drain_set.try_join_next().is_some() {}
+                                    if live_streams.len() >= MAX_PENDING_LIVE_UNI_STREAMS {
+                                        if drain_set.len() >= MAX_DRAINING_LIVE_UNI_STREAMS {
+                                            warn!(%dev, "closing peer connection: live uni drain queue saturated");
+                                            c.close(2u32.into(), b"live_uni_drain_overflow");
+                                            drop(uni);
+                                            break;
+                                        }
+                                        if let Some(mut evicted) = live_streams.pop_front() {
+                                            let c_drain = c.clone();
+                                            let remaining_budget = (LTP_FRAME_HEADER_LEN + MAX_MEDIA_FRAME_BYTES)
+                                                .saturating_sub(evicted.buf.len());
+                                            evicted.buf.clear();
+                                            if free_live_bufs.len() < MAX_PENDING_LIVE_UNI_STREAMS {
+                                                free_live_bufs.push(evicted.buf);
+                                            }
+                                            drain_set.spawn(async move {
+                                                drain_uni_to_fin_bounded(
+                                                    evicted.stream,
+                                                    &c_drain,
+                                                    remaining_budget,
+                                                )
+                                                .await;
+                                            });
+                                        }
+                                    }
+                                    let recycled_buf = free_live_bufs
+                                        .pop()
+                                        .unwrap_or_else(|| bytes::BytesMut::with_capacity(32 * 1024));
+                                    let reader = LiveUniReader {
+                                        accept_seq,
+                                        stream: uni,
+                                        buf: recycled_buf,
+                                    };
+                                    if live_streams
+                                        .back()
+                                        .is_none_or(|b| b.accept_seq <= accept_seq)
+                                    {
+                                        live_streams.push_back(reader);
+                                    } else {
+                                        let pos = live_streams
+                                            .iter()
+                                            .position(|item| item.accept_seq > accept_seq)
+                                            .unwrap_or(live_streams.len());
+                                        live_streams.insert(pos, reader);
+                                    }
                                 }
-                            }
-                            UniDemuxEvent::LiveClassified(accept_seq, uni) => {
-                                while drain_set.try_join_next().is_some() {}
-                                if live_streams.len() >= MAX_PENDING_LIVE_UNI_STREAMS {
-                                    if drain_set.len() >= MAX_DRAINING_LIVE_UNI_STREAMS {
-                                        warn!(%dev, "closing peer connection: live uni drain queue saturated");
-                                        c.close(2u32.into(), b"live_uni_drain_overflow");
-                                        drop(uni);
+                                UniDemuxEvent::Backfill(uni) => {
+                                    if !backfill_pool.try_spawn(uni) {
                                         break;
                                     }
-                                    if let Some(mut evicted) = live_streams.pop_front() {
-                                        let c_drain = c.clone();
-                                        let remaining_budget = (LTP_FRAME_HEADER_LEN + MAX_MEDIA_FRAME_BYTES)
-                                            .saturating_sub(evicted.buf.len());
-                                        evicted.buf.clear();
-                                        if free_live_bufs.len() < MAX_PENDING_LIVE_UNI_STREAMS {
-                                            free_live_bufs.push(evicted.buf);
-                                        }
-                                        drain_set.spawn(async move {
-                                            drain_uni_to_fin_bounded(
-                                                evicted.stream,
-                                                &c_drain,
-                                                remaining_budget,
-                                            )
-                                            .await;
-                                        });
-                                    }
                                 }
-                                let recycled_buf = free_live_bufs
-                                    .pop()
-                                    .unwrap_or_else(|| bytes::BytesMut::with_capacity(32 * 1024));
-                                let reader = LiveUniReader {
-                                    accept_seq,
-                                    stream: uni,
-                                    buf: recycled_buf,
-                                };
-                                if live_streams
-                                    .back()
-                                    .is_none_or(|b| b.accept_seq <= accept_seq)
-                                {
-                                    live_streams.push_back(reader);
-                                } else {
-                                    let pos = live_streams
-                                        .iter()
-                                        .position(|item| item.accept_seq > accept_seq)
-                                        .unwrap_or(live_streams.len());
-                                    live_streams.insert(pos, reader);
+                                UniDemuxEvent::ProtocolViolation { reason, stream } => {
+                                    warn!(%dev, reason = %String::from_utf8_lossy(reason), "closing peer connection on uni protocol violation");
+                                    c.close(2u32.into(), reason);
+                                    drop(stream);
+                                    break;
                                 }
                             }
-                            UniDemuxEvent::Backfill(mut uni) => {
-                                let s2 = Arc::clone(&s);
-                                let c2 = c.clone();
-                                let dev2 = Arc::clone(&dev);
-                                let tx2 = tx.clone();
-                                let ingest2 = Arc::clone(&ingest_ok_m);
-                                let tracker2 = Arc::clone(&tracker_m);
-                                let tok2 = tok.clone();
-                                let inbound2 = Arc::clone(&inbound_ms);
-                                backfill_set.spawn(async move {
-                                    handle_backfill_stream(
-                                        &s2,
-                                        &c2,
-                                        &dev2,
-                                        &tx2,
-                                        &ingest2,
-                                        &tracker2,
-                                        &tok2,
-                                        &mut uni,
-                                        inbound2,
-                                    )
-                                    .await;
+                        }
+                        Some(_) = drain_set.join_next(), if !drain_set.is_empty() => {}
+                        res = c.accept_uni(), if unclassified.len() < MAX_PRELUDE_INFLIGHT => match res {
+                            Ok(uni) => {
+                                let seq = next_accept_seq;
+                                next_accept_seq = next_accept_seq.wrapping_add(1);
+                                unclassified.push_back(UnclassifiedUni {
+                                    accept_seq: seq,
+                                    stream: uni,
+                                    accepted_at: Instant::now(),
                                 });
                             }
-                            UniDemuxEvent::ProtocolViolation { reason, stream } => {
-                                warn!(%dev, reason = %String::from_utf8_lossy(reason), "closing peer connection on uni protocol violation");
-                                c.close(2u32.into(), reason);
-                                drop(stream);
+                            Err(_) => break,
+                        },
+                        _ = prelude_check.tick(), if !unclassified.is_empty() => {
+                            if unclassified
+                                .front()
+                                .is_some_and(|u| u.accepted_at.elapsed() >= UNI_PRELUDE_TIMEOUT)
+                            {
+                                warn!(%dev, "closing peer connection on uni prelude timeout");
+                                c.close(2u32.into(), b"uni_prelude_timeout");
                                 break;
                             }
                         }
+                        Some(_) = backfill_pool.join_next(), if !backfill_pool.is_empty() => {}
                     }
-                    Some(_) = drain_set.join_next(), if !drain_set.is_empty() => {}
-                    res = c.accept_uni(), if unclassified.len() < MAX_PRELUDE_INFLIGHT => match res {
-                        Ok(uni) => {
-                            let seq = next_accept_seq;
-                            next_accept_seq = next_accept_seq.wrapping_add(1);
-                            unclassified.push_back(UnclassifiedUni {
-                                accept_seq: seq,
-                                stream: uni,
-                                accepted_at: Instant::now(),
-                            });
-                        }
-                        Err(_) => break,
-                    },
-                    _ = prelude_check.tick(), if !unclassified.is_empty() => {
-                        if unclassified
-                            .front()
-                            .is_some_and(|u| u.accepted_at.elapsed() >= UNI_PRELUDE_TIMEOUT)
-                        {
-                            warn!(%dev, "closing peer connection on uni prelude timeout");
-                            c.close(2u32.into(), b"uni_prelude_timeout");
-                            break;
-                        }
-                    }
-                    Some(_) = backfill_set.join_next(), if !backfill_set.is_empty() => {}
                 }
             }
             // Idempotently close the connection BEFORE dropping any unclassified/live/backfill
@@ -2290,7 +2305,7 @@ async fn run_active_peer_session(
             drop(unclassified);
             drop(live_streams);
             drain_set.abort_all();
-            backfill_set.abort_all();
+            backfill_pool.abort_all();
         })
     };
 
@@ -2667,35 +2682,145 @@ fn dispatch_live_frame_bytes(
     }
 }
 
-async fn read_exact_into_slab(
-    uni: &mut RecvStream,
-    slab: &mut bytes::BytesMut,
-    len: usize,
-) -> Result<Bytes, ()> {
-    if slab.capacity() < len {
-        slab.reserve(len.max(HOST_STREAM_SLAB_BYTES));
+struct BackfillStreamPool {
+    shared: Arc<HostShared>,
+    conn: Connection,
+    device_id: Arc<str>,
+    ctrl_tx: mpsc::UnboundedSender<HostMsg>,
+    ingest_allowed: Arc<AtomicBool>,
+    tracker: Arc<PeerProgressTracker>,
+    session_cancel: CancellationToken,
+    inbound_ms: Arc<AtomicU64>,
+    tasks: JoinSet<()>,
+}
+
+impl BackfillStreamPool {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        shared: Arc<HostShared>,
+        conn: Connection,
+        device_id: Arc<str>,
+        ctrl_tx: mpsc::UnboundedSender<HostMsg>,
+        ingest_allowed: Arc<AtomicBool>,
+        tracker: Arc<PeerProgressTracker>,
+        session_cancel: CancellationToken,
+        inbound_ms: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            shared,
+            conn,
+            device_id,
+            ctrl_tx,
+            ingest_allowed,
+            tracker,
+            session_cancel,
+            inbound_ms,
+            tasks: JoinSet::new(),
+        }
     }
-    let mut got = 0usize;
-    while got < len {
-        let spare = &mut slab.spare_capacity_mut()[..len - got];
+
+    fn try_spawn(&mut self, mut uni: RecvStream) -> bool {
+        while self.tasks.try_join_next().is_some() {}
+        if self.tasks.len() >= MAX_CONCURRENT_BACKFILL_STREAMS {
+            warn!(
+                dev = %self.device_id,
+                active = self.tasks.len(),
+                limit = MAX_CONCURRENT_BACKFILL_STREAMS,
+                "closing peer connection: concurrent backfill streams exceeded limit"
+            );
+            self.conn.close(2u32.into(), b"backfill_stream_overflow");
+            drop(uni);
+            return false;
+        }
+        let shared = Arc::clone(&self.shared);
+        let conn = self.conn.clone();
+        let device_id = Arc::clone(&self.device_id);
+        let ctrl_tx = self.ctrl_tx.clone();
+        let ingest_allowed = Arc::clone(&self.ingest_allowed);
+        let tracker = Arc::clone(&self.tracker);
+        let session_cancel = self.session_cancel.clone();
+        let inbound_ms = Arc::clone(&self.inbound_ms);
+        self.tasks.spawn(async move {
+            handle_backfill_stream(
+                &shared,
+                &conn,
+                &device_id,
+                &ctrl_tx,
+                &ingest_allowed,
+                &tracker,
+                &session_cancel,
+                &mut uni,
+                inbound_ms,
+            )
+            .await;
+        });
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    async fn join_next(&mut self) -> Option<Result<(), tokio::task::JoinError>> {
+        self.tasks.join_next().await
+    }
+
+    fn abort_all(&mut self) {
+        self.tasks.abort_all();
+    }
+}
+
+/// Incrementally reads `len` payload bytes into `buf` in bounded chunks (starting at 64 KiB and
+/// growing by at most `min(remaining, 256 KiB)` only after earlier bytes actually arrive), so an
+/// unverified length prefix followed by EOF or stall can never pre-allocate multi-megabyte buffers.
+async fn read_backfill_payload_chunked_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+    buf: &mut bytes::BytesMut,
+) -> Result<Bytes, ()> {
+    if len == 0 || len > MAX_MEDIA_FRAME_BYTES {
+        return Err(());
+    }
+    buf.clear();
+    let init_cap = len.min(BACKFILL_READ_INIT_BYTES);
+    if buf.capacity() < init_cap {
+        buf.reserve(init_cap);
+    }
+    while buf.len() < len {
+        let remaining = len - buf.len();
+        let step = remaining.min(BACKFILL_READ_CHUNK_BYTES);
+        if buf.len() == buf.capacity() {
+            buf.reserve(step);
+        }
+        let to_read = (buf.capacity() - buf.len()).min(step);
+        let spare = &mut buf.spare_capacity_mut()[..to_read];
         let mut rbuf = ReadBuf::uninit(spare);
-        let read_res = std::future::poll_fn(|cx| Pin::new(&mut *uni).poll_read(cx, &mut rbuf)).await;
+        let read_res =
+            std::future::poll_fn(|cx| Pin::new(&mut *reader).poll_read(cx, &mut rbuf)).await;
         if read_res.is_err() {
-            slab.clear();
+            buf.clear();
             return Err(());
         }
         let n = rbuf.filled().len();
         if n == 0 {
-            slab.clear();
+            buf.clear();
             return Err(());
         }
-        got += n;
-        // SAFETY: `poll_read` initialized `n` additional bytes in `slab`'s spare capacity.
+        let next_len = buf.len() + n;
+        // SAFETY: `poll_read` initialized `n` additional bytes at the start of `spare`.
         unsafe {
-            slab.set_len(got);
+            buf.set_len(next_len);
         }
     }
-    Ok(slab.split_to(len).freeze())
+    Ok(buf.split_to(len).freeze())
+}
+
+async fn read_backfill_payload_chunked<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> Result<Bytes, ()> {
+    let mut buf = bytes::BytesMut::new();
+    read_backfill_payload_chunked_into(reader, len, &mut buf).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2713,7 +2838,6 @@ async fn handle_backfill_stream(
     let mut last_drained_sent: HashMap<u32, Instant> = HashMap::new();
     let mut len_buf = [0u8; 4];
     let mut hdr_buf = [0u8; LTP_FRAME_HEADER_LEN];
-    let mut payload_slab = bytes::BytesMut::with_capacity(HOST_STREAM_SLAB_BYTES);
 
     loop {
         if !ingest_allowed.load(Ordering::Acquire) {
@@ -2742,7 +2866,7 @@ async fn handle_backfill_stream(
         }
         let read_payload = tokio::select! {
             _ = session_cancel.cancelled() => break,
-            res = read_exact_into_slab(uni, &mut payload_slab, payload_len) => res,
+            res = read_backfill_payload_chunked(uni, payload_len) => res,
         };
         let Ok(backfill_bytes) = read_payload else {
             break;
@@ -3091,40 +3215,30 @@ pub fn load_paired_store_authoritative(path: &Path) -> PairedStoreLoadOutcome {
 
     match parse_paired_store_bytes(&bytes) {
         Ok(map) => PairedStoreLoadOutcome::Loaded(map),
-        Err(reason) => {
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let orig_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("paired_devices.json");
-            let backup_path = path.with_file_name(format!("{orig_name}.corrupt.{ts_ms}"));
-            if let Err(rename_err) = rename_file_with_retry(path, &backup_path) {
-                if write_file_atomic(&backup_path, &bytes).is_err() {
-                    let lock_reason = format!(
-                        "配对文件 '{}' 损坏且无法创建备份（{rename_err}），已进入只读保护模式: {reason}",
-                        path.display()
-                    );
-                    warn!("{lock_reason}");
-                    return PairedStoreLoadOutcome::ReadLocked {
-                        reason: lock_reason,
-                    };
+        Err(reason) => match backup_corrupt_file(path, &bytes) {
+            Ok(backup_path) => {
+                warn!(
+                    path = %path.display(),
+                    backup = %backup_path.display(),
+                    %reason,
+                    "corrupt paired_devices.json backed up; starting with empty paired list"
+                );
+                PairedStoreLoadOutcome::CorruptBackedUp {
+                    backup_path,
+                    reason,
                 }
-                let _ = std::fs::remove_file(path);
             }
-            warn!(
-                path = %path.display(),
-                backup = %backup_path.display(),
-                %reason,
-                "corrupt paired_devices.json backed up; starting with empty paired list"
-            );
-            PairedStoreLoadOutcome::CorruptBackedUp {
-                backup_path,
-                reason,
+            Err(backup_err) => {
+                let lock_reason = format!(
+                    "配对文件 '{}' 损坏且无法创建备份（{backup_err}），已进入只读保护模式: {reason}",
+                    path.display()
+                );
+                warn!("{lock_reason}");
+                PairedStoreLoadOutcome::ReadLocked {
+                    reason: lock_reason,
+                }
             }
-        }
+        },
     }
 }
 
@@ -3538,6 +3652,683 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn backfill_stream_pool_rejects_over_16_concurrent_streams_with_overflow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("paired_devices.json");
+        let mob_sk = iroh::SecretKey::generate();
+        let device_id = "582910473621";
+        let initial = PersistedPairedStore {
+            schema_version: PAIRED_STORE_SCHEMA_VERSION,
+            devices: vec![PersistedPairedDevice {
+                device_id: device_id.to_string(),
+                peer_endpoint_id: encode_endpoint_id(&mob_sk.public()),
+                alias: "回补流限流测试".to_string(),
+                saved_selection: None,
+                mirror_vertical: false,
+                active_preset: PRESET_NATIVE_CLEAR.to_string(),
+                saved_post: VideoPostParams::native_clear(),
+            }],
+        };
+        save_paired_store_file(&path, &initial).expect("seed paired db");
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        host.advance_epoch("sess-bf-pool", 2, MODE_RECORD);
+        let store = host.store();
+        let epoch = host.active_epoch();
+        let color_spec = crate::protocol::ColorSpec::default().to_u8();
+
+        let (mob_ep, _mdns) = bind_endpoint_with_opts(
+            Some(mob_sk),
+            vec![ALPN_LTP_V2.to_vec()],
+            RelayMode::Disabled,
+            None,
+            true,
+            EndpointBindOptions::default(),
+            None,
+        )
+        .await
+        .expect("bind mobile ep");
+
+        // Phase 1: Reaping completed backfill streams lets >16 sequential streams succeed.
+        let conn = mob_ep
+            .connect(host.endpoint().addr(), ALPN_LTP_V2)
+            .await
+            .expect("connect host");
+        let mut ctrl_tx = open_ctrl_uni(&conn, CtrlStreamStatus::Ok)
+            .await
+            .expect("open ctrl");
+        write_ctrl_msg(
+            &mut ctrl_tx,
+            &ClientMsg::Hello {
+                device_code: device_id.to_string(),
+                spooled_epochs: Vec::new(),
+            },
+        )
+        .await
+        .expect("write Hello");
+        let (mut ctrl_rx, status, _) = accept_ctrl_uni(&conn, Duration::from_secs(5))
+            .await
+            .expect("accept HelloAck");
+        assert_eq!(status, CtrlStreamStatus::Ok);
+        assert!(matches!(
+            read_ctrl_msg::<_, HostMsg>(&mut ctrl_rx).await.expect("read ack"),
+            Some(HostMsg::HelloAck { .. })
+        ));
+
+        let payload = [0u8, 0, 0, 1, 0x26, 0x01, 0xAF, 0x11];
+        for i in 0..(MAX_CONCURRENT_BACKFILL_STREAMS + 4) {
+            let mut bf = conn.open_uni().await.expect("open seq backfill");
+            bf.write_all(&[UNI_STREAM_BACKFILL]).await.expect("prelude");
+            let hdr = LtpFrameHeader {
+                epoch,
+                frame_id: i as u32,
+                gop_idr_frame_id: 0,
+                base_seq: i as u32,
+                capture_utc_us: 1_000_000 + i as i64 * 16_666,
+                width: 1440,
+                height: 1080,
+                nominal_fps: 60,
+                flags: crate::protocol::LTP_FLAG_IRAP | crate::protocol::LTP_FLAG_MODE_RECORD,
+                color_spec,
+                reserved: 0,
+            };
+            bf.write_all(&(payload.len() as u32).to_le_bytes())
+                .await
+                .expect("len");
+            bf.write_all(&hdr.encode()).await.expect("hdr");
+            bf.write_all(&payload).await.expect("payload");
+            bf.finish().expect("finish seq backfill");
+            let _ = tokio::time::timeout(Duration::from_secs(2), bf.stopped()).await;
+            let expected = i + 1;
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while store.frame_count(device_id) < expected {
+                assert!(tokio::time::Instant::now() < dl, "seq backfill {i} timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        // Phase 2: Hold 16 concurrent backfill streams open; connection stays alive.
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_BACKFILL_STREAMS);
+        for _ in 0..MAX_CONCURRENT_BACKFILL_STREAMS {
+            let mut bf = conn.open_uni().await.expect("open held backfill");
+            bf.write_all(&[UNI_STREAM_BACKFILL]).await.expect("prelude");
+            held.push(bf);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            conn.close_reason().is_none(),
+            "exactly 16 concurrent backfill streams must remain allowed"
+        );
+
+        // 17th concurrent backfill stream triggers immediate backfill_stream_overflow disconnect.
+        let mut overflow_bf = conn.open_uni().await.expect("open 17th backfill");
+        let _ = overflow_bf.write_all(&[UNI_STREAM_BACKFILL]).await;
+        let close_err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("overflow conn must close promptly");
+        assert!(
+            matches!(
+                close_err,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                    if c.reason.as_ref() == b"backfill_stream_overflow"
+            ),
+            "expected ApplicationClosed(backfill_stream_overflow), got {close_err:?}"
+        );
+        drop(held);
+        drop(overflow_bf);
+
+        // Phase 3: Early media path (>16 early 0x03 streams before control header) also enforces limit.
+        let early_conn = mob_ep
+            .connect(host.endpoint().addr(), ALPN_LTP_V2)
+            .await
+            .expect("connect early overflow");
+        let mut early_held = Vec::with_capacity(MAX_CONCURRENT_BACKFILL_STREAMS + 1);
+        for _ in 0..=MAX_CONCURRENT_BACKFILL_STREAMS {
+            let mut bf = early_conn.open_uni().await.expect("open early bf");
+            bf.write_all(&[UNI_STREAM_BACKFILL]).await.expect("early prelude");
+            early_held.push(bf);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut early_ctrl = open_ctrl_uni(&early_conn, CtrlStreamStatus::Ok)
+            .await
+            .expect("open early ctrl");
+        write_ctrl_msg(
+            &mut early_ctrl,
+            &ClientMsg::Hello {
+                device_code: device_id.to_string(),
+                spooled_epochs: Vec::new(),
+            },
+        )
+        .await
+        .expect("write early Hello");
+        let early_close = tokio::time::timeout(Duration::from_secs(3), early_conn.closed())
+            .await
+            .expect("early backfill overflow must close promptly");
+        assert!(
+            matches!(
+                early_close,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                    if c.reason.as_ref() == b"backfill_stream_overflow"
+            ),
+            "expected early ApplicationClosed(backfill_stream_overflow), got {early_close:?}"
+        );
+        drop(early_held);
+
+        mob_ep.close().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn backfill_chunked_reader_rejects_forged_32mib_eof_without_prealloc() {
+        // 1. Direct capacity assertion: forged 32 MiB length + immediate EOF never allocates > 64 KiB.
+        let mut empty: &[u8] = &[];
+        let mut buf_empty = bytes::BytesMut::new();
+        assert!(
+            read_backfill_payload_chunked_into(&mut empty, MAX_MEDIA_FRAME_BYTES, &mut buf_empty)
+                .await
+                .is_err()
+        );
+        assert!(
+            buf_empty.capacity() <= BACKFILL_READ_INIT_BYTES,
+            "forged 32 MiB EOF must not pre-allocate beyond 64 KiB, got {} bytes",
+            buf_empty.capacity()
+        );
+
+        let mut short: &[u8] = &[0xAA; 16];
+        let mut buf_short = bytes::BytesMut::new();
+        assert!(
+            read_backfill_payload_chunked_into(&mut short, MAX_MEDIA_FRAME_BYTES, &mut buf_short)
+                .await
+                .is_err()
+        );
+        assert!(
+            buf_short.capacity() <= BACKFILL_READ_INIT_BYTES,
+            "truncated 32 MiB stream must stay <= 64 KiB, got {} bytes",
+            buf_short.capacity()
+        );
+
+        // Zero and oversize lengths fail before allocating any buffer.
+        let mut zero_buf = bytes::BytesMut::new();
+        let mut dummy: &[u8] = &[1, 2, 3];
+        assert!(read_backfill_payload_chunked_into(&mut dummy, 0, &mut zero_buf).await.is_err());
+        assert_eq!(zero_buf.capacity(), 0);
+        assert!(
+            read_backfill_payload_chunked_into(
+                &mut dummy,
+                MAX_MEDIA_FRAME_BYTES + 1,
+                &mut zero_buf
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(zero_buf.capacity(), 0);
+
+        // 2. Multi-chunk real payload (600 KiB > 64 KiB init + 256 KiB step) reads losslessly.
+        let expected: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut cursor = expected.as_slice();
+        let got = read_backfill_payload_chunked(&mut cursor, expected.len())
+            .await
+            .expect("multi-chunk real payload");
+        assert_eq!(got.as_ref(), expected.as_slice());
+
+        // 3. End-to-end loopback QUIC backfill stream: forged 32 MiB + EOF is rejected cleanly
+        //    and a subsequent valid backfill stream ingests normally.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("paired_devices.json");
+        let mob_sk = iroh::SecretKey::generate();
+        let device_id = "582910473621";
+        save_paired_store_file(
+            &path,
+            &PersistedPairedStore {
+                schema_version: PAIRED_STORE_SCHEMA_VERSION,
+                devices: vec![PersistedPairedDevice {
+                    device_id: device_id.to_string(),
+                    peer_endpoint_id: encode_endpoint_id(&mob_sk.public()),
+                    alias: "分块读测试".to_string(),
+                    saved_selection: None,
+                    mirror_vertical: false,
+                    active_preset: PRESET_NATIVE_CLEAR.to_string(),
+                    saved_post: VideoPostParams::native_clear(),
+                }],
+            },
+        )
+        .expect("seed paired db");
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        host.advance_epoch("sess-bf-chunked", 2, MODE_RECORD);
+        let store = host.store();
+        let epoch = host.active_epoch();
+        let color_spec = crate::protocol::ColorSpec::default().to_u8();
+
+        let (mob_ep, _mdns) = bind_endpoint_with_opts(
+            Some(mob_sk),
+            vec![ALPN_LTP_V2.to_vec()],
+            RelayMode::Disabled,
+            None,
+            true,
+            EndpointBindOptions::default(),
+            None,
+        )
+        .await
+        .expect("bind mobile ep");
+        let conn = mob_ep
+            .connect(host.endpoint().addr(), ALPN_LTP_V2)
+            .await
+            .expect("connect host");
+        let mut ctrl_tx = open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await.unwrap();
+        write_ctrl_msg(
+            &mut ctrl_tx,
+            &ClientMsg::Hello {
+                device_code: device_id.to_string(),
+                spooled_epochs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let (mut ctrl_rx, status, _) = accept_ctrl_uni(&conn, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(status, CtrlStreamStatus::Ok);
+        assert!(matches!(
+            read_ctrl_msg::<_, HostMsg>(&mut ctrl_rx).await.unwrap(),
+            Some(HostMsg::HelloAck { .. })
+        ));
+
+        let hdr = LtpFrameHeader {
+            epoch,
+            frame_id: 0,
+            gop_idr_frame_id: 0,
+            base_seq: 0,
+            capture_utc_us: 1_000_000,
+            width: 1440,
+            height: 1080,
+            nominal_fps: 60,
+            flags: crate::protocol::LTP_FLAG_IRAP | crate::protocol::LTP_FLAG_MODE_RECORD,
+            color_spec,
+            reserved: 0,
+        };
+        let mut forged = conn.open_uni().await.unwrap();
+        forged.write_all(&[UNI_STREAM_BACKFILL]).await.unwrap();
+        forged
+            .write_all(&(MAX_MEDIA_FRAME_BYTES as u32).to_le_bytes())
+            .await
+            .unwrap();
+        forged.write_all(&hdr.encode()).await.unwrap();
+        forged.finish().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), forged.stopped()).await;
+
+        let valid_payload = [0u8, 0, 0, 1, 0x26, 0x01, 0xAF, 0x77];
+        let mut valid = conn.open_uni().await.unwrap();
+        valid.write_all(&[UNI_STREAM_BACKFILL]).await.unwrap();
+        valid
+            .write_all(&(valid_payload.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        valid.write_all(&hdr.encode()).await.unwrap();
+        valid.write_all(&valid_payload).await.unwrap();
+        valid.finish().unwrap();
+
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while store.frame_count(device_id) < 1 {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "valid backfill frame after forged EOF never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        conn.close(0u32.into(), b"done");
+        mob_ep.close().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pre_auth_admission_bounds_32_concurrent_and_64kib_frame() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("paired_devices.json");
+        let paired_sk = iroh::SecretKey::generate();
+        let device_id = "582910473621";
+        save_paired_store_file(
+            &path,
+            &PersistedPairedStore {
+                schema_version: PAIRED_STORE_SCHEMA_VERSION,
+                devices: vec![PersistedPairedDevice {
+                    device_id: device_id.to_string(),
+                    peer_endpoint_id: encode_endpoint_id(&paired_sk.public()),
+                    alias: "预鉴权测试".to_string(),
+                    saved_selection: None,
+                    mirror_vertical: false,
+                    active_preset: PRESET_NATIVE_CLEAR.to_string(),
+                    saved_post: VideoPostParams::native_clear(),
+                }],
+            },
+        )
+        .expect("seed paired db");
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        let host_addr = host.endpoint().addr();
+
+        let (peer_ep, _mdns) = bind_endpoint_with_opts(
+            None,
+            vec![ALPN_LTP_V2.to_vec()],
+            RelayMode::Disabled,
+            None,
+            true,
+            EndpointBindOptions::default(),
+            None,
+        )
+        .await
+        .expect("bind unauth peer ep");
+
+        // 1. Saturate all 32 pre-auth admission permits with idle unauthenticated connections.
+        let mut dial_set = JoinSet::new();
+        for _ in 0..MAX_CONCURRENT_PRE_AUTH_CONNS {
+            let ep = peer_ep.clone();
+            let addr = host_addr.clone();
+            dial_set.spawn(async move {
+                ep.connect(addr, ALPN_LTP_V2).await.expect("dial held preauth")
+            });
+        }
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_PRE_AUTH_CONNS);
+        while let Some(res) = dial_set.join_next().await {
+            held.push(res.expect("dial join"));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while host.shared.pre_auth_permits.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all 32 pre-auth permits must be acquired");
+
+        // 2. 33rd unauthenticated connection must be rejected immediately with `host_busy`.
+        let excess = peer_ep
+            .connect(host_addr.clone(), ALPN_LTP_V2)
+            .await
+            .expect("dial 33rd conn");
+        let excess_close = tokio::time::timeout(Duration::from_secs(3), excess.closed())
+            .await
+            .expect("33rd conn must close promptly");
+        assert!(
+            matches!(
+                excess_close,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                    if c.reason.as_ref() == b"host_busy"
+            ),
+            "expected ApplicationClosed(host_busy), got {excess_close:?}"
+        );
+
+        // 3. Releasing all 32 idle connections restores all 32 permits.
+        for c in held {
+            c.close(0u32.into(), b"release");
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while host.shared.pre_auth_permits.available_permits() < MAX_CONCURRENT_PRE_AUTH_CONNS {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all 32 pre-auth permits must return after close");
+
+        // 4. Authenticated session explicitly releases its pre-auth permit while staying connected.
+        let (paired_ep, _mdns2) = bind_endpoint_with_opts(
+            Some(paired_sk),
+            vec![ALPN_LTP_V2.to_vec()],
+            RelayMode::Disabled,
+            None,
+            true,
+            EndpointBindOptions::default(),
+            None,
+        )
+        .await
+        .expect("bind paired ep");
+        let auth_conn = paired_ep
+            .connect(host_addr.clone(), ALPN_LTP_V2)
+            .await
+            .expect("connect paired");
+        let mut auth_ctrl_tx = open_ctrl_uni(&auth_conn, CtrlStreamStatus::Ok)
+            .await
+            .expect("open auth ctrl");
+        write_ctrl_msg(
+            &mut auth_ctrl_tx,
+            &ClientMsg::Hello {
+                device_code: device_id.to_string(),
+                spooled_epochs: Vec::new(),
+            },
+        )
+        .await
+        .expect("write Hello");
+        let (mut auth_ctrl_rx, status, _) = accept_ctrl_uni(&auth_conn, Duration::from_secs(5))
+            .await
+            .expect("accept HelloAck");
+        assert_eq!(status, CtrlStreamStatus::Ok);
+        assert!(matches!(
+            read_ctrl_msg::<_, HostMsg>(&mut auth_ctrl_rx)
+                .await
+                .expect("read HelloAck"),
+            Some(HostMsg::HelloAck { .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while host.shared.pre_auth_permits.available_permits() < MAX_CONCURRENT_PRE_AUTH_CONNS {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("authenticated peer must release pre-auth permit");
+
+        // 5. Pre-auth control frame > 64 KiB must be rejected immediately.
+        let oversize = peer_ep
+            .connect(host_addr, ALPN_LTP_V2)
+            .await
+            .expect("dial oversize preauth");
+        let mut tx = oversize.open_uni().await.expect("open oversize ctrl");
+        tx.write_all(&crate::protocol::encode_ctrl_stream_header(
+            CtrlStreamStatus::Ok,
+            LTP_PROTOCOL_VERSION,
+        ))
+        .await
+        .expect("write header");
+        let bad_len = (MAX_PREAUTH_CTRL_FRAME_LEN as u32) + 1;
+        tx.write_all(&bad_len.to_le_bytes())
+            .await
+            .expect("write oversize len");
+        tx.write_all(&[0xCD; 16]).await.expect("write bytes");
+        let _ = tx.finish();
+        let oversize_close = tokio::time::timeout(Duration::from_secs(3), oversize.closed())
+            .await
+            .expect("oversize pre-auth conn must close promptly");
+        assert!(
+            matches!(
+                oversize_close,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                    if c.reason.as_ref() == b"first_ctrl_decode_err"
+            ),
+            "expected ApplicationClosed(first_ctrl_decode_err), got {oversize_close:?}"
+        );
+
+        auth_conn.close(0u32.into(), b"done");
+        paired_ep.close().await;
+        peer_ep.close().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bind_device_by_code_rolls_back_memory_and_emits_bind_failed_on_persist_error() {
+        #[derive(Clone, Debug)]
+        struct AutoAcceptBindPeer {
+            close_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<iroh::endpoint::ConnectionError>>>>,
+        }
+
+        impl ProtocolHandler for AutoAcceptBindPeer {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                let Ok((mut rx, CtrlStreamStatus::Ok, LTP_PROTOCOL_VERSION)) =
+                    accept_ctrl_uni(&conn, Duration::from_secs(5)).await
+                else {
+                    return Ok(());
+                };
+                let Ok(Some(HostMsg::BindRequest { request_id, .. })) =
+                    read_ctrl_msg_bounded::<_, HostMsg>(&mut rx, MAX_PREAUTH_CTRL_FRAME_LEN).await
+                else {
+                    return Ok(());
+                };
+                if let Ok(mut tx) = open_ctrl_uni(&conn, CtrlStreamStatus::Ok).await {
+                    let _ = write_ctrl_msg(
+                        &mut tx,
+                        &ClientMsg::BindResponse {
+                            request_id,
+                            accepted: true,
+                            reason: String::new(),
+                        },
+                    )
+                    .await;
+                    let _ = tx.finish();
+                }
+                let err = conn.closed().await;
+                if let Some(ch) = self.close_tx.lock().unwrap().take() {
+                    let _ = ch.send(err);
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("paired_devices.json");
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(db_path.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        assert!(!host.is_paired_db_readonly());
+        let mut events = host.subscribe_events();
+
+        // Replace target paired_devices.json path with a non-empty directory so atomic save fails.
+        std::fs::create_dir(&db_path).expect("create blocking dir");
+        std::fs::write(db_path.join("sentinel"), b"block").expect("write sentinel");
+
+        let (mob_ep, _mdns) = bind_endpoint_with_opts(
+            None,
+            vec![ALPN_LTP_V2.to_vec()],
+            RelayMode::Disabled,
+            None,
+            true,
+            EndpointBindOptions::default(),
+            None,
+        )
+        .await
+        .expect("bind mock mobile ep");
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let mob_router = Router::builder(mob_ep.clone())
+            .accept(
+                ALPN_LTP_V2,
+                AutoAcceptBindPeer {
+                    close_tx: Arc::new(Mutex::new(Some(close_tx))),
+                },
+            )
+            .spawn();
+
+        let code = "582910473621";
+        host.register_device_code_hint(code, mob_ep.addr());
+
+        let bind_res = host
+            .bind_device_by_code(
+                code,
+                "故障回滚测试机位",
+                Some("TestPC".to_string()),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(bind_res, Err(ClientError::Io(_))),
+            "persist failure must return Err(ClientError::Io), got {bind_res:?}"
+        );
+
+        // In-memory paired_devices must be atomically rolled back.
+        assert!(
+            host.shared
+                .paired_devices
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "failed bind persist must roll back in-memory paired_devices"
+        );
+
+        // NetHostEvent::BindFailed must be emitted, and never BindSucceeded.
+        let mut saw_bind_failed = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                NetHostEvent::BindFailed { .. } => saw_bind_failed = true,
+                NetHostEvent::BindSucceeded { .. } => {
+                    panic!("BindSucceeded must NOT be emitted when persistence fails")
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_bind_failed, "expected NetHostEvent::BindFailed");
+
+        // Peer connection must have been closed with `bind_persist_failed`.
+        let peer_close = tokio::time::timeout(Duration::from_secs(3), close_rx)
+            .await
+            .expect("peer close timeout")
+            .expect("peer close channel");
+        assert!(
+            matches!(
+                peer_close,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                    if c.reason.as_ref() == b"bind_persist_failed"
+            ),
+            "expected ApplicationClosed(bind_persist_failed), got {peer_close:?}"
+        );
+
+        let _ = mob_router.shutdown().await;
+        mob_ep.close().await;
         host.shutdown().await;
     }
 }

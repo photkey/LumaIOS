@@ -1,6 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use iroh::SecretKey;
@@ -316,7 +316,10 @@ fn write_file_atomic_inner(path: &Path, bytes: &[u8], secret: bool) -> Result<()
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    rename_file_with_retry(&tmp_path, path)?;
+    if let Err(err) = rename_file_with_retry(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     #[cfg(unix)]
     {
         if let Ok(dir) = std::fs::File::open(parent) {
@@ -327,7 +330,7 @@ fn write_file_atomic_inner(path: &Path, bytes: &[u8], secret: bool) -> Result<()
 }
 
 #[inline]
-pub(crate) fn is_transient_fs_lock_error(err: &std::io::Error) -> bool {
+pub fn is_transient_fs_lock_error(err: &std::io::Error) -> bool {
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         return true;
     }
@@ -342,8 +345,9 @@ pub(crate) fn is_transient_fs_lock_error(err: &std::io::Error) -> bool {
 }
 
 /// Atomically renames `src` to `dst`, retrying transient `PermissionDenied` / Windows sharing-lock
-/// errors (e.g. Defender/indexer locks right after `sync_all`) and removing `src` on failure.
-pub(crate) fn rename_file_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
+/// errors (e.g. Defender/indexer locks right after `sync_all`). Never deletes `src` on failure;
+/// callers creating temporary files remain responsible for their own cleanup.
+pub fn rename_file_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
     let mut last_err = None;
     for attempt in 0..6u64 {
         match std::fs::rename(src, dst) {
@@ -358,13 +362,67 @@ pub(crate) fn rename_file_with_retry(src: &Path, dst: &Path) -> Result<(), Strin
             }
         }
     }
-    let _ = std::fs::remove_file(src);
     Err(format!(
         "rename '{}' -> '{}': {}",
         src.display(),
         dst.display(),
         last_err.expect("rename loop sets error on failure")
     ))
+}
+
+fn allocate_corrupt_backup_path(path: &Path, ts_ms: u128) -> Result<PathBuf, String> {
+    let orig_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("luma.state");
+    let base = path.with_file_name(format!("{orig_name}.corrupt.{ts_ms}"));
+    if std::fs::symlink_metadata(&base).is_err() {
+        return Ok(base);
+    }
+    for suffix in 1..=100u32 {
+        let candidate = path.with_file_name(format!("{orig_name}.corrupt.{ts_ms}.{suffix}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "all corrupt backup slots exhausted for '{}' at ts_ms={ts_ms}",
+        path.display()
+    ))
+}
+
+fn backup_corrupt_file_to(
+    path: &Path,
+    backup_path: PathBuf,
+    raw_bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if let Err(rename_err) = rename_file_with_retry(path, &backup_path) {
+        if let Err(write_err) = write_file_atomic(&backup_path, raw_bytes) {
+            return Err(format!(
+                "backup corrupt file '{}' failed (rename: {rename_err}; atomic write: {write_err})",
+                path.display()
+            ));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(backup_path)
+}
+
+fn backup_corrupt_file_at(path: &Path, raw_bytes: &[u8], ts_ms: u128) -> Result<PathBuf, String> {
+    let backup_path = allocate_corrupt_backup_path(path, ts_ms)?;
+    backup_corrupt_file_to(path, backup_path, raw_bytes)
+}
+
+/// Moves or copies a corrupt state file to `<orig>.corrupt.<ts_ms>` (probing `.1..=100` on
+/// same-millisecond collisions). Tries `rename_file_with_retry` first without ever deleting
+/// `path` on failure, falling back to `write_file_atomic` before removing `path`. If both
+/// strategies fail, `path` is left completely untouched and `Err` is returned.
+pub fn backup_corrupt_file(path: &Path, raw_bytes: &[u8]) -> Result<PathBuf, String> {
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    backup_corrupt_file_at(path, raw_bytes, ts_ms)
 }
 
 /// Generates `N` cryptographically secure random bytes using `iroh::tls::default_provider().secure_random`.
@@ -689,5 +747,115 @@ AiEA0nuKZbxV+INmiaF8AiOUTyXAVy3P91PvhLseyCIL3kQ=
         assert!(!is_loopback_target("localhost:"));
         assert!(!is_loopback_target("[::1]:"));
         assert!(!is_loopback_target("[::1]extra"));
+    }
+
+    #[test]
+    fn rename_file_with_retry_preserves_src_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("paired_devices.json");
+        let original = b"{corrupt_but_precious_bytes}";
+        std::fs::write(&src, original).expect("write src");
+
+        let missing_parent_dst = dir.path().join("nonexistent_dir").join("backup.json");
+        assert!(rename_file_with_retry(&src, &missing_parent_dst).is_err());
+        assert_eq!(
+            std::fs::read(&src).expect("src must still exist"),
+            original,
+            "rename failure must never delete src"
+        );
+    }
+
+    #[test]
+    fn backup_corrupt_file_preserves_original_when_rename_and_write_both_fail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let orig = dir.path().join("paired_devices.json");
+        let corrupt_bytes = b"{broken_json_must_survive_unwritable_backup}";
+        std::fs::write(&orig, corrupt_bytes).expect("write corrupt orig");
+
+        // A non-empty directory at the backup destination causes both rename and atomic overwrite
+        // to fail across Windows and Unix, without touching the source file.
+        let unwritable_dst = dir.path().join("paired_devices.json.corrupt.locked");
+        std::fs::create_dir(&unwritable_dst).expect("create blocking dir");
+        std::fs::write(unwritable_dst.join("sentinel"), b"keep").expect("write sentinel");
+
+        let err = backup_corrupt_file_to(&orig, unwritable_dst.clone(), corrupt_bytes)
+            .expect_err("unwritable backup target must fail");
+        assert!(err.contains("backup corrupt file"), "unexpected err: {err}");
+        assert_eq!(
+            std::fs::read(&orig).expect("original corrupt file must remain intact"),
+            corrupt_bytes
+        );
+
+        // Verify write_file_atomic_inner cleaned up its temporary file after rename failure.
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            tmp_leftovers.is_empty(),
+            "failed atomic fallback must leave no .tmp files: {tmp_leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn backup_corrupt_file_resolves_same_millisecond_collision_with_numeric_suffix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let orig = dir.path().join("paired_devices.json");
+        let ts_ms = 1_700_000_000_123u128;
+
+        let first_bytes = b"{corrupt_1}";
+        std::fs::write(&orig, first_bytes).expect("write first corrupt");
+        let first_backup =
+            backup_corrupt_file_at(&orig, first_bytes, ts_ms).expect("first backup");
+        assert_eq!(
+            first_backup.file_name().and_then(|n| n.to_str()),
+            Some("paired_devices.json.corrupt.1700000000123")
+        );
+        assert!(!orig.exists());
+        assert_eq!(std::fs::read(&first_backup).expect("read first"), first_bytes);
+
+        let second_bytes = b"{corrupt_2}";
+        std::fs::write(&orig, second_bytes).expect("write second corrupt");
+        let second_backup =
+            backup_corrupt_file_at(&orig, second_bytes, ts_ms).expect("second backup");
+        assert_eq!(
+            second_backup.file_name().and_then(|n| n.to_str()),
+            Some("paired_devices.json.corrupt.1700000000123.1")
+        );
+        assert!(!orig.exists());
+        assert_eq!(std::fs::read(&first_backup).expect("first untouched"), first_bytes);
+        assert_eq!(std::fs::read(&second_backup).expect("read second"), second_bytes);
+    }
+
+    #[test]
+    fn backup_corrupt_file_preserves_original_when_all_collision_slots_exhausted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let orig = dir.path().join("paired_devices.json");
+        let ts_ms = 1_700_000_000_999u128;
+        let orig_bytes = b"{corrupt_exhausted_slots}";
+        std::fs::write(&orig, orig_bytes).expect("write orig");
+
+        std::fs::write(
+            dir.path().join(format!("paired_devices.json.corrupt.{ts_ms}")),
+            b"taken",
+        )
+        .expect("occupy base");
+        for suffix in 1..=100u32 {
+            std::fs::write(
+                dir.path()
+                    .join(format!("paired_devices.json.corrupt.{ts_ms}.{suffix}")),
+                b"taken",
+            )
+            .expect("occupy suffix");
+        }
+
+        let err = backup_corrupt_file_at(&orig, orig_bytes, ts_ms)
+            .expect_err("all 101 slots occupied must fail");
+        assert!(err.contains("exhausted"), "unexpected err: {err}");
+        assert_eq!(
+            std::fs::read(&orig).expect("orig preserved"),
+            orig_bytes
+        );
     }
 }

@@ -53,6 +53,7 @@ final class LumaController {
     var isBlackoutActive: Bool = false
 
     @ObservationIgnored private static let cellularPostStopHoldDuration: Duration = .seconds(45)
+    @ObservationIgnored private static let postStopDrainFallbackDuration: Duration = .seconds(5)
     @ObservationIgnored private let telemetryQueue = DispatchQueue(label: "com.luma.telemetry", qos: .utility)
 
     @ObservationIgnored private var boundHostId: String = ""
@@ -69,6 +70,7 @@ final class LumaController {
     @ObservationIgnored private var currentCapabilities: DeviceCapabilities?
 
     @ObservationIgnored private var startupTask: Task<Void, Never>?
+    @ObservationIgnored private var postStopDrainFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var cellularHysteresisTask: Task<Void, Never>?
     @ObservationIgnored private var bindCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
@@ -140,7 +142,9 @@ final class LumaController {
                     onRecordTrackEnded: { [weak self] in
                         DispatchQueue.main.async { [weak self] in
                             MainActor.assumeIsolated {
-                                self?.reconcilePostStopDrainAfterEncoderFlush()
+                                guard let self else { return }
+                                let unacked = UInt64(self.client?.getTelemetry().unackedFrames ?? 0)
+                                self.dispatchControllerEvent(.recordTrackEnded(unackedFrames: unacked))
                             }
                         }
                     }
@@ -202,6 +206,7 @@ final class LumaController {
         isStarted = false
         startupTask?.cancel()
         startupTask = nil
+        cancelPostStopDrainFallbackTask()
         cancelCellularPostStopHoldHysteresis()
         bindCountdownTask?.cancel()
         bindCountdownTask = nil
@@ -372,6 +377,22 @@ final class LumaController {
 
     // MARK: - Private Event & Lifecycle Handling
 
+    private func startPostStopDrainFallbackTask() {
+        postStopDrainFallbackTask?.cancel()
+        postStopDrainFallbackTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.postStopDrainFallbackDuration)
+            guard !Task.isCancelled, let self else { return }
+            self.postStopDrainFallbackTask = nil
+            let unacked = UInt64(self.client?.getTelemetry().unackedFrames ?? 0)
+            self.dispatchControllerEvent(.postStopDrainFallbackTimeout(unackedFrames: unacked))
+        }
+    }
+
+    private func cancelPostStopDrainFallbackTask() {
+        postStopDrainFallbackTask?.cancel()
+        postStopDrainFallbackTask = nil
+    }
+
     private func startCellularPostStopHoldHysteresis() {
         guard isPaired && connState != .unpaired else { return }
         cellularHoldHysteresisActive = true
@@ -391,26 +412,6 @@ final class LumaController {
         cellularHoldHysteresisActive = false
     }
 
-    private func beginPostRecordDrainHold() {
-        let pairedNow = isPaired && connState != .unpaired
-        postStopDraining = pairedNow
-        if pairedNow {
-            startCellularPostStopHoldHysteresis()
-        } else {
-            endDrainBackgroundTask()
-        }
-    }
-
-    private func reconcilePostStopDrainAfterEncoderFlush() {
-        guard postStopDraining, activeCaptureMode != .record else { return }
-        let hasUnacked = (client?.getTelemetry().unackedFrames ?? 0) > 0
-        if !hasUnacked {
-            postStopDraining = false
-            endDrainBackgroundTask()
-            syncCellularHotStandbyGating()
-        }
-    }
-
     private func refreshCameraPermissionStatus() {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         cameraAuthStatus = classifyCameraAuthorizationStatus(
@@ -422,6 +423,7 @@ final class LumaController {
     private func resetToUnpairedState() {
         isPaired = false
         postStopDraining = false
+        cancelPostStopDrainFallbackTask()
         cancelCellularPostStopHoldHysteresis()
         endDrainBackgroundTask()
         connState = .unpaired
@@ -486,13 +488,34 @@ final class LumaController {
         )
     }
 
+    private func dispatchControllerEvent(_ event: IosControllerEvent) {
+        applyControllerEventTransition(
+            reduceIosControllerEvent(
+                state: currentControllerEventState(),
+                event: event
+            )
+        )
+    }
+
     private func applyControllerEventTransition(_ transition: IosControllerEventTransition) {
         guard transition.handled else { return }
         hostRequestedMode = transition.state.hostRequestedMode
+        epoch = transition.state.epoch
         postStopDraining = transition.state.postStopDraining
         statusMessage = transition.state.statusMessage
+        if transition.closeAlignmentPreview {
+            closeAlignmentPreview()
+        }
         if transition.invalidateClientTrack {
             captureEngine?.invalidateClientTrack()
+        }
+        switch transition.postStopDrainFallbackAction {
+        case .keep:
+            break
+        case .start:
+            startPostStopDrainFallbackTask()
+        case .cancel:
+            cancelPostStopDrainFallbackTask()
         }
         switch transition.cellularHysteresisAction {
         case .keep:
@@ -590,24 +613,8 @@ final class LumaController {
             syncCellularHotStandbyGating()
 
         case let .setCaptureState(newModeRaw, newEpoch):
-            let previousMode = hostRequestedMode
             let newMode = CaptureMode(rawValue: newModeRaw) ?? .standby
-            hostRequestedMode = newMode
-            epoch = newEpoch
-            if newMode == .record {
-                postStopDraining = false
-                cancelCellularPostStopHoldHysteresis()
-                if statusMessage.contains("存储空间不足") {
-                    statusMessage = ""
-                }
-                closeAlignmentPreview()
-            } else if previousMode == .record {
-                // Hold 5G `pdp_ip0` and drain keepalive across `configQueue`'s async hardware
-                // encoder tail flush (`stop(drain: true)` -> `endTrack()`) plus 45s hysteresis.
-                beginPostRecordDrainHold()
-            }
-            syncEffectiveCapturePipeline()
-            syncCellularHotStandbyGating()
+            dispatchControllerEvent(.setCaptureState(mode: newMode, epoch: newEpoch))
 
         case let .applyMediaSelection(selection):
             if var caps = currentCapabilities {
@@ -649,30 +656,17 @@ final class LumaController {
             }
 
         case let .storageFull(fullEpoch):
-            let unackedFrames = client?.getTelemetry().unackedFrames ?? 0
-            applyControllerEventTransition(
-                reduceIosControllerEvent(
-                    state: currentControllerEventState(),
-                    event: .storageFull(epoch: fullEpoch, unackedFrames: unackedFrames)
-                )
-            )
+            let unackedFrames = UInt64(client?.getTelemetry().unackedFrames ?? 0)
+            dispatchControllerEvent(.storageFull(epoch: fullEpoch, unackedFrames: unackedFrames))
 
         case let .protocolVersionMismatch(reason):
-            applyControllerEventTransition(
-                reduceIosControllerEvent(
-                    state: currentControllerEventState(),
-                    event: .protocolVersionMismatch(reason: reason)
-                )
-            )
+            dispatchControllerEvent(.protocolVersionMismatch(reason: reason))
 
         case let .backfillDrainStateChanged(active, remainingFrames):
-            applyControllerEventTransition(
-                reduceIosControllerEvent(
-                    state: currentControllerEventState(),
-                    event: .backfillDrainStateChanged(
-                        active: active,
-                        remainingFrames: remainingFrames
-                    )
+            dispatchControllerEvent(
+                .backfillDrainStateChanged(
+                    active: active,
+                    remainingFrames: UInt64(remainingFrames)
                 )
             )
         }
