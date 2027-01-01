@@ -56,11 +56,22 @@ pub(super) struct LiveQueuedFrame {
     pub(super) annexb: Bytes,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LiveIngestSnapshot {
+    pub(super) mode: u8,
+    pub(super) current_bitrate_bps: u32,
+    pub(super) configured_live_bitrate_bps: u32,
+    pub(super) nominal_fps: u16,
+    pub(super) queued_frames: usize,
+    pub(super) has_irap_behind_non_irap: bool,
+}
+
 struct IngestInner {
     active_track: Option<ActiveTrackState>,
     live_queue: VecDeque<LiveQueuedFrame>,
     live_queue_bytes: usize,
     live_queue_cap: usize,
+    need_irap_resync: bool,
     fps_window_us: VecDeque<i64>,
     current_mode: u8,
     current_epoch: u32,
@@ -110,6 +121,7 @@ impl MediaIngest {
                 live_queue: VecDeque::with_capacity(64),
                 live_queue_bytes: 0,
                 live_queue_cap: LIVE_MOBILE_RAM_BUDGET_BYTES as usize,
+                need_irap_resync: false,
                 fps_window_us: VecDeque::with_capacity(256),
                 current_mode: MODE_STANDBY,
                 current_epoch: 0,
@@ -222,6 +234,9 @@ impl MediaIngest {
             let Some(evicted) = g.live_queue.pop_front() else {
                 break;
             };
+            if evicted.header.is_irap() || evicted.header.tid() == 0 {
+                g.need_irap_resync = true;
+            }
             g.live_queue_bytes = g.live_queue_bytes.saturating_sub(evicted.annexb.len());
             evicted_count = evicted_count.saturating_add(1);
         }
@@ -241,6 +256,7 @@ impl MediaIngest {
         g.active_track = None;
         g.live_queue.clear();
         g.live_queue_bytes = 0;
+        g.need_irap_resync = false;
         g.fps_window_us.clear();
         g.current_mode = MODE_STANDBY;
         g.current_bitrate_bps = 0;
@@ -265,6 +281,7 @@ impl MediaIngest {
             if hw_mode == MODE_STANDBY {
                 g.live_queue.clear();
                 g.live_queue_bytes = 0;
+                g.need_irap_resync = false;
                 g.fps_window_us.clear();
                 g.current_bitrate_bps = 0;
             }
@@ -349,6 +366,7 @@ impl MediaIngest {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.live_queue.clear();
             g.live_queue_bytes = 0;
+            g.need_irap_resync = false;
             g.fps_window_us.clear();
             g.current_mode = params.mode;
             g.current_epoch = params.epoch;
@@ -607,6 +625,9 @@ impl MediaIngest {
                         .or_else(|| g.live_queue.iter().position(|f| !f.header.is_irap()))
                         .unwrap_or(0);
                     if let Some(dropped) = g.live_queue.remove(drop_idx) {
+                        if dropped.header.is_irap() || dropped.header.tid() == 0 {
+                            g.need_irap_resync = true;
+                        }
                         g.live_queue_bytes =
                             g.live_queue_bytes.saturating_sub(dropped.annexb.len());
                         evicted_count = evicted_count.saturating_add(1);
@@ -660,7 +681,7 @@ impl MediaIngest {
     pub(super) fn pop_live_frame(&self, skip_non_irap: bool) -> Option<LiveQueuedFrame> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut skipped_count = 0u32;
-        if skip_non_irap {
+        if skip_non_irap || g.need_irap_resync {
             while let Some(front) = g.live_queue.front() {
                 if front.header.is_irap() {
                     break;
@@ -674,6 +695,9 @@ impl MediaIngest {
         let popped = g.live_queue.pop_front();
         if let Some(ref frame) = popped {
             g.live_queue_bytes = g.live_queue_bytes.saturating_sub(frame.annexb.len());
+            if frame.header.is_irap() {
+                g.need_irap_resync = false;
+            }
         }
         drop(g);
         if skipped_count > 0 {
@@ -760,19 +784,23 @@ impl MediaIngest {
         }
     }
 
-    pub(super) fn current_and_target_live_bitrate(&self) -> (u8, u32, u32, u16) {
+    pub(super) fn live_sender_snapshot(&self) -> LiveIngestSnapshot {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let fps = g
+        let nominal_fps = g
             .active_track
             .as_ref()
             .map(|t| t.params.nominal_fps)
             .unwrap_or(60);
-        (
-            g.current_mode,
-            g.current_bitrate_bps,
-            g.configured_live_bitrate_bps,
-            fps,
-        )
+        let has_irap_behind_non_irap = g.live_queue.front().is_some_and(|f| !f.header.is_irap())
+            && g.live_queue.iter().skip(1).any(|f| f.header.is_irap());
+        LiveIngestSnapshot {
+            mode: g.current_mode,
+            current_bitrate_bps: g.current_bitrate_bps,
+            configured_live_bitrate_bps: g.configured_live_bitrate_bps,
+            nominal_fps,
+            queued_frames: g.live_queue.len(),
+            has_irap_behind_non_irap,
+        }
     }
 
     pub(super) fn telemetry_fields(&self) -> (u16, u32, u64, u64, u64, u32, u32) {

@@ -55,6 +55,16 @@ const FREEZE_SLEEP_OVERSHOOT_MARGIN: Duration = Duration::from_secs(2);
 const WAKE_KNOCK_CLIENT_COOLDOWN_US: u64 = 2_000_000;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const CELLULAR_FAILOVER_COOLDOWN_US: u64 = 2_000_000;
+const RELAY_LAN_UPGRADE_INITIAL_INTERVAL: Duration = Duration::from_secs(10);
+const RELAY_LAN_UPGRADE_MAX_INTERVAL: Duration = Duration::from_secs(60);
+const MBB_LAN_PROBE_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[inline]
+fn next_relay_lan_probe_interval(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .clamp(RELAY_LAN_UPGRADE_INITIAL_INTERVAL, RELAY_LAN_UPGRADE_MAX_INTERVAL)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReconnectCycleAction {
@@ -363,6 +373,24 @@ impl SessionShared {
         base_addrs: &[SocketAddr],
         prefer_udp_relay: bool,
     ) -> EndpointAddr {
+        self.build_dial_addr_inner(host_id, base_addrs, prefer_udp_relay, false)
+    }
+
+    pub(super) fn build_lan_probe_dial_addr(
+        &self,
+        host_id: EndpointId,
+        base_addrs: &[SocketAddr],
+    ) -> EndpointAddr {
+        self.build_dial_addr_inner(host_id, base_addrs, false, true)
+    }
+
+    fn build_dial_addr_inner(
+        &self,
+        host_id: EndpointId,
+        base_addrs: &[SocketAddr],
+        prefer_udp_relay: bool,
+        direct_only_if_present: bool,
+    ) -> EndpointAddr {
         let mut merged = EndpointAddr::new(host_id);
         let saved_opt = self
             .saved_record
@@ -415,6 +443,10 @@ impl SessionShared {
                         .insert(TransportAddr::Custom(encode_lumalan0_addr(sa, 0)));
                 }
             }
+        }
+
+        if direct_only_if_present && !merged.addrs.is_empty() {
+            return merged;
         }
 
         #[cfg(any(test, feature = "host", feature = "test-utils"))]
@@ -523,6 +555,49 @@ impl SessionShared {
         if let Some(handles) = prev {
             close_connection_handles_sync(handles, close_reason);
         }
+    }
+
+    pub(super) fn should_probe_lan_mbb_upgrade(&self, active_pk: LinkPathKind) -> bool {
+        if self.test_opts.clear_ip_transports
+            || self.manual_disconnect.load(Ordering::Acquire)
+            || self.version_mismatch_paused.load(Ordering::Acquire)
+            || !self.connected.load(Ordering::Acquire)
+            || !matches!(active_pk, LinkPathKind::IrohRelay | LinkPathKind::UdpRelay)
+            || self.spool.has_sealed_unacked()
+        {
+            return false;
+        }
+        let Some(saved) = self
+            .saved_record
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        if saved.policy.routing_mode != LumaRoutingMode::Auto {
+            return false;
+        }
+        let host_hex = saved.host_endpoint_id.to_string();
+        let host_code = encode_endpoint_id(&saved.host_endpoint_id);
+        let has_discovered_lan = {
+            let lan_guard = self.lan_addrs.lock().unwrap_or_else(|e| e.into_inner());
+            lan_guard
+                .iter()
+                .any(|(key, list)| !list.is_empty() && lan_key_matches_host(key, &host_hex, &host_code))
+        };
+        if has_discovered_lan {
+            return true;
+        }
+        let net_kind = crate::protocol::MobileNetworkKind::from_u8(
+            self.network_kind.load(Ordering::Acquire),
+        );
+        !matches!(
+            net_kind,
+            crate::protocol::MobileNetworkKind::Cellular5g
+                | crate::protocol::MobileNetworkKind::Cellular4g
+                | crate::protocol::MobileNetworkKind::Cellular3g
+        ) && !saved.host_addrs.is_empty()
     }
 
     pub(super) fn can_cellular_fast_failover(&self) -> bool {
@@ -776,13 +851,30 @@ pub(super) fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
                     timeout: dial_timeout,
                 } => {
                     let prefer_udp_relay = s.prefer_udp_relay_once.swap(false, Ordering::AcqRel);
-                    let dial_addr = s.build_dial_addr_with_mode(
-                        saved.host_endpoint_id,
-                        &saved.host_addrs,
-                        prefer_udp_relay,
-                    );
+                    let relay_mbb_upgrade_only = is_connected
+                        && mbb_wanted
+                        && !prefer_udp_relay
+                        && matches!(
+                            LinkPathKind::from_u8(s.path_kind.load(Ordering::Acquire)),
+                            LinkPathKind::IrohRelay | LinkPathKind::UdpRelay
+                        );
+                    let (dial_addr, eff_timeout) = if relay_mbb_upgrade_only {
+                        (
+                            s.build_lan_probe_dial_addr(saved.host_endpoint_id, &saved.host_addrs),
+                            dial_timeout.min(MBB_LAN_PROBE_DIAL_TIMEOUT),
+                        )
+                    } else {
+                        (
+                            s.build_dial_addr_with_mode(
+                                saved.host_endpoint_id,
+                                &saved.host_addrs,
+                                prefer_udp_relay,
+                            ),
+                            dial_timeout,
+                        )
+                    };
                     let attempt_started_us = clock_mono_us().max(0) as u64;
-                    match tokio::time::timeout(dial_timeout, ep.connect(dial_addr, ALPN_LTP_V2))
+                    match tokio::time::timeout(eff_timeout, ep.connect(dial_addr, ALPN_LTP_V2))
                         .await
                     {
                         Ok(Ok(conn)) => {
@@ -790,41 +882,73 @@ pub(super) fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
                             if conn.remote_id() != saved.host_endpoint_id {
                                 conn.close(401u32.into(), b"host_id_mismatch");
                             } else {
-                                match perform_hello_and_activate(
-                                    Arc::clone(&s),
-                                    ep,
-                                    conn,
-                                    saved.clone(),
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        seen_trigger_gen =
-                                            s.reconnect_trigger_gen.load(Ordering::Acquire);
-                                        backoff = RECONNECT_INITIAL_BACKOFF;
-                                        reconnecting_emitted = false;
-                                        disconnected_since_us = clock_mono_us().max(0) as u64;
-                                        stage2_tick = 0;
-                                        continue;
+                                let mut abort_no_upgrade = false;
+                                if relay_mbb_upgrade_only && s.connected.load(Ordering::Acquire) {
+                                    let mut upgraded = !matches!(
+                                        inspect_connection_path(&conn, Some(&ep)).0,
+                                        LinkPathKind::IrohRelay | LinkPathKind::UdpRelay
+                                    );
+                                    if !upgraded {
+                                        for _ in 0..3 {
+                                            tokio::time::sleep(Duration::from_millis(50)).await;
+                                            if !s.connected.load(Ordering::Acquire) {
+                                                upgraded = true;
+                                                break;
+                                            }
+                                            if !matches!(
+                                                inspect_connection_path(&conn, Some(&ep)).0,
+                                                LinkPathKind::IrohRelay | LinkPathKind::UdpRelay
+                                            ) {
+                                                upgraded = true;
+                                                break;
+                                            }
+                                        }
                                     }
-                                    Err(HelloError::UntrustedHost) => {
-                                        apply_remote_unpair(&s, false).await;
-                                        break;
+                                    if !upgraded && s.connected.load(Ordering::Acquire) {
+                                        debug!(
+                                            "MBB LAN upgrade probe stayed on relay; discarding probe without superseding active session"
+                                        );
+                                        conn.close(0u32.into(), b"mbb_still_relay");
+                                        abort_no_upgrade = true;
                                     }
-                                    Err(HelloError::VersionMismatch {
-                                        mobile_version,
-                                        host_version,
-                                    }) => {
-                                        apply_protocol_version_mismatch(
-                                            &s,
-                                            &saved,
+                                }
+                                if !abort_no_upgrade {
+                                    match perform_hello_and_activate(
+                                        Arc::clone(&s),
+                                        ep,
+                                        conn,
+                                        saved.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            seen_trigger_gen =
+                                                s.reconnect_trigger_gen.load(Ordering::Acquire);
+                                            backoff = RECONNECT_INITIAL_BACKOFF;
+                                            reconnecting_emitted = false;
+                                            disconnected_since_us = clock_mono_us().max(0) as u64;
+                                            stage2_tick = 0;
+                                            continue;
+                                        }
+                                        Err(HelloError::UntrustedHost) => {
+                                            apply_remote_unpair(&s, false).await;
+                                            break;
+                                        }
+                                        Err(HelloError::VersionMismatch {
                                             mobile_version,
                                             host_version,
-                                        );
-                                        break;
-                                    }
-                                    Err(HelloError::Transient(err)) => {
-                                        debug!("mobile Hello/MBB attempt failed: {err}");
+                                        }) => {
+                                            apply_protocol_version_mismatch(
+                                                &s,
+                                                &saved,
+                                                mobile_version,
+                                                host_version,
+                                            );
+                                            break;
+                                        }
+                                        Err(HelloError::Transient(err)) => {
+                                            debug!("mobile Hello/MBB attempt failed: {err}");
+                                        }
                                     }
                                 }
                             }
@@ -1281,6 +1405,8 @@ fn activate_ltp_v2_session(
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 let mut reg_counter = 0u32;
+                let mut lan_probe_interval = RELAY_LAN_UPGRADE_INITIAL_INTERVAL;
+                let mut last_lan_probe_at = Instant::now();
                 loop {
                     tokio::select! {
                         _ = tok.cancelled() => break,
@@ -1290,6 +1416,25 @@ fn activate_ltp_v2_session(
                             s.srtt_us.store(srtt, Ordering::Release);
                             if prev_pk != pk {
                                 s.emit_connection_changed(MobileConnState::Connected, &host_id);
+                            }
+                            if !matches!(pk, LinkPathKind::IrohRelay | LinkPathKind::UdpRelay) {
+                                lan_probe_interval = RELAY_LAN_UPGRADE_INITIAL_INTERVAL;
+                                last_lan_probe_at = Instant::now();
+                            } else if s.should_probe_lan_mbb_upgrade(pk)
+                                && last_lan_probe_at.elapsed() >= lan_probe_interval
+                            {
+                                last_lan_probe_at = Instant::now();
+                                let scheduled_backoff = lan_probe_interval;
+                                lan_probe_interval = next_relay_lan_probe_interval(lan_probe_interval);
+                                if !s.mbb_requested.swap(true, Ordering::AcqRel) {
+                                    debug!(
+                                        active_path = ?pk,
+                                        probe_after_secs = scheduled_backoff.as_secs(),
+                                        next_backoff_secs = lan_probe_interval.as_secs(),
+                                        "triggering periodic Auto relay->LAN MBB upgrade probe"
+                                    );
+                                    s.signal_reconnect_trigger(false, true);
+                                }
                             }
                             let snap = s.next_peer_telemetry();
                             let _ = tx.send(ClientMsg::Telemetry(snap));
@@ -1861,6 +2006,166 @@ mod tests {
         assert_eq!(
             client.shared.reconnect_trigger_gen.load(Ordering::Acquire),
             2
+        );
+
+        client.disconnect();
+    }
+
+    #[test]
+    fn periodic_lan_mbb_upgrade_probe_gates_on_auto_relay_lan_candidates_and_sealed_drain() {
+        struct NoopListener;
+        impl MobileEventListener for NoopListener {
+            fn on_event(&self, _event: MobileEvent) {}
+        }
+
+        assert_eq!(
+            next_relay_lan_probe_interval(Duration::from_secs(10)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            next_relay_lan_probe_interval(Duration::from_secs(40)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            next_relay_lan_probe_interval(Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut opts = MobileTestOptions::loopback();
+        opts.iroh_relay_url = "https://relay.example.invalid:3340".into();
+        let client = LumaMobileClient::new_with_test_opts(
+            ClientConfig {
+                device_seed: String::new(),
+                storage_dir: dir.path().to_string_lossy().into_owned(),
+            },
+            opts,
+            Box::new(NoopListener),
+        )
+        .expect("mobile client");
+
+        let host_id = SecretKey::from_bytes(&[0x77; 32]).public();
+        let lan_sa: SocketAddr = "192.168.50.2:39410".parse().unwrap();
+        *client.shared.saved_record.write().unwrap() = Some(SavedPairingRecord {
+            device_code: "684083470796".into(),
+            host_name: "Desk".into(),
+            host_endpoint_id: host_id,
+            host_addrs: vec![lan_sa],
+            policy: TransportPolicy {
+                iroh_relay_mode: IrohRelayMode::Custom,
+                custom_iroh_relay_urls: vec!["https://relay.example.invalid:3340".into()],
+                iroh_relay_token: String::new(),
+                udp_relay_addr: "disabled".into(),
+                routing_mode: LumaRoutingMode::Auto,
+            },
+        });
+        client.shared.connected.store(true, Ordering::Release);
+
+        // Already on Lan -> no probe; ForceRelay -> no probe.
+        assert!(!client.shared.should_probe_lan_mbb_upgrade(LinkPathKind::Lan));
+        client
+            .shared
+            .saved_record
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .policy
+            .routing_mode = LumaRoutingMode::ForceRelay;
+        assert!(
+            !client
+                .shared
+                .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay)
+        );
+        client
+            .shared
+            .saved_record
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .policy
+            .routing_mode = LumaRoutingMode::Auto;
+
+        // Pure 5G/4G/3G Cellular without discovered mDNS LAN addresses does NOT probe stale saved LAN IPs.
+        for cell_kind in [
+            crate::protocol::MobileNetworkKind::Cellular5g,
+            crate::protocol::MobileNetworkKind::Cellular4g,
+            crate::protocol::MobileNetworkKind::Cellular3g,
+        ] {
+            client
+                .shared
+                .network_kind
+                .store(cell_kind.to_u8(), Ordering::Release);
+            assert!(
+                !client
+                    .shared
+                    .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay)
+            );
+        }
+
+        // Wi-Fi or discovered mDNS LAN address enables periodic probe on IrohRelay / UdpRelay.
+        client
+            .shared
+            .lan_addrs
+            .lock()
+            .unwrap()
+            .upsert(host_id.to_string(), vec![lan_sa]);
+        assert!(
+            client
+                .shared
+                .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay)
+        );
+        assert!(
+            client
+                .shared
+                .should_probe_lan_mbb_upgrade(LinkPathKind::UdpRelay)
+        );
+
+        // Direct probe dial address omits relay transports when direct IP candidates are present.
+        let probe_addr = client.shared.build_lan_probe_dial_addr(host_id, &[lan_sa]);
+        assert!(probe_addr.addrs.contains(&TransportAddr::Ip(lan_sa)));
+        assert!(
+            !probe_addr
+                .addrs
+                .iter()
+                .any(|a| matches!(a, TransportAddr::Relay(_)))
+        );
+
+        // Defers probe while a sealed recording epoch is actively draining, then resumes immediately.
+        assert!(client.shared.spool.begin_epoch(1).unwrap());
+        client
+            .shared
+            .spool
+            .append_frame(
+                1,
+                crate::protocol::LtpFrameHeader {
+                    epoch: 1,
+                    frame_id: 0,
+                    gop_idr_frame_id: 0,
+                    base_seq: 1,
+                    capture_utc_us: 1000,
+                    width: 1920,
+                    height: 1440,
+                    nominal_fps: 60,
+                    flags: 0,
+                    color_spec: 0,
+                    reserved: 0,
+                },
+                Bytes::from_static(&[1, 2, 3]),
+            )
+            .unwrap();
+        client.shared.spool.seal_epoch(1);
+        assert!(
+            !client
+                .shared
+                .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay)
+        );
+        client.shared.spool.update_watermark(1, 1, true);
+        assert!(
+            client
+                .shared
+                .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay)
         );
 
         client.disconnect();

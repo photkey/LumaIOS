@@ -41,6 +41,38 @@ fn compute_live_stall_timeouts(srtt_us: u64) -> (Duration, Duration) {
     (non_irap, irap)
 }
 
+/// Computes SRTT-anchored SVC enhancement-shedding (`skip_enh_thresh`) and soft congestion
+/// (`congestion_thresh`) thresholds above the physical `>= 1 * SRTT + peer_ack_delay` FIN-ACK floor.
+#[inline]
+fn compute_live_congestion_thresholds(srtt_us: u64, nominal_fps: u16) -> (Duration, Duration) {
+    let srtt = Duration::from_micros(srtt_us);
+    let fps = u64::from(nominal_fps.clamp(1, 240));
+    let frame_interval_us = 1_000_000u64 / fps;
+    let enh_margin = Duration::from_micros(frame_interval_us * 2).max(Duration::from_millis(45));
+    let skip_enh_thresh = srtt.saturating_add(srtt / 2).saturating_add(enh_margin);
+    let congestion_thresh = srtt
+        .saturating_add(Duration::from_millis(120))
+        .max(skip_enh_thresh.saturating_add(Duration::from_millis(35)));
+    (skip_enh_thresh, congestion_thresh)
+}
+
+#[inline]
+fn live_gop_skip_backlog_frames(nominal_fps: u16) -> usize {
+    (usize::from(nominal_fps.clamp(1, 240)) / 5).max(4)
+}
+
+#[inline]
+fn should_trigger_record_gop_skip(
+    non_irap_oldest_age: Duration,
+    congestion_thresh: Duration,
+    queued_frames: usize,
+    has_irap_behind_non_irap: bool,
+    nominal_fps: u16,
+) -> bool {
+    non_irap_oldest_age > congestion_thresh
+        && (has_irap_behind_non_irap || queued_frames >= live_gop_skip_backlog_frames(nominal_fps))
+}
+
 type StoppedFuture = Pin<
     Box<
         dyn Future<Output = Result<Option<iroh::endpoint::VarInt>, iroh::endpoint::StoppedError>>
@@ -436,13 +468,21 @@ pub(super) async fn run_live_sender_loop(
         let reaped = reap_ready_in_flight(&mut state.in_flight);
         state.note_live_ack(reaped);
 
-        let (mode, cur_bitrate, target_live_bitrate, nominal_fps) =
-            shared.ingest.current_and_target_live_bitrate();
+        let snap = shared.ingest.live_sender_snapshot();
+        let mode = snap.mode;
+        let cur_bitrate = snap.current_bitrate_bps;
+        let target_live_bitrate = snap.configured_live_bitrate_bps;
         let now = Instant::now();
-        let (non_irap_timeout, irap_timeout) =
-            compute_live_stall_timeouts(sample_live_conn_rtt_us(&conn, &shared));
+        let srtt_us = sample_live_conn_rtt_us(&conn, &shared);
+        let (non_irap_timeout, irap_timeout) = compute_live_stall_timeouts(srtt_us);
+        let (skip_enh_thresh, congestion_thresh) =
+            compute_live_congestion_thresholds(srtt_us, snap.nominal_fps);
         let oldest_age = state
             .oldest_sent()
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(Duration::ZERO);
+        let non_irap_oldest_age = state
+            .oldest_non_irap_sent()
             .map(|t| now.saturating_duration_since(t))
             .unwrap_or(Duration::ZERO);
         if state.stall_elapsed(now) >= CELLULAR_FAILOVER_STALL_TIMEOUT
@@ -450,9 +490,6 @@ pub(super) async fn run_live_sender_loop(
         {
             return;
         }
-        let frame_interval_us = 1_000_000u64 / u64::from(nominal_fps.max(1));
-        let skip_enh_thresh =
-            Duration::from_micros(frame_interval_us * 2).max(Duration::from_millis(25));
 
         if state.has_stalled_stream(now, non_irap_timeout, irap_timeout) {
             state.reset_stalled_streams(
@@ -463,31 +500,40 @@ pub(super) async fn run_live_sender_loop(
                 non_irap_timeout,
                 irap_timeout,
             );
-        } else if oldest_age > Duration::from_millis(120) {
+        } else if mode == MODE_LIVE
+            && (non_irap_oldest_age > congestion_thresh
+                || oldest_age > congestion_thresh.saturating_add(Duration::from_millis(80)))
+        {
             state.healthy_since = None;
-            if mode == MODE_LIVE {
-                if now.saturating_duration_since(state.last_abr_step_down)
-                    >= LIVE_ABR_CONGESTION_COOLDOWN
-                {
-                    let _ = shared.ingest.step_down_live_bitrate(7, 10);
-                    state.last_abr_step_down = now;
-                }
-            } else if mode == MODE_RECORD {
-                // MODE_RECORD keeps full spool bitrate and jumps live preview cursor to next GOP IRAP.
-                state.jump_to_next_irap = true;
+            if now.saturating_duration_since(state.last_abr_step_down)
+                >= LIVE_ABR_CONGESTION_COOLDOWN
+            {
+                let _ = shared.ingest.step_down_live_bitrate(7, 10);
+                state.last_abr_step_down = now;
             }
+        } else if mode == MODE_RECORD
+            && should_trigger_record_gop_skip(
+                non_irap_oldest_age,
+                congestion_thresh,
+                snap.queued_frames,
+                snap.has_irap_behind_non_irap,
+                snap.nominal_fps,
+            )
+        {
+            state.healthy_since = None;
+            state.jump_to_next_irap = true;
+            shared.ingest.drop_stale_non_irap_live();
         }
 
+        let link_healthy_for_step_up =
+            non_irap_oldest_age <= skip_enh_thresh && oldest_age <= congestion_thresh;
         let Some(frame) = shared.ingest.pop_live_frame(state.jump_to_next_irap) else {
             let mut wake_deadline = state.earliest_inflight_deadline(
                 non_irap_timeout,
                 irap_timeout,
                 shared.can_cellular_fast_failover(),
             );
-            if mode == MODE_LIVE
-                && oldest_age <= skip_enh_thresh
-                && cur_bitrate < target_live_bitrate
-            {
+            if mode == MODE_LIVE && link_healthy_for_step_up && cur_bitrate < target_live_bitrate {
                 let hs = *state.healthy_since.get_or_insert(now);
                 let step_up_at = (hs + Duration::from_secs(2))
                     .max(state.last_abr_step_up + Duration::from_secs(2));
@@ -514,12 +560,12 @@ pub(super) async fn run_live_sender_loop(
         if frame_is_irap {
             state.jump_to_next_irap = false;
         }
-        if oldest_age > skip_enh_thresh && frame.header.tid() > 0 {
+        if non_irap_oldest_age > skip_enh_thresh && frame.header.tid() > 0 {
             state.healthy_since = None;
             shared.ingest.record_dropped_live_frames(1);
             continue;
         }
-        if oldest_age <= skip_enh_thresh {
+        if link_healthy_for_step_up {
             let hs = *state.healthy_since.get_or_insert(now);
             if mode == MODE_LIVE
                 && cur_bitrate < target_live_bitrate
@@ -724,6 +770,35 @@ fn pop_next_retry_backfill_batch(
     None
 }
 
+/// Packs a batch of backfill frames into zero-copy vectored wire chunks, coalescing the 1-byte
+/// `UNI_STREAM_BACKFILL` stream prelude directly into the first frame's header slice so byte 0
+/// is never split across a separate async write.
+fn pack_backfill_wire_chunks(frames: &[SpooledFrame]) -> (Vec<Bytes>, Vec<(u32, usize)>, usize) {
+    const REC_HDR_LEN: usize = 4 + LTP_FRAME_HEADER_LEN;
+    let mut hdr_slab = bytes::BytesMut::with_capacity(1 + frames.len() * REC_HDR_LEN);
+    let mut chunks: Vec<Bytes> = Vec::with_capacity(frames.len() * 2);
+    let mut sent_records: Vec<(u32, usize)> = Vec::with_capacity(frames.len());
+    let mut batch_wire_bytes = 0usize;
+
+    for frame in frames {
+        let Ok(payload_len) = u32::try_from(frame.annexb.len()) else {
+            continue;
+        };
+        if chunks.is_empty() {
+            hdr_slab.extend_from_slice(&[UNI_STREAM_BACKFILL]);
+        }
+        let rec_len = REC_HDR_LEN + frame.annexb.len();
+        hdr_slab.extend_from_slice(&payload_len.to_le_bytes());
+        hdr_slab.extend_from_slice(&frame.header.encode());
+        let hdr_bytes = hdr_slab.split().freeze();
+        chunks.push(hdr_bytes);
+        chunks.push(frame.annexb.clone());
+        sent_records.push((frame.header.frame_id, rec_len));
+        batch_wire_bytes += rec_len;
+    }
+    (chunks, sent_records, batch_wire_bytes)
+}
+
 struct BackfillSenderState {
     sent_in_flight: VecDeque<(u32, u32, usize)>,
     retry_batches: VecDeque<(u32, Vec<SpooledFrame>)>,
@@ -870,26 +945,23 @@ pub(super) async fn run_backfill_sender_loop(
         );
 
         let is_streaming = shared.ingest.is_streaming();
+        let has_sealed_unacked = shared.spool.has_sealed_unacked();
+        let (throttle_for_live_record, desired_streams, cap) =
+            compute_backfill_pacing(&conn, is_streaming, has_sealed_unacked);
         let total_inflight = st.in_flight_bytes.saturating_add(st.pending_write_bytes);
-        if is_streaming || ack_advanced || total_inflight == 0 {
+        if throttle_for_live_record || ack_advanced || total_inflight == 0 {
             last_drain_progress = Instant::now();
         }
-        let desired_streams = if is_streaming {
-            1
-        } else {
-            BACKFILL_DRAIN_STREAMS
-        };
-
-        let cap = compute_backfill_inflight_cap(&conn, is_streaming);
         if total_inflight >= cap || active_writes.len() >= desired_streams {
-            if !is_streaming
+            if !throttle_for_live_record
                 && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
                 && shared.maybe_trigger_cellular_fast_failover("backfill_watermark_stall")
             {
                 break;
             }
-            let failover_deadline = (!is_streaming && shared.can_cellular_fast_failover())
-                .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
+            let failover_deadline = (!throttle_for_live_record
+                && shared.can_cellular_fast_failover())
+            .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 Some(joined) = active_writes.join_next_with_id(), if !active_writes.is_empty() => {
@@ -914,12 +986,12 @@ pub(super) async fn run_backfill_sender_loop(
         {
             retry
         } else {
-            let chunk_budget = if is_streaming {
+            let chunk_budget = if throttle_for_live_record {
                 256 * 1024
             } else {
                 BACKFILL_CHUNK_MAX_BYTES.min(cap.saturating_sub(total_inflight).max(64 * 1024))
             };
-            let max_frames = if is_streaming {
+            let max_frames = if throttle_for_live_record {
                 8
             } else {
                 BACKFILL_CHUNK_MAX_FRAMES
@@ -957,14 +1029,14 @@ pub(super) async fn run_backfill_sender_loop(
                     }
                 }
                 Ok(BackfillBatchPoll::Idle) => {
-                    if !is_streaming
+                    if !throttle_for_live_record
                         && total_inflight > 0
                         && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
                         && shared.maybe_trigger_cellular_fast_failover("backfill_tail_stall")
                     {
                         break;
                     }
-                    let failover_deadline = (!is_streaming
+                    let failover_deadline = (!throttle_for_live_record
                         && total_inflight > 0
                         && shared.can_cellular_fast_failover())
                     .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
@@ -994,34 +1066,14 @@ pub(super) async fn run_backfill_sender_loop(
             }
         };
 
-        // Pack all 36-byte frame headers of the batch into a single contiguous slab and build
-        // a zero-copy vectored chunk list `[hdr_0, annexb_0, hdr_1, annexb_1, ...]`.
-        const REC_HDR_LEN: usize = 4 + LTP_FRAME_HEADER_LEN;
-        let mut hdr_slab = bytes::BytesMut::with_capacity(frames.len() * REC_HDR_LEN);
-        let mut chunks: Vec<Bytes> = Vec::with_capacity(frames.len() * 2);
-        let mut sent_records: Vec<(u32, usize)> = Vec::with_capacity(frames.len());
-        let mut batch_wire_bytes = 0usize;
-
-        for frame in &frames {
-            let Ok(payload_len) = u32::try_from(frame.annexb.len()) else {
-                continue;
-            };
-            let rec_len = REC_HDR_LEN + frame.annexb.len();
-            hdr_slab.extend_from_slice(&payload_len.to_le_bytes());
-            hdr_slab.extend_from_slice(&frame.header.encode());
-            let hdr_bytes = hdr_slab.split().freeze();
-            chunks.push(hdr_bytes);
-            chunks.push(frame.annexb.clone());
-            sent_records.push((frame.header.frame_id, rec_len));
-            batch_wire_bytes += rec_len;
-        }
+        let (mut chunks, sent_records, batch_wire_bytes) = pack_backfill_wire_chunks(&frames);
         if chunks.is_empty() {
             continue;
         }
 
         // Open a dedicated uni stream per batch and finish it immediately after write so
         // `stream.reset(0)` on a stalled batch can NEVER abort earlier unacked batches.
-        let use_stall_timeout = !is_streaming && shared.can_cellular_fast_failover();
+        let use_stall_timeout = !throttle_for_live_record && shared.can_cellular_fast_failover();
         let open_deadline =
             use_stall_timeout.then(|| Instant::now() + CELLULAR_BACKFILL_STALL_TIMEOUT);
         let mut stream =
@@ -1041,30 +1093,6 @@ pub(super) async fn run_backfill_sender_loop(
             };
         let _ = stream.set_incremental(false);
         let _ = stream.set_priority(PRIO_BACKFILL);
-        match drive_backfill_open_op(
-            &shutdown,
-            open_deadline,
-            stream.write_all(&[UNI_STREAM_BACKFILL]),
-        )
-        .await
-        {
-            BackfillOpenOutcome::Ready(Ok(())) => {}
-            BackfillOpenOutcome::Ready(Err(_)) => {
-                fatal_close = true;
-                break;
-            }
-            BackfillOpenOutcome::Shutdown => {
-                let _ = stream.reset(0u32.into());
-                break;
-            }
-            BackfillOpenOutcome::Stalled => {
-                let _ = stream.reset(0u32.into());
-                if st.handle_open_stall(&shared, epoch, frames) {
-                    break;
-                }
-                continue;
-            }
-        }
 
         let handle = active_writes.spawn(async move {
             if use_stall_timeout {
@@ -1126,9 +1154,34 @@ pub(super) async fn run_backfill_sender_loop(
     }
 }
 
-fn compute_backfill_inflight_cap(conn: &Connection, is_streaming: bool) -> usize {
+fn plan_backfill_pacing(
+    is_streaming: bool,
+    has_sealed_unacked: bool,
+    bdp_bytes: usize,
+) -> (bool, usize, usize) {
+    let throttle_for_live_record = is_streaming && !has_sealed_unacked;
     if !is_streaming {
-        return BACKFILL_INFLIGHT_DRAIN_MAX_BYTES;
+        return (false, BACKFILL_DRAIN_STREAMS, BACKFILL_INFLIGHT_DRAIN_MAX_BYTES);
+    }
+    if has_sealed_unacked {
+        let cap = bdp_bytes
+            .saturating_mul(4)
+            .clamp(2 << 20, BACKFILL_INFLIGHT_DRAIN_MAX_BYTES);
+        return (false, BACKFILL_DRAIN_STREAMS, cap);
+    }
+    let cap = bdp_bytes
+        .saturating_mul(2)
+        .clamp(256 * 1024, BACKFILL_INFLIGHT_STREAMING_MAX_BYTES);
+    (throttle_for_live_record, 1, cap)
+}
+
+fn compute_backfill_pacing(
+    conn: &Connection,
+    is_streaming: bool,
+    has_sealed_unacked: bool,
+) -> (bool, usize, usize) {
+    if !is_streaming {
+        return plan_backfill_pacing(false, has_sealed_unacked, 0);
     }
     let paths = conn.paths();
     let selected = paths
@@ -1144,8 +1197,7 @@ fn compute_backfill_inflight_cap(conn: &Connection, is_streaming: bool) -> usize
         }
         None => 256 * 1024,
     };
-    bdp.saturating_mul(2)
-        .clamp(64 * 1024, BACKFILL_INFLIGHT_STREAMING_MAX_BYTES)
+    plan_backfill_pacing(is_streaming, has_sealed_unacked, bdp)
 }
 
 #[cfg(test)]
@@ -1181,6 +1233,141 @@ mod tests {
             compute_live_stall_timeouts(400_000),
             (Duration::from_millis(1200), Duration::from_millis(1600))
         );
+    }
+
+    #[test]
+    fn live_congestion_thresholds_scale_above_srtt_and_gate_record_gop_skip() {
+        for &fps in &[30u16, 60u16] {
+            for &srtt_us in &[2_000u64, 50_000, 65_000, 80_000, 150_000, 300_000] {
+                let (non_irap_stall, irap_stall) = compute_live_stall_timeouts(srtt_us);
+                let (skip_enh, congestion) = compute_live_congestion_thresholds(srtt_us, fps);
+                let srtt = Duration::from_micros(srtt_us);
+                assert!(skip_enh > srtt);
+                assert!(skip_enh < congestion);
+                assert!(congestion < non_irap_stall);
+                assert!(non_irap_stall <= irap_stall);
+            }
+        }
+
+        // Clean 5G (60ms SRTT @ 30fps) & clean iroh_relay (65ms SRTT @ 60fps):
+        // normal 95-115ms FIN-ACK (1*SRTT + delayed ACK + pacing) must NOT trip SVC drop or ABR congestion.
+        let (enh_5g, cong_5g) = compute_live_congestion_thresholds(60_000, 30);
+        assert!(Duration::from_millis(115) <= enh_5g);
+        assert!(Duration::from_millis(150) <= cong_5g);
+
+        let (enh_relay, cong_relay) = compute_live_congestion_thresholds(65_000, 60);
+        assert!(Duration::from_millis(115) <= enh_relay);
+        assert!(Duration::from_millis(150) <= cong_relay);
+
+        // MODE_RECORD GOP-skip must NOT trigger on empty/1-frame queue even when non-IRAP age crosses threshold,
+        // preventing clean-link 58-60fps GOP-skip livelock.
+        assert!(!should_trigger_record_gop_skip(
+            cong_relay + Duration::from_millis(25),
+            cong_relay,
+            1,
+            false,
+            60,
+        ));
+        // Sustained capture backlog (>= 12 frames @ 60fps) OR queued IRAP behind stale P-frames triggers GOP-skip.
+        assert!(should_trigger_record_gop_skip(
+            cong_relay + Duration::from_millis(25),
+            cong_relay,
+            12,
+            false,
+            60,
+        ));
+        assert!(should_trigger_record_gop_skip(
+            cong_relay + Duration::from_millis(25),
+            cong_relay,
+            2,
+            true,
+            60,
+        ));
+    }
+
+    #[test]
+    fn pack_backfill_wire_chunks_coalesces_prelude_into_first_header() {
+        let mk = |fid: u32, payload: &'static [u8]| SpooledFrame {
+            header: LtpFrameHeader {
+                epoch: 4,
+                frame_id: fid,
+                gop_idr_frame_id: 0,
+                base_seq: fid,
+                capture_utc_us: 1000,
+                width: 1920,
+                height: 1440,
+                nominal_fps: 60,
+                flags: 0,
+                color_spec: 0,
+                reserved: 0,
+            },
+            annexb: Bytes::from_static(payload),
+            appended_mono_ms: 0,
+        };
+        let frames = vec![mk(0, &[0xAA, 0xBB, 0xCC]), mk(1, &[0xDD, 0xEE])];
+        let (chunks, sent_records, total_bytes) = pack_backfill_wire_chunks(&frames);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[0][0], UNI_STREAM_BACKFILL);
+        assert_eq!(chunks[0].len(), 1 + 4 + LTP_FRAME_HEADER_LEN);
+        assert_eq!(&chunks[0][1..5], &(3u32.to_le_bytes()));
+        assert_eq!(chunks[2].len(), 4 + LTP_FRAME_HEADER_LEN);
+        assert_eq!(&chunks[2][0..4], &(2u32.to_le_bytes()));
+        assert_eq!(
+            total_bytes,
+            sent_records.iter().map(|(_, sz)| *sz).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn sealed_epoch_backfill_uses_full_drain_concurrency_even_during_live_preview() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = crate::mobile_client::spool::MobileEpochSpool::new(
+            dir.path().to_path_buf(),
+            16 << 20,
+        );
+        assert!(!spool.has_sealed_unacked());
+        assert!(spool.begin_epoch(1).unwrap());
+        let hdr = LtpFrameHeader {
+            epoch: 1,
+            frame_id: 0,
+            gop_idr_frame_id: 0,
+            base_seq: 1,
+            capture_utc_us: 1000,
+            width: 1920,
+            height: 1440,
+            nominal_fps: 60,
+            flags: 0,
+            color_spec: 0,
+            reserved: 0,
+        };
+        spool
+            .append_frame(1, hdr, Bytes::from_static(&[1, 2, 3, 4]))
+            .unwrap();
+        // Unsealed active recording epoch throttles to 1 stream while recording.
+        assert!(!spool.has_sealed_unacked());
+        let (throttle_rec, streams_rec, cap_rec) = plan_backfill_pacing(true, false, 8 * 1024);
+        assert!(throttle_rec);
+        assert_eq!(streams_rec, 1);
+        assert_eq!(cap_rec, 256 * 1024);
+
+        // Once stop-record seals the epoch, concurrent MODE_LIVE preview gets full 4-stream drain
+        // concurrency and >= 2 MiB inflight floor even when BDP dips under burst loss.
+        assert_eq!(spool.seal_epoch(1), Some(1));
+        assert!(spool.has_sealed_unacked());
+        let (throttle_drain, streams_drain, cap_drain) = plan_backfill_pacing(true, true, 8 * 1024);
+        assert!(!throttle_drain);
+        assert_eq!(streams_drain, BACKFILL_DRAIN_STREAMS);
+        assert!(cap_drain >= (2 << 20));
+
+        // Standby drain gets full BACKFILL_INFLIGHT_DRAIN_MAX_BYTES.
+        let (throttle_stby, streams_stby, cap_stby) = plan_backfill_pacing(false, true, 8 * 1024);
+        assert!(!throttle_stby);
+        assert_eq!(streams_stby, BACKFILL_DRAIN_STREAMS);
+        assert_eq!(cap_stby, BACKFILL_INFLIGHT_DRAIN_MAX_BYTES);
+
+        // Full watermark completion clears has_sealed_unacked.
+        assert!(spool.update_watermark(1, 1, true));
+        assert!(!spool.has_sealed_unacked());
     }
 
     #[test]

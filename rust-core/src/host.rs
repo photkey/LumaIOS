@@ -66,7 +66,7 @@ const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_PENDING_LIVE_UNI_STREAMS: usize = 256;
 const MAX_DRAINING_LIVE_UNI_STREAMS: usize = 256;
 const MAX_PRELUDE_INFLIGHT: usize = 128;
-const UNI_PRELUDE_TIMEOUT: Duration = Duration::from_secs(4);
+const UNI_PRELUDE_TIMEOUT: Duration = Duration::from_secs(15);
 const HOST_INGEST_QUEUE_CAPACITY: usize = 4096;
 const UNPAIR_FORCE_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 const STALE_BACKFILL_DRAINED_COOLDOWN: Duration = Duration::from_millis(500);
@@ -2381,11 +2381,11 @@ async fn run_active_peer_session(
     };
 
     // Task C: Zero-Spawn Strictly-FIFO Two-Stage Uni-Stream Demuxer
-    // Stage 1 (`unclassified`) reads 1B preludes in strict arrival order with a 4s timeout and
-    // zero per-frame task spawning: 0x03 backfill goes directly to bounded `BackfillStreamPool`
-    // (reaped + capped at `MAX_CONCURRENT_BACKFILL_STREAMS`, immune to live congestion), while
-    // 0x02 live enters bounded FIFO `live_streams` whose overflow evictions drain to FIN via
-    // `drain_uni_to_fin_bounded` (strictly zero STOP_SENDING).
+    // Stage 1 (`unclassified`) reads 1B preludes in strict arrival order with an activity-aware
+    // 15s prelude timeout and zero per-frame task spawning: 0x03 backfill goes directly to bounded
+    // `BackfillStreamPool` (reaped + capped at `MAX_CONCURRENT_BACKFILL_STREAMS`, immune to live
+    // congestion), while 0x02 live enters bounded FIFO `live_streams` whose overflow evictions
+    // drain to FIN via `drain_uni_to_fin_bounded` (strictly zero STOP_SENDING).
     let media_handle = {
         let s = Arc::clone(&shared);
         let tok = session_cancel.clone();
@@ -2414,6 +2414,7 @@ async fn run_active_peer_session(
             );
             let mut prelude_check = tokio::time::interval(Duration::from_secs(1));
             let mut next_accept_seq: u64 = 0;
+            let mut last_demux_activity = Instant::now();
 
             let mut early_overflow = false;
             let mut early_iter = early_media.into_iter();
@@ -2440,6 +2441,14 @@ async fn run_active_peer_session(
                         _ = tok.cancelled() => break,
                         ev = poll_uni_demux(&mut unclassified, &mut live_streams) => {
                             inbound_ms.store((clock_mono_us() / 1000).max(0) as u64, Ordering::Release);
+                            if matches!(
+                                ev,
+                                UniDemuxEvent::LiveFrame(_)
+                                    | UniDemuxEvent::LiveClassified(_, _)
+                                    | UniDemuxEvent::Backfill(_)
+                            ) {
+                                last_demux_activity = Instant::now();
+                            }
                             match ev {
                                 UniDemuxEvent::LiveFrame(mut raw_buf) => {
                                     if ingest_ok_m.load(Ordering::Acquire) {
@@ -2536,10 +2545,15 @@ async fn run_active_peer_session(
                             Err(_) => break,
                         },
                         _ = prelude_check.tick(), if !unclassified.is_empty() => {
-                            if unclassified
-                                .front()
-                                .is_some_and(|u| u.accepted_at.elapsed() >= UNI_PRELUDE_TIMEOUT)
-                            {
+                            let since_activity = last_demux_activity.elapsed();
+                            let unclass_len = unclassified.len();
+                            if unclassified.front().is_some_and(|u| {
+                                should_timeout_unclassified_prelude(
+                                    u.accepted_at.elapsed(),
+                                    since_activity,
+                                    unclass_len,
+                                )
+                            }) {
                                 warn!(%dev, "closing peer connection on uni prelude timeout");
                                 c.close(2u32.into(), b"uni_prelude_timeout");
                                 break;
@@ -2630,6 +2644,18 @@ struct UnclassifiedUni {
     accept_seq: u64,
     stream: RecvStream,
     accepted_at: Instant,
+}
+
+#[inline]
+fn should_timeout_unclassified_prelude(
+    oldest_accepted_elapsed: Duration,
+    since_last_demux_activity: Duration,
+    unclassified_len: usize,
+) -> bool {
+    if oldest_accepted_elapsed < UNI_PRELUDE_TIMEOUT {
+        return false;
+    }
+    unclassified_len >= MAX_PRELUDE_INFLIGHT / 2 || since_last_demux_activity >= UNI_PRELUDE_TIMEOUT
 }
 
 struct LiveUniReader {
@@ -5475,5 +5501,34 @@ mod tests {
             .unwrap();
             host.shutdown().await;
         }
+    }
+
+    #[test]
+    fn unclassified_uni_prelude_timeout_defers_while_active_streams_deliver_traffic() {
+        // Freshly accepted stream never times out before UNI_PRELUDE_TIMEOUT (15s).
+        assert!(!should_timeout_unclassified_prelude(
+            Duration::from_secs(14),
+            Duration::from_secs(30),
+            1,
+        ));
+        // Priority-preempted lower-ID backfill streams (1..4 streams) do NOT tear down a live
+        // connection while higher-priority live streams actively deliver media.
+        assert!(!should_timeout_unclassified_prelude(
+            Duration::from_secs(45),
+            Duration::from_millis(20),
+            4,
+        ));
+        // Idle stalled connection with no demux progress past UNI_PRELUDE_TIMEOUT closes cleanly.
+        assert!(should_timeout_unclassified_prelude(
+            Duration::from_secs(15),
+            Duration::from_secs(15),
+            1,
+        ));
+        // DoS guard: >= MAX_PRELUDE_INFLIGHT / 2 empty streams still time out even if trickling media.
+        assert!(should_timeout_unclassified_prelude(
+            Duration::from_secs(15),
+            Duration::from_millis(10),
+            MAX_PRELUDE_INFLIGHT / 2,
+        ));
     }
 }

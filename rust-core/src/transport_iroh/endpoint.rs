@@ -168,17 +168,10 @@ pub(crate) fn inspect_connection_path_resolved<F>(
 where
     F: Fn(SocketAddr) -> SocketAddr,
 {
-    let local_v6_prefixes: Vec<[u16; 4]> = local_ep
-        .map(|ep| {
-            ep.addr()
-                .ip_addrs()
-                .filter_map(|sa| match sa.ip() {
-                    IpAddr::V6(v6) if is_global_unicast_v6(v6) => Some(v6_prefix64(v6)),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let ep_ips = local_ep
+        .into_iter()
+        .flat_map(|ep| ep.addr().ip_addrs().map(|sa| sa.ip()).collect::<Vec<_>>());
+    let local_v6_prefixes = resolve_local_v6_prefixes(ep_ips, fallback_interface_v6_prefixes);
 
     let paths = conn.paths();
     let selected = paths
@@ -220,6 +213,65 @@ fn v6_prefix64(v6: Ipv6Addr) -> [u16; 4] {
 #[inline]
 fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xe000) == 0x2000
+}
+
+fn collect_v6_gua_prefixes(ips: impl IntoIterator<Item = IpAddr>) -> Vec<[u16; 4]> {
+    let mut prefixes = Vec::new();
+    for ip in ips {
+        if let IpAddr::V6(v6) = ip.to_canonical()
+            && is_global_unicast_v6(v6)
+        {
+            let p = v6_prefix64(v6);
+            if !prefixes.contains(&p) {
+                prefixes.push(p);
+            }
+        }
+    }
+    prefixes
+}
+
+fn resolve_local_v6_prefixes<I, F>(ep_ips: I, fallback_prefixes: F) -> Vec<[u16; 4]>
+where
+    I: IntoIterator<Item = IpAddr>,
+    F: FnOnce() -> Vec<[u16; 4]>,
+{
+    let prefixes = collect_v6_gua_prefixes(ep_ips);
+    if prefixes.is_empty() {
+        fallback_prefixes()
+    } else {
+        prefixes
+    }
+}
+
+#[cfg(feature = "host")]
+fn fallback_interface_v6_prefixes() -> Vec<[u16; 4]> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    struct CachedV6Prefixes {
+        sampled_at: Instant,
+        prefixes: Vec<[u16; 4]>,
+    }
+
+    const CACHE_TTL: Duration = Duration::from_secs(5);
+    static CACHE: Mutex<Option<CachedV6Prefixes>> = Mutex::new(None);
+    if let Some(ref entry) = *CACHE.lock().unwrap_or_else(|e| e.into_inner())
+        && entry.sampled_at.elapsed() < CACHE_TTL
+    {
+        return entry.prefixes.clone();
+    }
+    let fresh = collect_v6_gua_prefixes(enumerate_local_interface_ips());
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedV6Prefixes {
+        sampled_at: Instant::now(),
+        prefixes: fresh.clone(),
+    });
+    fresh
+}
+
+#[cfg(not(feature = "host"))]
+#[inline]
+fn fallback_interface_v6_prefixes() -> Vec<[u16; 4]> {
+    Vec::new()
 }
 
 pub(crate) fn is_lan_ip_with_local_prefixes(ip: IpAddr, local_v6_prefixes: &[[u16; 4]]) -> bool {
@@ -1060,6 +1112,27 @@ mod tests {
             cellular_5g_phone,
             &[home_prefix]
         ));
+    }
+
+    #[test]
+    fn loopback_proxied_endpoint_falls_back_to_nic_v6_prefixes_for_lan_classification() {
+        let loopback_ep_ips: Vec<IpAddr> = vec![
+            "127.0.0.1".parse().unwrap(),
+            "::1".parse().unwrap(),
+        ];
+        let nic_ips: Vec<IpAddr> = vec![
+            "192.168.50.2".parse().unwrap(),
+            "2408:8215:2710:6291::2".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        ];
+        let prefixes =
+            resolve_local_v6_prefixes(loopback_ep_ips, || collect_v6_gua_prefixes(nic_ips));
+        assert_eq!(prefixes, vec![[0x2408, 0x8215, 0x2710, 0x6291]]);
+
+        let same_lan_ios: IpAddr = "2408:8215:2710:6291:d56c:3993:d11d:57e5".parse().unwrap();
+        let cellular_5g: IpAddr = "2408:8418:27d1:4548:783a:30ff:fe05:b55a".parse().unwrap();
+        assert!(is_lan_ip_with_local_prefixes(same_lan_ios, &prefixes));
+        assert!(!is_lan_ip_with_local_prefixes(cellular_5g, &prefixes));
     }
 
     #[cfg(feature = "host")]

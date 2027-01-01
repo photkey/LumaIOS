@@ -994,6 +994,13 @@ impl MobileEpochSpool {
         guard.values().map(EpochSpool::unacked_count).sum()
     }
 
+    pub fn has_sealed_unacked(&self) -> bool {
+        let guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .any(|sp| sp.sealed_total_frames.is_some() && sp.unacked_count() > 0)
+    }
+
     pub fn hot_ram_bytes(&self) -> u64 {
         let guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.values().map(|s| s.hot_tail_bytes as u64).sum()

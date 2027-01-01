@@ -131,7 +131,7 @@ impl LanAddrBook {
         }
     }
 
-    fn upsert(&mut self, key: String, addrs: Vec<SocketAddr>) {
+    pub(super) fn upsert(&mut self, key: String, addrs: Vec<SocketAddr>) {
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
         if let Some(slot) = self.entries.get_mut(&key) {
