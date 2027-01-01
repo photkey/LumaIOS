@@ -1170,4 +1170,462 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[cfg(feature = "host")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pc_initiated_device_code_bind_reject_cancel_lock_and_unpair_rebind() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Mutex, OnceLock};
+
+        use tokio_util::sync::CancellationToken;
+
+        use crate::host::{LumaHost, LumaHostConfig};
+        use crate::protocol::{
+            AntibandingMode, ClientError, DeviceCapabilities, ExposureMode, FocusMode,
+            IrohRelayMode, MediaSelection, NetHostEvent, format_device_code,
+        };
+        use crate::registry::LoopbackRegistryServer;
+
+        const REG_TOKEN: &str = "pairing-unit-registry-token";
+
+        fn test_caps() -> DeviceCapabilities {
+            DeviceCapabilities {
+                bluetooth_audio: false,
+                lenses: vec![],
+                live_profiles: vec![],
+                record_profiles: vec![],
+                current_selection: MediaSelection {
+                    live_profile_id: "1080p60".into(),
+                    live_bitrate_bps: 6_000_000,
+                    record_profile_id: "1080p120".into(),
+                    record_bitrate_bps: 16_000_000,
+                    lens_id: "0".into(),
+                    rotation_adjustment_degrees: 0,
+                    zoom_ratio_x100: 100,
+                    exposure_compensation: 0,
+                    antibanding_mode: AntibandingMode::Auto,
+                    mirror_horizontal: false,
+                    exposure_mode: ExposureMode::Auto,
+                    exposure_time_ns: 0,
+                    sensitivity_iso: 0,
+                    focus_mode: FocusMode::Auto,
+                    focus_distance_millidiopters: 0,
+                    isp_denoise_minimal: true,
+                },
+                local_selection_override: false,
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Policy {
+            Hold,
+            Reject,
+            Approve,
+        }
+
+        struct ScriptedMobile {
+            policy: Mutex<Policy>,
+            popups: AtomicUsize,
+            cancels: AtomicUsize,
+            unpaired_events: AtomicUsize,
+            code_updates: Mutex<Vec<String>>,
+            conn_states: Mutex<Vec<MobileConnState>>,
+            client: OnceLock<Arc<LumaMobileClient>>,
+        }
+
+        struct ScriptedProxy(Arc<ScriptedMobile>);
+        impl MobileEventListener for ScriptedProxy {
+            fn on_event(&self, event: MobileEvent) {
+                match event {
+                    MobileEvent::DeviceCodeUpdated { device_code } => {
+                        self.0.code_updates.lock().unwrap().push(device_code);
+                    }
+                    MobileEvent::ConnectionChanged { state, .. } => {
+                        self.0.conn_states.lock().unwrap().push(state);
+                    }
+                    MobileEvent::BindRequestReceived { request_id, .. } => {
+                        self.0.popups.fetch_add(1, Ordering::SeqCst);
+                        match *self.0.policy.lock().unwrap() {
+                            Policy::Hold => {}
+                            Policy::Reject => {
+                                if let Some(c) = self.0.client.get() {
+                                    let _ = c.respond_bind_request(request_id, false);
+                                }
+                            }
+                            Policy::Approve => {
+                                if let Some(c) = self.0.client.get() {
+                                    let _ = c.respond_bind_request(request_id, true);
+                                }
+                            }
+                        }
+                    }
+                    MobileEvent::BindRequestCancelled { .. } => {
+                        self.0.cancels.fetch_add(1, Ordering::SeqCst);
+                    }
+                    MobileEvent::Unpaired => {
+                        self.0.unpaired_events.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let registry = LoopbackRegistryServer::spawn(REG_TOKEN)
+            .await
+            .expect("spawn LoopbackRegistryServer");
+        let reg_addr_str = registry.addr().to_string();
+
+        let host_a = LumaHost::bind(
+            LumaHostConfig {
+                host_name: "Host-A".into(),
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                iroh_relay_token: REG_TOKEN.into(),
+                udp_relay_addr: reg_addr_str.clone(),
+                enable_mdns: false,
+                loopback_only: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host_a");
+        let mut host_a_events = host_a.subscribe_events();
+
+        let host_b = LumaHost::bind(
+            LumaHostConfig {
+                host_name: "Host-B".into(),
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                iroh_relay_token: REG_TOKEN.into(),
+                udp_relay_addr: reg_addr_str.clone(),
+                enable_mdns: false,
+                loopback_only: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host_b");
+
+        // 1. Invalid / unregistered 12-digit codes fail cleanly.
+        assert!(matches!(
+            host_a
+                .bind_device_by_code("not-12-digits", "", None, CancellationToken::new())
+                .await,
+            Err(ClientError::InvalidDeviceCode(_))
+        ));
+        assert!(matches!(
+            host_a
+                .bind_device_by_code("9999 8888 7777", "", None, CancellationToken::new())
+                .await,
+            Err(ClientError::InvalidDeviceCode(_))
+        ));
+
+        // 2. First install acquires 12-digit code; reinstall with same device_seed recovers identical code.
+        let reg_test_opts = MobileTestOptions {
+            ram_budget_bytes: 8 << 20,
+            iroh_relay_url: "disabled".into(),
+            iroh_relay_token: REG_TOKEN.into(),
+            udp_relay_addr: reg_addr_str.clone(),
+            ..MobileTestOptions::loopback()
+        };
+        let tmp1 = tempfile::tempdir().unwrap();
+        let state1 = Arc::new(ScriptedMobile {
+            policy: Mutex::new(Policy::Reject),
+            popups: AtomicUsize::new(0),
+            cancels: AtomicUsize::new(0),
+            unpaired_events: AtomicUsize::new(0),
+            code_updates: Mutex::new(Vec::new()),
+            conn_states: Mutex::new(Vec::new()),
+            client: OnceLock::new(),
+        });
+        let client1 = LumaMobileClient::new_with_test_opts(
+            ClientConfig {
+                device_seed: "android:pairing-unit-device-01".into(),
+                storage_dir: tmp1.path().display().to_string(),
+            },
+            reg_test_opts.clone(),
+            Box::new(ScriptedProxy(Arc::clone(&state1))),
+        )
+        .expect("new mobile #1");
+        let _ = state1.client.set(Arc::clone(&client1));
+
+        let c1_start = Arc::clone(&client1);
+        tokio::task::spawn_blocking(move || c1_start.start(test_caps()))
+            .await
+            .unwrap()
+            .expect("start mobile #1");
+        let dl_code1 = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl_code1 && client1.device_code().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let code1 = client1.device_code();
+        assert_eq!(code1.len(), 12);
+        assert!(!state1.code_updates.lock().unwrap().is_empty());
+
+        tokio::task::spawn_blocking(move || client1.disconnect())
+            .await
+            .unwrap();
+        drop(tmp1);
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let state = Arc::new(ScriptedMobile {
+            policy: Mutex::new(Policy::Reject),
+            popups: AtomicUsize::new(0),
+            cancels: AtomicUsize::new(0),
+            unpaired_events: AtomicUsize::new(0),
+            code_updates: Mutex::new(Vec::new()),
+            conn_states: Mutex::new(Vec::new()),
+            client: OnceLock::new(),
+        });
+        let client = LumaMobileClient::new_with_test_opts(
+            ClientConfig {
+                device_seed: "android:pairing-unit-device-01".into(),
+                storage_dir: tmp2.path().display().to_string(),
+            },
+            reg_test_opts,
+            Box::new(ScriptedProxy(Arc::clone(&state))),
+        )
+        .expect("new mobile #2");
+        let _ = state.client.set(Arc::clone(&client));
+
+        let c_start = Arc::clone(&client);
+        tokio::task::spawn_blocking(move || c_start.start(test_caps()))
+            .await
+            .unwrap()
+            .expect("start mobile #2");
+        let dl_code2 = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl_code2 && client.device_code().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let code = client.device_code();
+        assert_eq!(
+            code, code1,
+            "reinstalled mobile with same device_seed must recover identical 12-digit code"
+        );
+
+        let mob_addr = tokio::task::spawn_blocking({
+            let c = Arc::clone(&client);
+            move || c.endpoint_addr()
+        })
+        .await
+        .unwrap()
+        .expect("mob_addr");
+        host_a.register_addr_hint(mob_addr.clone());
+        host_b.register_addr_hint(mob_addr);
+        let formatted_code = format_device_code(code.clone());
+
+        // 2b. Self-bind must be rejected immediately.
+        let host_a_own_code = "777777777777";
+        host_a.register_device_code_hint(
+            host_a_own_code,
+            iroh::EndpointAddr::new(
+                parse_endpoint_id(&host_a.host_endpoint_id()).expect("host_a ep"),
+            ),
+        );
+        assert!(matches!(
+            host_a
+                .bind_device_by_code(host_a_own_code, "self", None, CancellationToken::new())
+                .await,
+            Err(ClientError::InvalidDeviceCode(_))
+        ));
+
+        // 3. Mobile rejects -> BindRejected and remains unpaired.
+        let rej = host_a
+            .bind_device_by_code(&formatted_code, "主视角", None, CancellationToken::new())
+            .await;
+        assert!(matches!(rej, Err(ClientError::BindRejected(_))));
+        assert!(!client.is_paired());
+        assert_eq!(state.popups.load(Ordering::SeqCst), 1);
+
+        // 4. PC cancels mid-confirmation -> BindCancelled and mobile receives BindRequestCancelled.
+        *state.policy.lock().unwrap() = Policy::Hold;
+        let cancel_tok = CancellationToken::new();
+        let cancel_trigger = cancel_tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel_trigger.cancel();
+        });
+        let cancelled = host_a
+            .bind_device_by_code(&formatted_code, "主视角", None, cancel_tok)
+            .await;
+        assert!(matches!(cancelled, Err(ClientError::BindCancelled)));
+        let dl_c = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < dl_c && state.cancels.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+
+        // 5. Mobile approves -> paired_host.json persisted, Connecting emitted, exact remark preserved.
+        state.conn_states.lock().unwrap().clear();
+        *state.policy.lock().unwrap() = Policy::Approve;
+        let paired = host_a
+            .bind_device_by_code(&formatted_code, " 主视角 ", None, CancellationToken::new())
+            .await
+            .expect("approve bind");
+        assert!(client.is_paired());
+        assert!(client.shared.paired_host_path().is_file());
+        assert!(
+            state
+                .conn_states
+                .lock()
+                .unwrap()
+                .contains(&MobileConnState::Connecting),
+            "accepting bind must immediately emit MobileConnState::Connecting after persistence"
+        );
+        assert_eq!(paired.device_id, code);
+        assert_eq!(paired.alias, "主视角");
+        let popups_after_bind = state.popups.load(Ordering::SeqCst);
+
+        // Duplicate bind on same host fails cleanly.
+        assert!(matches!(
+            host_a
+                .bind_device_by_code(&code, "重复绑定", None, CancellationToken::new())
+                .await,
+            Err(ClientError::InvalidDeviceCode(_))
+        ));
+
+        // Wait until host_a observes the paired mobile connected so unpair tests live disconnect too.
+        let dl_join = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut host_a_connected = false;
+        while tokio::time::Instant::now() < dl_join {
+            if let Ok(Ok(NetHostEvent::DeviceConnected { device_id, .. })) =
+                tokio::time::timeout(Duration::from_millis(100), host_a_events.recv()).await
+                && device_id == paired.device_id
+            {
+                host_a_connected = true;
+                break;
+            }
+        }
+        assert!(host_a_connected, "host_a must observe paired mobile connect");
+
+        // 6. Strict single-host already-paired lock rejects stranger host_b WITHOUT confirmation popup.
+        let stranger_res = host_b
+            .bind_device_by_code(&code, "抢绑电脑", None, CancellationToken::new())
+            .await;
+        assert!(matches!(stranger_res, Err(ClientError::BindRejected(_))));
+        assert_eq!(
+            state.popups.load(Ordering::SeqCst),
+            popups_after_bind,
+            "already-paired mobile must NEVER pop up confirmation for a stranger host"
+        );
+
+        // 7. One-way unpair emits DeviceDisconnected + MobileEvent::Unpaired, removes paired_host.json,
+        //    and allows clean rebind to host_b with confirmation popup again.
+        while host_a_events.try_recv().is_ok() {}
+        assert!(host_a.unpair_peer(&paired.device_id));
+
+        let mut saw_host_disconnect = false;
+        let dl_u = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < dl_u
+            && (client.is_paired()
+                || client.shared.paired_host_path().exists()
+                || state.unpaired_events.load(Ordering::SeqCst) == 0
+                || !saw_host_disconnect)
+        {
+            if let Ok(Ok(NetHostEvent::DeviceDisconnected { device_id })) =
+                tokio::time::timeout(Duration::from_millis(30), host_a_events.recv()).await
+                && device_id == paired.device_id
+            {
+                saw_host_disconnect = true;
+            }
+        }
+        assert!(saw_host_disconnect, "unpair_peer must emit DeviceDisconnected");
+        assert_eq!(state.unpaired_events.load(Ordering::SeqCst), 1);
+        assert!(!client.is_paired());
+        assert!(!client.shared.paired_host_path().exists());
+
+        let rebound = host_b
+            .bind_device_by_code(&code, "", None, CancellationToken::new())
+            .await
+            .expect("rebind to host_b after unpair");
+        assert!(client.is_paired());
+        assert_eq!(rebound.device_id, code);
+        assert_eq!(rebound.alias, "");
+        assert_eq!(
+            state.popups.load(Ordering::SeqCst),
+            popups_after_bind + 1,
+            "re-binding after unpair must trigger first-time confirmation dialog again"
+        );
+
+        // 8. Paired mobile under LanOnlyOffline must NOT send :39411 UDP packets, and hot-switching
+        //    UpdateTransportPolicy back to relay mode wakes supervisor and persists confirmed code.
+        tokio::task::spawn_blocking(move || client.disconnect())
+            .await
+            .unwrap();
+        let probe_sock = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind lan-only probe sock");
+        let probe_addr = probe_sock.local_addr().unwrap();
+        let code_cache_path = tmp2.path().join("device_code.json");
+        let _ = std::fs::remove_file(&code_cache_path);
+        let offline_client = LumaMobileClient::new_with_test_opts(
+            ClientConfig {
+                device_seed: "android:pairing-unit-device-01".into(),
+                storage_dir: tmp2.path().display().to_string(),
+            },
+            MobileTestOptions {
+                ram_budget_bytes: 8 << 20,
+                iroh_relay_url: "disabled".into(),
+                iroh_relay_token: REG_TOKEN.into(),
+                udp_relay_addr: probe_addr.to_string(),
+                ..MobileTestOptions::loopback()
+            },
+            Box::new(ScriptedProxy(Arc::clone(&state))),
+        )
+        .expect("new offline paired mobile");
+        let oc_start = Arc::clone(&offline_client);
+        tokio::task::spawn_blocking(move || oc_start.start(test_caps()))
+            .await
+            .unwrap()
+            .expect("start offline paired mobile");
+        let mut probe_buf = [0u8; 256];
+        let leaked_udp = tokio::time::timeout(
+            Duration::from_millis(450),
+            probe_sock.recv_from(&mut probe_buf),
+        )
+        .await;
+        assert!(
+            leaked_udp.is_err(),
+            "paired mobile under LanOnlyOffline must NOT transmit :39411 registry UDP traffic"
+        );
+
+        let dl_conn = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl_conn
+            && offline_client.get_telemetry().path_kind == LinkPathKind::Disconnected
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_ne!(
+            offline_client.get_telemetry().path_kind,
+            LinkPathKind::Disconnected,
+            "offline mobile must reconnect to host_b over LAN"
+        );
+        assert!(!code_cache_path.is_file());
+        host_b
+            .update_transport_policy(TransportPolicy {
+                iroh_relay_mode: IrohRelayMode::Custom,
+                custom_iroh_relay_urls: vec!["http://127.0.0.1:1".into()],
+                iroh_relay_token: REG_TOKEN.into(),
+                udp_relay_addr: reg_addr_str,
+                routing_mode: LumaRoutingMode::Auto,
+            })
+            .await
+            .expect("hot-switch host_b transport policy");
+        let dl_reacq = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl_reacq && !code_cache_path.is_file() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            code_cache_path.is_file(),
+            "UpdateTransportPolicy back to relay mode must persist confirmed device code"
+        );
+        assert_eq!(offline_client.device_code(), code);
+
+        tokio::task::spawn_blocking(move || offline_client.disconnect())
+            .await
+            .unwrap();
+        host_a.shutdown().await;
+        host_b.shutdown().await;
+        registry.shutdown().await;
+    }
 }

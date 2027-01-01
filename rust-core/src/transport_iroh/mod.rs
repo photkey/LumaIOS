@@ -23,11 +23,6 @@ pub use custom::{
     LumaLanTransport, current_lan_network_handle, decode_lumalan0_addr, encode_lumalan0_addr,
     set_lan_network_handle,
 };
-#[cfg(any(test, feature = "test-utils"))]
-pub use custom::{
-    SIM_TRANSPORT_ID, SimImpairedNetwork, SimImpairedTransport, SimImpairmentConfig,
-    encode_sim_addr,
-};
 #[cfg(feature = "host")]
 pub use custom::RelayUdpBatchIo;
 pub use endpoint::{
@@ -37,5 +32,7 @@ pub use endpoint::{
 };
 #[cfg(any(feature = "host", feature = "mobile-core"))]
 pub(crate) use endpoint::{collect_conn_ip_addrs, resolve_socket_addr_async};
+#[cfg(feature = "host")]
+pub(crate) use endpoint::inspect_connection_path_resolved;
 #[cfg(all(feature = "mobile-core", not(target_os = "ios")))]
 pub(crate) use endpoint::is_lan_ip_with_local_prefixes;

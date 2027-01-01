@@ -4,6 +4,11 @@ pub mod protocol;
 pub mod registry;
 pub mod transport_iroh;
 
+#[cfg(any(test, feature = "host", feature = "test-utils"))]
+pub mod impairment;
+#[cfg(any(test, feature = "host", feature = "test-utils"))]
+pub mod lan_proxy;
+
 #[cfg(feature = "host")]
 pub mod host;
 #[cfg(feature = "host")]
@@ -17,6 +22,13 @@ pub mod mobile_client;
 #[cfg(target_os = "android")]
 mod android_logcat;
 
+#[cfg(any(test, feature = "host", feature = "test-utils"))]
+pub use impairment::{
+    DirectionalPipeProfile, ImpairmentController, ImpairmentDirection, ImpairmentStatsSnapshot,
+    PacketAction, PeerImpairmentRule, PeerPipeStatsSnapshot, PipeCountersSnapshot,
+    SIM_TRANSPORT_ID, SawtoothOscillation, SimImpairedNetwork, SimImpairedTransport,
+    encode_sim_addr,
+};
 pub use protocol::*;
 
 #[cfg(feature = "mobile")]

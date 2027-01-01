@@ -74,6 +74,7 @@ pub(crate) struct MediaIngest {
     listener: Arc<Box<dyn MobileEventListener>>,
     mode_atomic: AtomicU8,
     epoch_atomic: AtomicU32,
+    dropped_live_frames: AtomicU32,
     drain_state_lock: Mutex<DrainSyncState>,
     pub(super) live_notify: Arc<Notify>,
     pub(super) backfill_notify: Arc<Notify>,
@@ -94,6 +95,7 @@ impl MediaIngest {
             listener,
             mode_atomic: AtomicU8::new(MODE_STANDBY),
             epoch_atomic: AtomicU32::new(0),
+            dropped_live_frames: AtomicU32::new(0),
             drain_state_lock: Mutex::new(DrainSyncState {
                 last_emitted_active: false,
                 emitting: false,
@@ -199,6 +201,13 @@ impl MediaIngest {
         }
     }
 
+    #[inline]
+    pub(super) fn record_dropped_live_frames(&self, count: u32) {
+        if count > 0 {
+            self.dropped_live_frames.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn set_memory_pressure(&self, under_pressure: bool) {
         self.spool.set_memory_pressure(under_pressure);
         let cap = if under_pressure {
@@ -208,12 +217,16 @@ impl MediaIngest {
         };
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.live_queue_cap = cap;
+        let mut evicted_count = 0u32;
         while g.live_queue_bytes > cap {
             let Some(evicted) = g.live_queue.pop_front() else {
                 break;
             };
             g.live_queue_bytes = g.live_queue_bytes.saturating_sub(evicted.annexb.len());
+            evicted_count = evicted_count.saturating_add(1);
         }
+        drop(g);
+        self.record_dropped_live_frames(evicted_count);
     }
 
     pub(super) fn set_configured_live_bitrate(&self, bps: u32) {
@@ -585,6 +598,7 @@ impl MediaIngest {
                 }
 
                 let cap = g.live_queue_cap;
+                let mut evicted_count = 0u32;
                 while g.live_queue_bytes.saturating_add(annexb.len()) > cap {
                     let drop_idx = g
                         .live_queue
@@ -595,9 +609,13 @@ impl MediaIngest {
                     if let Some(dropped) = g.live_queue.remove(drop_idx) {
                         g.live_queue_bytes =
                             g.live_queue_bytes.saturating_sub(dropped.annexb.len());
+                        evicted_count = evicted_count.saturating_add(1);
                     } else {
                         break;
                     }
+                }
+                if evicted_count > 0 {
+                    self.record_dropped_live_frames(evicted_count);
                 }
                 g.live_queue_bytes += annexb.len();
                 g.live_queue.push_back(LiveQueuedFrame { header, annexb });
@@ -641,6 +659,7 @@ impl MediaIngest {
 
     pub(super) fn pop_live_frame(&self, skip_non_irap: bool) -> Option<LiveQueuedFrame> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut skipped_count = 0u32;
         if skip_non_irap {
             while let Some(front) = g.live_queue.front() {
                 if front.header.is_irap() {
@@ -648,26 +667,40 @@ impl MediaIngest {
                 }
                 if let Some(skipped) = g.live_queue.pop_front() {
                     g.live_queue_bytes = g.live_queue_bytes.saturating_sub(skipped.annexb.len());
+                    skipped_count = skipped_count.saturating_add(1);
                 }
             }
         }
-        let popped = g.live_queue.pop_front()?;
-        g.live_queue_bytes = g.live_queue_bytes.saturating_sub(popped.annexb.len());
-        Some(popped)
+        let popped = g.live_queue.pop_front();
+        if let Some(ref frame) = popped {
+            g.live_queue_bytes = g.live_queue_bytes.saturating_sub(frame.annexb.len());
+        }
+        drop(g);
+        if skipped_count > 0 {
+            self.record_dropped_live_frames(skipped_count);
+        }
+        popped
     }
 
     pub(super) fn drop_stale_non_irap_live(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = VecDeque::with_capacity(4);
         let mut kept_bytes = 0usize;
+        let mut dropped = 0u32;
         for item in g.live_queue.drain(..) {
             if item.header.is_irap() {
                 kept_bytes += item.annexb.len();
                 kept.push_back(item);
+            } else {
+                dropped = dropped.saturating_add(1);
             }
         }
         g.live_queue = kept;
         g.live_queue_bytes = kept_bytes;
+        drop(g);
+        if dropped > 0 {
+            self.record_dropped_live_frames(dropped);
+        }
     }
 
     pub(super) fn request_keyframe(&self) {
@@ -742,7 +775,7 @@ impl MediaIngest {
         )
     }
 
-    pub(super) fn telemetry_fields(&self) -> (u16, u32, u64, u32) {
+    pub(super) fn telemetry_fields(&self) -> (u16, u32, u64, u64, u64, u32, u32) {
         let now_mono_us = clock_mono_us();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         while g
@@ -765,13 +798,19 @@ impl MediaIngest {
         } else {
             (g.fps_window_us.len() as u64 * 10).min(u16::MAX as u64) as u16
         };
-        let ram_bytes = (g.live_queue_bytes as u64).saturating_add(self.spool.hot_ram_bytes());
+        let spool_ram_bytes = self.spool.hot_ram_bytes();
+        let ram_buffer_bytes = (g.live_queue_bytes as u64).saturating_add(spool_ram_bytes);
+        let disk_spill_bytes = self.spool.disk_spilled_bytes();
         let unacked_frames = self.spool.unacked_frames();
+        let dropped_live_frames = self.dropped_live_frames.load(Ordering::Acquire);
         (
             actual_fps_x10,
             g.current_bitrate_bps,
-            ram_bytes,
+            ram_buffer_bytes,
+            spool_ram_bytes,
+            disk_spill_bytes,
             unacked_frames,
+            dropped_live_frames,
         )
     }
 }
@@ -1069,5 +1108,372 @@ mod tests {
         let recorded = listener.events.lock().unwrap().clone();
         assert_eq!(recorded, vec![(true, 1), (false, 0)]);
         client.disconnect();
+    }
+
+    #[test]
+    fn end_track_and_unpair_reset_media_ingest_for_fresh_epoch1() {
+        struct NoopListener;
+        impl MobileEventListener for NoopListener {
+            fn on_event(&self, _event: MobileEvent) {}
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = LumaMobileClient::new_with_test_opts(
+            ClientConfig {
+                device_seed: String::new(),
+                storage_dir: dir.path().to_string_lossy().into_owned(),
+            },
+            MobileTestOptions::loopback(),
+            Box::new(NoopListener),
+        )
+        .expect("mobile client");
+
+        let idr = [
+            0u8, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0, 0,
+            0, 1, 0x26, 0x01, 0xAF, 0x01,
+        ];
+        let pframe = [0u8, 0, 0, 1, 0x02, 0x01, 0xD0, 0x02];
+
+        // 1. MODE_LIVE -> end_track() clears live_queue RAM, bitrate, fps, and active_track.
+        client
+            .begin_track(TrackBeginParams {
+                mode: MODE_LIVE,
+                epoch: 1,
+                width: 1280,
+                height: 720,
+                nominal_fps: 30,
+                bitrate_bps: 3_000_000,
+                rotation_90: 1,
+                mirror_h: false,
+            })
+            .expect("begin live");
+        client
+            .push_annexb_frame(&idr, &[], 100_000, true)
+            .expect("push live idr");
+        let active_tel = client.get_telemetry();
+        assert!(active_tel.ram_buffer_bytes > 0);
+        assert_eq!(active_tel.bitrate_bps, 3_000_000);
+        assert!(active_tel.actual_fps_x10 > 0);
+
+        client.end_track().expect("end live track");
+        let standby_tel = client.get_telemetry();
+        assert_eq!(standby_tel.ram_buffer_bytes, 0);
+        assert_eq!(standby_tel.bitrate_bps, 0);
+        assert_eq!(standby_tel.actual_fps_x10, 0);
+        assert!(matches!(
+            client.push_annexb_frame(&idr, &[], 133_333, true),
+            Err(ClientError::InvalidState(_))
+        ));
+
+        // 2. MODE_RECORD epoch=1 -> unpair reset (spool detach + ingest reset_to_standby) WITHOUT
+        //    calling end_track() clears all counters and lets a fresh epoch=1 record track open
+        //    a new spool cleanly from frame_id = 0 without stale-frame fence blocking.
+        client
+            .begin_track(TrackBeginParams {
+                mode: MODE_RECORD,
+                epoch: 1,
+                width: 1280,
+                height: 720,
+                nominal_fps: 60,
+                bitrate_bps: 8_000_000,
+                rotation_90: 1,
+                mirror_h: false,
+            })
+            .expect("begin record epoch 1");
+        for i in 0..3u32 {
+            let nal: &[u8] = if i == 0 { &idr } else { &pframe };
+            client
+                .push_annexb_frame(nal, &[], 200_000 + i64::from(i) * 16_666, i == 0)
+                .expect("push pre-unpair epoch 1 frame");
+        }
+        assert_eq!(client.get_telemetry().unacked_frames, 3);
+
+        // Mirror `begin_remote_unpair` synchronous state reset.
+        client.shared.spool.detach_all();
+        client.shared.ingest.reset_to_standby();
+        let reset_tel = client.get_telemetry();
+        assert_eq!(reset_tel.ram_buffer_bytes, 0);
+        assert_eq!(reset_tel.bitrate_bps, 0);
+        assert_eq!(reset_tel.actual_fps_x10, 0);
+        assert_eq!(reset_tel.unacked_frames, 0);
+
+        // Fresh epoch=1 track after unpair must open a new epoch=1 spool and reset frame_id to 0.
+        client
+            .begin_track(TrackBeginParams {
+                mode: MODE_RECORD,
+                epoch: 1,
+                width: 1280,
+                height: 720,
+                nominal_fps: 60,
+                bitrate_bps: 8_000_000,
+                rotation_90: 1,
+                mirror_h: false,
+            })
+            .expect("re-begin record epoch 1 after unpair reset");
+        for i in 0..5u32 {
+            let nal: &[u8] = if i == 0 { &idr } else { &pframe };
+            client
+                .push_annexb_frame(nal, &[], 500_000 + i64::from(i) * 16_666, i == 0)
+                .expect("push fresh epoch 1 frame after unpair must succeed");
+            let queued = client
+                .shared
+                .ingest
+                .pop_live_frame(false)
+                .expect("queued frame");
+            assert_eq!(queued.header.epoch, 1);
+            assert_eq!(queued.header.frame_id, i);
+        }
+        assert_eq!(client.get_telemetry().unacked_frames, 5);
+
+        // Malformed hvcC payload surfaces ClientError::Codec cleanly.
+        assert!(matches!(
+            client.push_hvcc_frame(&[0x00, 0x00, 0x10, 0x00, 0x01], &[], 4, 600_000, false),
+            Err(ClientError::Codec(_))
+        ));
+        assert!(matches!(
+            client.push_hvcc_frame(&[0x01, 0x02], &[], 0, 600_000, false),
+            Err(ClientError::Codec(_))
+        ));
+
+        client.disconnect();
+    }
+
+    #[cfg(feature = "host")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unpair_and_end_track_reset_ingest_for_host_rebind_epoch1() {
+        use std::time::Duration;
+
+        use tokio_util::sync::CancellationToken;
+
+        use crate::host::{LumaHost, LumaHostConfig};
+        use crate::protocol::{
+            AntibandingMode, DeviceCapabilities, ExposureMode, FocusMode, IrohRelayMode,
+            MediaSelection, NetHostEvent,
+        };
+
+        struct AutoApprove {
+            client: OnceLock<Arc<LumaMobileClient>>,
+        }
+        struct Proxy(Arc<AutoApprove>);
+        impl MobileEventListener for Proxy {
+            fn on_event(&self, event: MobileEvent) {
+                if let MobileEvent::BindRequestReceived { request_id, .. } = event
+                    && let Some(c) = self.0.client.get()
+                {
+                    let _ = c.respond_bind_request(request_id, true);
+                }
+            }
+        }
+
+        fn caps() -> DeviceCapabilities {
+            DeviceCapabilities {
+                bluetooth_audio: false,
+                lenses: vec![],
+                live_profiles: vec![],
+                record_profiles: vec![],
+                current_selection: MediaSelection {
+                    live_profile_id: "1280x720@30".into(),
+                    live_bitrate_bps: 3_000_000,
+                    record_profile_id: "1280x720@60".into(),
+                    record_bitrate_bps: 8_000_000,
+                    lens_id: "0".into(),
+                    rotation_adjustment_degrees: 0,
+                    zoom_ratio_x100: 100,
+                    exposure_compensation: 0,
+                    antibanding_mode: AntibandingMode::Auto,
+                    mirror_horizontal: false,
+                    exposure_mode: ExposureMode::Auto,
+                    exposure_time_ns: 0,
+                    sensitivity_iso: 0,
+                    focus_mode: FocusMode::Auto,
+                    focus_distance_millidiopters: 0,
+                    isp_denoise_minimal: true,
+                },
+                local_selection_override: false,
+            }
+        }
+
+        let make_host_cfg = || LumaHostConfig {
+            iroh_relay_mode: IrohRelayMode::Disabled,
+            udp_relay_addr: "disabled".into(),
+            enable_mdns: false,
+            loopback_only: true,
+            ..Default::default()
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host1 = LumaHost::bind(make_host_cfg(), None)
+            .await
+            .expect("bind host1");
+        let mut ev_rx1 = host1.subscribe_events();
+        let auto = Arc::new(AutoApprove {
+            client: OnceLock::new(),
+        });
+        let client = LumaMobileClient::new_with_test_opts(
+            ClientConfig {
+                device_seed: String::new(),
+                storage_dir: tmp.path().display().to_string(),
+            },
+            MobileTestOptions {
+                ram_budget_bytes: 8 << 20,
+                ..MobileTestOptions::loopback()
+            },
+            Box::new(Proxy(Arc::clone(&auto))),
+        )
+        .expect("new client");
+        let _ = auto.client.set(Arc::clone(&client));
+
+        let c_start = Arc::clone(&client);
+        tokio::task::spawn_blocking(move || c_start.start(caps()))
+            .await
+            .unwrap()
+            .expect("start client");
+        let mob_addr = tokio::task::spawn_blocking({
+            let c = Arc::clone(&client);
+            move || c.endpoint_addr()
+        })
+        .await
+        .unwrap()
+        .expect("mob_addr");
+        let code = "582910473621";
+        client.seed_device_code_for_test(code);
+        host1.register_device_code_hint(code, mob_addr.clone());
+        let host1_csv: String = host1
+            .endpoint()
+            .addr()
+            .ip_addrs()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        client.add_lan_addr(host1.host_endpoint_id(), host1_csv);
+        host1
+            .bind_device_by_code(code, "", Some("Host1".into()), CancellationToken::new())
+            .await
+            .expect("bind host1");
+
+        let mut dev_id = String::new();
+        let d_conn1 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < d_conn1 {
+            if let Ok(Ok(NetHostEvent::DeviceConnected { device_id, .. })) =
+                tokio::time::timeout(Duration::from_millis(100), ev_rx1.recv()).await
+            {
+                dev_id = device_id;
+                break;
+            }
+        }
+        assert!(!dev_id.is_empty(), "expected DeviceConnected on host1");
+
+        let idr = [
+            0u8, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44,
+            0x01, 0xC1, 0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01,
+        ];
+        let pframe = [0u8, 0, 0, 1, 0x02, 0x01, 0xD0, 0x02];
+        let t0 = clock_mono_us();
+
+        // Start MODE_RECORD epoch=1, push 3 frames, then desktop unpairs WITHOUT client.end_track().
+        host1.advance_epoch("round1_before_unpair", 1, MODE_RECORD);
+        client
+            .begin_track(TrackBeginParams {
+                mode: MODE_RECORD,
+                epoch: 1,
+                width: 1280,
+                height: 720,
+                nominal_fps: 60,
+                bitrate_bps: 8_000_000,
+                rotation_90: 1,
+                mirror_h: false,
+            })
+            .expect("begin record epoch 1");
+        for i in 0..3u32 {
+            let nal: &[u8] = if i == 0 { &idr } else { &pframe };
+            client
+                .push_annexb_frame(nal, &[], t0 + i64::from(i + 1) * 16_666, i == 0)
+                .expect("push epoch 1 frame before unpair");
+        }
+
+        assert!(host1.unpair_peer(&dev_id));
+        let d_unpair = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < d_unpair && client.is_paired() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!client.is_paired());
+        let unpaired_tel = client.get_telemetry();
+        assert_eq!(unpaired_tel.ram_buffer_bytes, 0);
+        assert_eq!(unpaired_tel.bitrate_bps, 0);
+        assert_eq!(unpaired_tel.actual_fps_x10, 0);
+        assert_eq!(unpaired_tel.unacked_frames, 0);
+        host1.shutdown().await;
+
+        // Re-bind to fresh host2 starting at epoch=1 and archive all 5 frames with zero fence blocking.
+        let host2 = LumaHost::bind(make_host_cfg(), None)
+            .await
+            .expect("bind host2");
+        let mut ev_rx2 = host2.subscribe_events();
+        host2.register_device_code_hint(code, mob_addr);
+        let host2_csv: String = host2
+            .endpoint()
+            .addr()
+            .ip_addrs()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        client.add_lan_addr(host2.host_endpoint_id(), host2_csv);
+        host2
+            .bind_device_by_code(code, "", Some("Host2".into()), CancellationToken::new())
+            .await
+            .expect("re-bind to host2");
+
+        let mut dev_id2 = String::new();
+        let d_conn2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < d_conn2 {
+            if let Ok(Ok(NetHostEvent::DeviceConnected { device_id, .. })) =
+                tokio::time::timeout(Duration::from_millis(100), ev_rx2.recv()).await
+            {
+                dev_id2 = device_id;
+                break;
+            }
+        }
+        assert!(!dev_id2.is_empty(), "expected DeviceConnected on host2");
+
+        host2.advance_epoch("round1_after_rebind", 1, MODE_RECORD);
+        client
+            .begin_track(TrackBeginParams {
+                mode: MODE_RECORD,
+                epoch: 1,
+                width: 1280,
+                height: 720,
+                nominal_fps: 60,
+                bitrate_bps: 8_000_000,
+                rotation_90: 1,
+                mirror_h: false,
+            })
+            .expect("begin record epoch 1 after rebind");
+        let t1 = clock_mono_us();
+        for i in 0..5u32 {
+            let nal: &[u8] = if i == 0 { &idr } else { &pframe };
+            client
+                .push_annexb_frame(nal, &[], t1 + i64::from(i) * 16_666, i == 0)
+                .expect("push epoch 1 frame after rebind must not fail");
+        }
+        client.end_track().expect("end record track on host2");
+
+        let fill_dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut got_count = 0usize;
+        while tokio::time::Instant::now() < fill_dl {
+            got_count = host2.store().frame_count(&dev_id2);
+            if got_count == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            got_count, 5,
+            "expected all 5 epoch=1 frames archived cleanly on host2 after unpair+rebind"
+        );
+
+        tokio::task::spawn_blocking(move || client.disconnect())
+            .await
+            .unwrap();
+        host2.shutdown().await;
     }
 }

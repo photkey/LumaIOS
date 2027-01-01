@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Single unified LTP v2 QUIC ALPN and DNS-SD service name.
 pub const ALPN_LTP_V2: &[u8] = b"luma/v2";
-pub const LTP_PROTOCOL_VERSION: u16 = 7;
+pub const LTP_PROTOCOL_VERSION: u16 = 8;
 pub const LUMA_MDNS_SERVICE_NAME: &str = "luma1";
 
 /// Default desktop LAN UDP port and stateless `LUMAUDP2` relay port.
@@ -1240,8 +1240,14 @@ pub struct TelemetrySnapshot {
     pub actual_fps_x10: u16,
     pub bitrate_bps: u32,
     pub ram_buffer_bytes: u64,
+    pub disk_spill_bytes: u64,
     pub unacked_frames: u32,
+    pub dropped_live_frames: u32,
+    pub reconnect_count: u32,
     pub srtt_us: u64,
+    pub clock_offset_us: i64,
+    pub clock_best_rtt_us: u64,
+    pub clock_synced: bool,
     pub path_kind: LinkPathKind,
 }
 
@@ -1251,10 +1257,20 @@ pub struct PeerTelemetry {
     pub actual_fps_x10: u16,
     pub bitrate_bps: u32,
     pub network_kind: MobileNetworkKind,
+    pub active_path: LinkPathKind,
     pub battery_percent: u8,
     pub bluetooth_audio: bool,
     pub thermal_state: ThermalState,
     pub camera_health: CameraHealth,
+    pub srtt_us: u64,
+    pub clock_offset_us: i64,
+    pub clock_best_rtt_us: u64,
+    pub clock_synced: bool,
+    pub spool_ram_bytes: u64,
+    pub spool_disk_bytes: u64,
+    pub unacked_frames: u32,
+    pub dropped_live_frames: u32,
+    pub reconnect_count: u32,
 }
 
 #[cfg_attr(feature = "mobile", derive(uniffi::Record))]
@@ -2826,5 +2842,87 @@ mod ctrl_framing_tests {
         ];
         assert_eq!(select_default_record_profile_index(tie_profiles.clone()), Some(1));
         assert_eq!(select_default_live_profile_index(tie_profiles), Some(1));
+    }
+
+    #[test]
+    fn hvcc_to_annexb_handles_length_prefixes_and_rejects_malformed_bounds() {
+        let csd = [
+            0, 0, 0, 1, 0x40, 0x01, // VPS
+            0, 0, 0, 1, 0x42, 0x01, // SPS
+            0, 0, 0, 1, 0x44, 0x01, // PPS
+        ];
+        let idr = [0x26u8, 0x01, 0xAA, 0xBB];
+        let trail = [0x02u8, 0x11, 0x22];
+        let large_nal = vec![0x02u8; 300]; // > 255 bytes exercises multi-byte big-endian length
+
+        // 1-byte NALU length prefix (keyframe prepends CSD; non-keyframe omits CSD).
+        let mut hvcc1 = vec![idr.len() as u8];
+        hvcc1.extend_from_slice(&idr);
+        hvcc1.push(trail.len() as u8);
+        hvcc1.extend_from_slice(&trail);
+        let annexb1_kf = hvcc_to_annexb(&hvcc1, 1, &csd, true).expect("1-byte keyframe");
+        let mut expected1_kf = csd.to_vec();
+        expected1_kf.extend_from_slice(&[0, 0, 0, 1]);
+        expected1_kf.extend_from_slice(&idr);
+        expected1_kf.extend_from_slice(&[0, 0, 0, 1]);
+        expected1_kf.extend_from_slice(&trail);
+        assert_eq!(annexb1_kf, expected1_kf);
+        assert_eq!(
+            hvcc_to_annexb_bytes(&hvcc1, 1, &csd, true).unwrap().as_ref(),
+            expected1_kf.as_slice()
+        );
+        let annexb1_non_kf = hvcc_to_annexb(&hvcc1, 1, &csd, false).expect("1-byte non-keyframe");
+        assert_eq!(annexb1_non_kf, expected1_kf[csd.len()..]);
+
+        // 2-byte NALU length prefix (> 255B NAL + zero-length NAL entry skipped cleanly).
+        let mut hvcc2 = Vec::new();
+        hvcc2.extend_from_slice(&0u16.to_be_bytes());
+        hvcc2.extend_from_slice(&(large_nal.len() as u16).to_be_bytes());
+        hvcc2.extend_from_slice(&large_nal);
+        let annexb2 = hvcc_to_annexb(&hvcc2, 2, &csd, false).expect("2-byte length prefix");
+        assert_eq!(annexb2.len(), 4 + large_nal.len());
+        assert_eq!(&annexb2[..4], &[0, 0, 0, 1]);
+        assert_eq!(&annexb2[4..], large_nal.as_slice());
+
+        // 4-byte NALU length prefix with inline VPS/SPS/PPS must NOT duplicate CSD on keyframe.
+        let mut hvcc4 = Vec::new();
+        for nal in [
+            &[0x40u8, 0x01][..],
+            &[0x42u8, 0x01][..],
+            &[0x44u8, 0x01][..],
+            &idr[..],
+        ] {
+            hvcc4.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            hvcc4.extend_from_slice(nal);
+        }
+        let annexb4 = hvcc_to_annexb(&hvcc4, 4, &csd, true).expect("4-byte inline csd");
+        assert_eq!(annexb4.windows(csd.len()).filter(|w| *w == csd).count(), 1);
+        assert!(annexb4.ends_with(&[0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB]));
+
+        // Empty payload produces empty output for valid length sizes.
+        assert!(hvcc_to_annexb(&[], 4, &[], false).expect("empty").is_empty());
+
+        // Invalid `nal_len_size` values must fail cleanly.
+        for bad_size in [0u8, 5, u8::MAX] {
+            assert!(
+                hvcc_to_annexb(&hvcc1, bad_size, &[], false).is_err(),
+                "nal_len_size={bad_size} must fail"
+            );
+        }
+
+        // Malformed / out-of-bounds lengths and truncated length headers must fail cleanly.
+        for (payload, len_size) in [
+            (&[0xFF, 0x01, 0x02][..], 1u8),
+            (&[0x00][..], 2u8),
+            (&[0x01, 0x00, 0xAA, 0xBB][..], 2u8),
+            (&[0x00, 0x00][..], 4u8),
+            (&[0x00, 0x01, 0x00, 0x00, 0xAA][..], 4u8),
+            (&[0xFF, 0xFF, 0xFF, 0xFF, 0x01][..], 4u8),
+        ] {
+            assert!(
+                hvcc_to_annexb(payload, len_size, &[], false).is_err(),
+                "malformed len_size={len_size} payload={payload:?} must fail"
+            );
+        }
     }
 }

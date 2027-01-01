@@ -627,4 +627,304 @@ mod tests {
             tracks[0].duration
         );
     }
+
+    fn make_test_hevc_idr(tag: u8) -> Bytes {
+        let mut v = Vec::new();
+        v.extend_from_slice(&[
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+            0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09,
+        ]);
+        v.extend_from_slice(&[
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+            0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0x96, 0x56,
+            0x69, 0x24, 0xca, 0xe0,
+        ]);
+        v.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73, 0xc0, 0x20]);
+        v.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xaf, tag, 0x11, 0x22, 0x33]);
+        Bytes::from(v)
+    }
+
+    fn make_test_hevc_p(tag: u8) -> Bytes {
+        Bytes::from(vec![0, 0, 0, 1, 0x02, 0x01, tag, 0xaa, 0xbb, 0xcc, 0xdd])
+    }
+
+    fn find_top_level_boxes(data: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+        let mut boxes = Vec::new();
+        let mut off = 0usize;
+        while off + 8 <= data.len() {
+            let size32 =
+                u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+                    as usize;
+            let typ: [u8; 4] = [data[off + 4], data[off + 5], data[off + 6], data[off + 7]];
+            let size = if size32 == 1 && off + 16 <= data.len() {
+                u64::from_be_bytes(data[off + 8..off + 16].try_into().unwrap()) as usize
+            } else {
+                size32
+            };
+            if size < 8 || off + size > data.len() {
+                break;
+            }
+            boxes.push((typ, off, size));
+            off += size;
+        }
+        boxes
+    }
+
+    fn extract_tkhd_matrix(data: &[u8]) -> Option<[i32; 9]> {
+        for i in 0..data.len().saturating_sub(12) {
+            if &data[i + 4..i + 8] == b"tkhd" {
+                let box_size =
+                    u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+                let version = data[i + 8];
+                let matrix_rel = if version == 1 {
+                    8 + 4 + 32 + 16
+                } else if version == 0 {
+                    8 + 4 + 20 + 16
+                } else {
+                    continue;
+                };
+                if box_size == matrix_rel + 36 + 8 && i + box_size <= data.len() {
+                    let mut mat = [0i32; 9];
+                    for (k, slot) in mat.iter_mut().enumerate() {
+                        let off = i + matrix_rel + k * 4;
+                        *slot = i32::from_be_bytes([
+                            data[off],
+                            data[off + 1],
+                            data[off + 2],
+                            data[off + 3],
+                        ]);
+                    }
+                    return Some(mat);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn tkhd_matrix_covers_all_16_orientation_combinations_and_faststart_layout() {
+        // Independent 3x3 fixed-point row-vector matrix product: R(ui_rot) * H^mirror_h * V^mirror_v.
+        fn direct_tkhd_matrix(ui_rot_idx: u8, mirror_h: bool, mirror_v: bool) -> [i32; 9] {
+            let one: i64 = 0x0001_0000;
+            let rot: [[i64; 3]; 3] = match ui_rot_idx % 4 {
+                0 => [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                1 => [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
+                2 => [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
+                _ => [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+            };
+            let mh: [[i64; 3]; 3] = if mirror_h {
+                [[-1, 0, 0], [0, 1, 0], [0, 0, 1]]
+            } else {
+                [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+            };
+            let mv: [[i64; 3]; 3] = if mirror_v {
+                [[1, 0, 0], [0, -1, 0], [0, 0, 1]]
+            } else {
+                [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+            };
+            let mul = |a: [[i64; 3]; 3], b: [[i64; 3]; 3]| -> [[i64; 3]; 3] {
+                let mut out = [[0i64; 3]; 3];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+                    }
+                }
+                out
+            };
+            let m = mul(mul(rot, mh), mv);
+            [
+                (m[0][0] * one) as i32,
+                (m[0][1] * one) as i32,
+                (m[0][2] * 0x4000_0000) as i32,
+                (m[1][0] * one) as i32,
+                (m[1][1] * one) as i32,
+                (m[1][2] * 0x4000_0000) as i32,
+                (m[2][0] * one) as i32,
+                (m[2][1] * one) as i32,
+                (m[2][2] * 0x4000_0000) as i32,
+            ]
+        }
+
+        fn assert_orthogonal_fixed_point(mat: [i32; 9], mirror_h: bool, mirror_v: bool) {
+            const ONE: i32 = 0x0001_0000;
+            assert_eq!(mat[2], 0);
+            assert_eq!(mat[5], 0);
+            assert_eq!(mat[6], 0);
+            assert_eq!(mat[7], 0);
+            assert_eq!(mat[8], 0x4000_0000);
+            for &entry in &[mat[0], mat[1], mat[3], mat[4]] {
+                assert_eq!(entry % ONE, 0, "non-integer 16.16 fixed-point entry {entry:#x}");
+            }
+            let (a, b, c, d) = (mat[0] / ONE, mat[1] / ONE, mat[3] / ONE, mat[4] / ONE);
+            // M^T * M == I_2 and det(M) == (-1)^(mirror_h ^ mirror_v)
+            assert_eq!(a * a + c * c, 1);
+            assert_eq!(b * b + d * d, 1);
+            assert_eq!(a * b + c * d, 0);
+            let expected_det = if mirror_h ^ mirror_v { -1 } else { 1 };
+            assert_eq!(a * d - b * c, expected_det);
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let frames = [make_test_hevc_idr(1), make_test_hevc_p(2)];
+        let metas = [
+            ArchiveSampleMeta {
+                frame_id: 0,
+                flags: FLAG_KEYFRAME,
+                capture_utc_us: 0,
+            },
+            ArchiveSampleMeta {
+                frame_id: 1,
+                flags: 0,
+                capture_utc_us: 16_666,
+            },
+        ];
+        let no_cancel = AtomicBool::new(false);
+
+        for ui_rot in 0..4u8 {
+            for mirror_h in [false, true] {
+                for mirror_v in [false, true] {
+                    let (eff_rot, eff_mirror_h) = if mirror_v {
+                        ((ui_rot + 2) % 4, !mirror_h)
+                    } else {
+                        (ui_rot, mirror_h)
+                    };
+                    let rot_enum = Rotation90::try_from(eff_rot).expect("valid rotation");
+                    let spec = TrackSpec {
+                        width: 1920,
+                        height: 1080,
+                        nominal_fps: 60,
+                        rotation_90: rot_enum,
+                        mirror_h: eff_mirror_h,
+                        color_spec: crate::protocol::ColorSpec::default(),
+                    };
+                    let stem = format!("rot{ui_rot}_mh{mirror_h}_mv{mirror_v}");
+                    let tmp_path = dir.path().join(format!("{stem}.mp4.tmp"));
+                    let mp4_path = dir.path().join(format!("{stem}.mp4"));
+
+                    write_faststart_mp4_streaming_to_tmp(
+                        &tmp_path,
+                        &mp4_path,
+                        spec,
+                        &metas,
+                        |i, _| Ok(Some(frames[i].clone())),
+                        |_| {},
+                        &no_cancel,
+                    )
+                    .expect("write faststart mp4");
+                    commit_faststart_mp4_tmp(&tmp_path, &mp4_path).expect("commit mp4");
+                    assert!(!tmp_path.exists());
+
+                    let raw = std::fs::read(&mp4_path).expect("read mp4");
+                    let boxes = find_top_level_boxes(&raw);
+                    let moov_pos = boxes.iter().position(|(t, _, _)| t == b"moov").expect("moov");
+                    let mdat_pos = boxes.iter().position(|(t, _, _)| t == b"mdat").expect("mdat");
+                    assert!(moov_pos < mdat_pos, "Faststart requires moov before mdat");
+                    assert!(
+                        !boxes.iter().any(|(t, _, _)| t == b"uuid"),
+                        "standard Faststart MP4 must not emit legacy uuid box"
+                    );
+
+                    let tkhd_mat = extract_tkhd_matrix(&raw).expect("tkhd matrix");
+                    assert_eq!(tkhd_mat, orientation_matrix(rot_enum, eff_mirror_h));
+                    assert_eq!(
+                        tkhd_mat,
+                        direct_tkhd_matrix(ui_rot, mirror_h, mirror_v),
+                        "tkhd matrix mismatch for ui_rot={ui_rot}, mirror_h={mirror_h}, mirror_v={mirror_v}"
+                    );
+                    assert_orthogonal_fixed_point(tkhd_mat, mirror_h, mirror_v);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mid_export_cancellation_cleans_up_tmp_without_leaving_partial_mp4() {
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = TrackSpec {
+            width: 1920,
+            height: 1080,
+            nominal_fps: 60,
+            rotation_90: Rotation90::Deg0,
+            mirror_h: false,
+            color_spec: crate::protocol::ColorSpec::default(),
+        };
+        let frames = [
+            make_test_hevc_idr(1),
+            make_test_hevc_p(2),
+            make_test_hevc_p(3),
+            make_test_hevc_p(4),
+        ];
+        let metas: Vec<ArchiveSampleMeta> = (0..frames.len() as u32)
+            .map(|i| ArchiveSampleMeta {
+                frame_id: i,
+                flags: if i == 0 { FLAG_KEYFRAME } else { 0 },
+                capture_utc_us: i64::from(i) * 16_666,
+            })
+            .collect();
+
+        // 1. Mid-export abort: `.mp4.tmp` is created and written during sample loop, then
+        //    CancellationToken aborts before completion and atomically cleans up `.mp4.tmp`.
+        let mid_tmp = dir.path().join("mid_cancelled.mp4.tmp");
+        let mid_mp4 = dir.path().join("mid_cancelled.mp4");
+        let token = CancellationToken::new();
+        let cancel_flag = AtomicBool::new(false);
+        let mut saw_tmp_created = false;
+
+        let mid_err = write_faststart_mp4_streaming_to_tmp(
+            &mid_tmp,
+            &mid_mp4,
+            spec,
+            &metas,
+            |i, _| {
+                if i == 1 {
+                    assert!(
+                        mid_tmp.is_file(),
+                        ".mp4.tmp must already exist on disk mid-export before cancellation"
+                    );
+                    saw_tmp_created = true;
+                    token.cancel();
+                    cancel_flag.store(token.is_cancelled(), Ordering::Release);
+                }
+                Ok(Some(frames[i].clone()))
+            },
+            |_| {},
+            &cancel_flag,
+        )
+        .err()
+        .expect("mid-export cancel must return Err");
+        assert!(saw_tmp_created);
+        assert!(token.is_cancelled());
+        assert!(mid_err.contains("cancelled"), "unexpected error: {mid_err}");
+        assert!(
+            !mid_tmp.exists(),
+            "mid-export abort must atomically remove .mp4.tmp"
+        );
+        assert!(
+            !mid_mp4.exists(),
+            "mid-export abort must never leave a partial .mp4"
+        );
+
+        // 2. Pre-export already-cancelled token leaves neither `.mp4.tmp` nor `.mp4`.
+        let pre_tmp = dir.path().join("pre_cancelled.mp4.tmp");
+        let pre_mp4 = dir.path().join("pre_cancelled.mp4");
+        let pre_token = CancellationToken::new();
+        pre_token.cancel();
+        let pre_flag = AtomicBool::new(pre_token.is_cancelled());
+        assert!(
+            write_faststart_mp4_streaming_to_tmp(
+                &pre_tmp,
+                &pre_mp4,
+                spec,
+                &metas,
+                |i, _| Ok(Some(frames[i].clone())),
+                |_| {},
+                &pre_flag,
+            )
+            .is_err()
+        );
+        assert!(!pre_tmp.exists());
+        assert!(!pre_mp4.exists());
+    }
 }

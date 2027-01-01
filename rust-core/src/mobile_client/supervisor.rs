@@ -279,7 +279,7 @@ impl SessionShared {
             custom_transports.push(self.lan_transport.clone());
             custom_transports.push(self.udp_relay_transport.clone());
         }
-        #[cfg(any(test, feature = "test-utils"))]
+        #[cfg(any(test, feature = "host", feature = "test-utils"))]
         for ct in &self.test_opts.extra_custom_transports {
             custom_transports.push(Arc::clone(ct));
         }
@@ -294,6 +294,10 @@ impl SessionShared {
                 custom_transports,
                 path_selector: Some(self.path_selector.clone()),
                 clear_ip_transports: self.test_opts.clear_ip_transports,
+                #[cfg(feature = "host")]
+                mdns_proxy_port: None,
+                #[cfg(feature = "host")]
+                prefer_ipv6_loopback_internal: false,
             },
         )
         .await
@@ -413,10 +417,10 @@ impl SessionShared {
             }
         }
 
-        #[cfg(any(test, feature = "test-utils"))]
+        #[cfg(any(test, feature = "host", feature = "test-utils"))]
         if !self.test_opts.extra_custom_transports.is_empty() {
             merged.addrs.insert(TransportAddr::Custom(
-                crate::transport_iroh::encode_sim_addr(host_id),
+                crate::impairment::encode_sim_addr(host_id),
             ));
         }
 
@@ -1061,6 +1065,9 @@ fn activate_ltp_v2_session(
         }
 
         let conn_gen = shared.next_session_gen.fetch_add(1, Ordering::AcqRel);
+        if conn_gen > 1 {
+            shared.reconnect_count.fetch_add(1, Ordering::AcqRel);
+        }
         let shutdown = CancellationToken::new();
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ClientMsg>();
 

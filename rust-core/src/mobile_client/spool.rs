@@ -83,6 +83,7 @@ struct EpochSpool {
     entries: VecDeque<SpoolEntry>,
     ram_order: VecDeque<u32>,
     hot_tail_bytes: usize,
+    disk_spilled_bytes: u64,
     next_spill_id: u32,
     acked_contiguous: u32,
     next_backfill_id: u32,
@@ -121,6 +122,7 @@ impl EpochSpool {
             entries: VecDeque::with_capacity(1024),
             ram_order: VecDeque::with_capacity(1024),
             hot_tail_bytes: 0,
+            disk_spilled_bytes: 0,
             next_spill_id: 0,
             acked_contiguous: 0,
             next_backfill_id: 0,
@@ -153,6 +155,10 @@ impl EpochSpool {
             let Some(entry) = self.entries.pop_front() else {
                 break;
             };
+            if entry.disk_offset.is_some() {
+                let rec_bytes = (LTP_FRAME_HEADER_LEN + entry.payload_len as usize) as u64;
+                self.disk_spilled_bytes = self.disk_spilled_bytes.saturating_sub(rec_bytes);
+            }
             if let Some(evicted) = entry.ram {
                 self.hot_tail_bytes = self
                     .hot_tail_bytes
@@ -289,6 +295,7 @@ struct SpoolShared {
     under_pressure: AtomicBool,
     free_space_override: AtomicU64,
     cached_disk_free_bytes: AtomicU64,
+    disk_spilled_bytes: AtomicU64,
     shutdown: AtomicBool,
     inner: Mutex<HashMap<u32, EpochSpool>>,
     /// Serializes spool file creation (`begin_epoch`) and orphan cleanup (`cleanup_orphan_files`)
@@ -303,6 +310,14 @@ struct SpoolShared {
 }
 
 impl SpoolShared {
+    #[inline]
+    fn sync_disk_spilled_bytes_locked(&self, guard: &HashMap<u32, EpochSpool>) {
+        let total: u64 = guard
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.disk_spilled_bytes));
+        self.disk_spilled_bytes.store(total, Ordering::Release);
+    }
+
     #[inline]
     fn current_hot_budget(&self) -> usize {
         if self.under_pressure.load(Ordering::Acquire) {
@@ -404,11 +419,17 @@ impl SpoolShared {
             match write_res {
                 Ok(()) => {
                     for (fid, off) in offsets {
-                        if let Some(entry) = sp.entry_mut(fid) {
+                        if let Some(entry) = sp.entry_mut(fid)
+                            && entry.disk_offset.is_none()
+                        {
                             entry.disk_offset = Some(off);
+                            let rec_bytes =
+                                (LTP_FRAME_HEADER_LEN + entry.payload_len as usize) as u64;
+                            sp.disk_spilled_bytes = sp.disk_spilled_bytes.saturating_add(rec_bytes);
                         }
                     }
                     sp.evict_reclaimable_ram(evict_budget);
+                    self.sync_disk_spilled_bytes_locked(&guard);
                 }
                 Err(err) => {
                     if let Some(&(first_fid, _)) = offsets.first() {
@@ -504,6 +525,7 @@ impl MobileEpochSpool {
             under_pressure: AtomicBool::new(false),
             free_space_override: AtomicU64::new(u64::MAX),
             cached_disk_free_bytes: AtomicU64::new(init_free),
+            disk_spilled_bytes: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             inner: Mutex::new(HashMap::new()),
             fs_op_lock: Mutex::new(()),
@@ -605,10 +627,12 @@ impl MobileEpochSpool {
         let abandoned: Vec<EpochSpool> = {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             let stale_keys: Vec<u32> = guard.keys().copied().filter(|&ep| ep != epoch).collect();
-            stale_keys
+            let removed = stale_keys
                 .into_iter()
                 .filter_map(|k| guard.remove(&k))
-                .collect()
+                .collect();
+            self.shared.sync_disk_spilled_bytes_locked(&guard);
+            removed
         };
         drop(abandoned);
 
@@ -623,7 +647,9 @@ impl MobileEpochSpool {
                 .unwrap_or_else(|e| e.into_inner());
             let spool = EpochSpool::open(&self.shared.spool_dir, epoch)?;
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(epoch, spool)
+            let prev = guard.insert(epoch, spool);
+            self.shared.sync_disk_spilled_bytes_locked(&guard);
+            prev
         };
         drop(prev);
         Ok(true)
@@ -693,6 +719,7 @@ impl MobileEpochSpool {
                 }
             } else {
                 sp.trim_acked_prefix();
+                self.shared.sync_disk_spilled_bytes_locked(&guard);
             }
             let total_ram: usize = guard.values().map(|s| s.hot_tail_bytes).sum();
             (total_ram >= proactive_watermark, total_ram > budget)
@@ -758,8 +785,11 @@ impl MobileEpochSpool {
                 sp.next_spill_id = sp.acked_contiguous;
             }
             if complete {
-                guard.remove(&epoch)
+                let removed = guard.remove(&epoch);
+                self.shared.sync_disk_spilled_bytes_locked(&guard);
+                removed
             } else {
+                self.shared.sync_disk_spilled_bytes_locked(&guard);
                 None
             }
         };
@@ -771,12 +801,12 @@ impl MobileEpochSpool {
     }
 
     pub fn abandon_epoch(&self, epoch: u32) -> bool {
-        let removed = self
-            .shared
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&epoch);
+        let removed = {
+            let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = guard.remove(&epoch);
+            self.shared.sync_disk_spilled_bytes_locked(&guard);
+            removed
+        };
         let existed = removed.is_some();
         drop(removed);
         existed
@@ -785,7 +815,9 @@ impl MobileEpochSpool {
     pub(crate) fn detach_all(&self) -> DetachedSpools {
         let removed: Vec<EpochSpool> = {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain().map(|(_, v)| v).collect()
+            let out = guard.drain().map(|(_, v)| v).collect();
+            self.shared.sync_disk_spilled_bytes_locked(&guard);
+            out
         };
         DetachedSpools(removed)
     }
@@ -965,6 +997,12 @@ impl MobileEpochSpool {
     pub fn hot_ram_bytes(&self) -> u64 {
         let guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.values().map(|s| s.hot_tail_bytes as u64).sum()
+    }
+
+    /// O(1) lock-free atomic count of bytes currently spilled to disk across active epochs.
+    #[inline]
+    pub fn disk_spilled_bytes(&self) -> u64 {
+        self.shared.disk_spilled_bytes.load(Ordering::Acquire)
     }
 
     pub fn summaries(&self) -> Vec<EpochSpoolSummary> {
@@ -1199,6 +1237,11 @@ mod tests {
         }
         // Hot tail capped at 2 MiB while all 32 frames (~4 MiB) remain readable (hot tail + disk).
         assert!(spool.hot_ram_bytes() <= 2 << 20);
+        assert!(
+            spool.disk_spilled_bytes() >= (2 << 20),
+            "expected >= 2 MiB disk_spilled_bytes after spilling 4 MiB with 2 MiB RAM budget, got {}",
+            spool.disk_spilled_bytes()
+        );
         assert_eq!(spool.unacked_frames(), 32);
 
         // Halve budget under memory pressure: reclaimable RAM evicts synchronously, while
@@ -1214,19 +1257,28 @@ mod tests {
             spool.hot_ram_bytes()
         );
 
-        // Frame 0 evicted from hot tail -> read from epoch_7.bin seamlessly.
-        let f0 = spool.read_frame(7, 0).expect("read 0").expect("present");
-        assert_eq!(f0.annexb.len(), 128 * 1024);
-        assert_eq!(f0.annexb[0], 0);
+        // Partial watermark trim reduces disk_spilled_bytes accurately.
+        let disk_before_trim = spool.disk_spilled_bytes();
+        assert!(!spool.update_watermark(7, 8, false));
+        assert!(
+            spool.disk_spilled_bytes() < disk_before_trim,
+            "trimming acked spilled prefix must reduce disk_spilled_bytes"
+        );
+
+        // Frame 8 evicted from hot tail -> read from epoch_7.bin seamlessly.
+        let f8 = spool.read_frame(7, 8).expect("read 8").expect("present");
+        assert_eq!(f8.annexb.len(), 128 * 1024);
+        assert_eq!(f8.annexb[0], 8);
 
         // Frame 31 hits hot tail.
         let f31 = spool.read_frame(7, 31).expect("read 31").expect("present");
         assert_eq!(f31.annexb[0], 31);
 
-        // Watermark complete deletes epoch_7.bin.
+        // Watermark complete deletes epoch_7.bin and resets disk_spilled_bytes to 0.
         assert!(spool.update_watermark(7, 32, true));
         assert!(!spool.spool_file_exists(7));
         assert_eq!(spool.unacked_frames(), 0);
+        assert_eq!(spool.disk_spilled_bytes(), 0);
     }
 
     #[test]

@@ -1,17 +1,15 @@
 use std::cell::UnsafeCell;
-#[cfg(any(test, feature = "test-utils"))]
-use std::collections::HashMap;
+#[cfg(any(test, feature = "host", feature = "test-utils"))]
+use std::collections::VecDeque;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-#[cfg(any(test, feature = "test-utils"))]
-use std::time::Instant;
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(any(test, feature = "host", feature = "test-utils"))]
 use bytes::Bytes;
 use iroh::endpoint::transports::{
     AddrKind, CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
@@ -21,16 +19,14 @@ use iroh::{EndpointId, SecretKey};
 use iroh_base::{CustomAddr, Signature};
 use n0_watcher::Watchable;
 use tokio::sync::Notify;
-#[cfg(any(test, feature = "test-utils"))]
-use tokio::sync::mpsc;
 
 use crate::clock::clock_mono_us;
+#[cfg(any(test, feature = "host", feature = "test-utils"))]
+use crate::impairment::{ImpairmentController, ImpairmentDirection, PacketAction};
 use crate::protocol::LumaRoutingMode;
 
 pub const LUMALAN0_TRANSPORT_ID: u64 = 0x4C55_4D41_4C41_4E30;
 pub const LUMAUDP2_TRANSPORT_ID: u64 = 0x4C55_4D41_5544_5032;
-#[cfg(any(test, feature = "test-utils"))]
-pub const SIM_TRANSPORT_ID: u64 = 0x4C55_4D41_5349_4D30;
 
 pub const LUMAUDP2_MAGIC: u8 = 0x4C;
 pub const LUMAUDP2_MSG_REG_REQ: u8 = 0x01;
@@ -1108,6 +1104,14 @@ impl std::fmt::Debug for WakeKnockHandler {
     }
 }
 
+#[cfg(any(test, feature = "host", feature = "test-utils"))]
+#[derive(Debug)]
+struct DelayedUdpRelayPacket {
+    from_relay: SocketAddr,
+    src_short_id: u64,
+    payload: Bytes,
+}
+
 #[derive(Debug)]
 struct UdpRelayInner {
     secret_key: SecretKey,
@@ -1129,6 +1133,10 @@ struct UdpRelayInner {
     connected_epoch: AtomicU64,
     reg_ack_notify: Arc<Notify>,
     wake_knock_handler: Mutex<Option<WakeKnockHandler>>,
+    #[cfg(any(test, feature = "host", feature = "test-utils"))]
+    impairment: Option<Arc<ImpairmentController>>,
+    #[cfg(any(test, feature = "host", feature = "test-utils"))]
+    delayed_rx: Mutex<VecDeque<DelayedUdpRelayPacket>>,
     loopback_only: bool,
 }
 
@@ -1373,6 +1381,36 @@ impl LumaUdpRelayTransport {
         relay_token: String,
         loopback_only: bool,
     ) -> Self {
+        Self::new_inner(
+            secret_key,
+            relay_addr,
+            relay_token,
+            loopback_only,
+            #[cfg(any(test, feature = "host", feature = "test-utils"))]
+            None,
+        )
+    }
+
+    #[cfg(any(test, feature = "host", feature = "test-utils"))]
+    #[must_use]
+    pub fn with_impairment(
+        secret_key: SecretKey,
+        relay_addr: Option<SocketAddr>,
+        relay_token: String,
+        loopback_only: bool,
+        impairment: Option<Arc<ImpairmentController>>,
+    ) -> Self {
+        Self::new_inner(secret_key, relay_addr, relay_token, loopback_only, impairment)
+    }
+
+    fn new_inner(
+        secret_key: SecretKey,
+        relay_addr: Option<SocketAddr>,
+        relay_token: String,
+        loopback_only: bool,
+        #[cfg(any(test, feature = "host", feature = "test-utils"))]
+        impairment: Option<Arc<ImpairmentController>>,
+    ) -> Self {
         let relay_addr = relay_addr.map(canonical_socket_addr);
         if let Some(sa) = relay_addr
             && relay_token.trim().is_empty()
@@ -1405,9 +1443,41 @@ impl LumaUdpRelayTransport {
                 connected_epoch: AtomicU64::new(0),
                 reg_ack_notify: Arc::new(Notify::new()),
                 wake_knock_handler: Mutex::new(None),
+                #[cfg(any(test, feature = "host", feature = "test-utils"))]
+                impairment,
+                #[cfg(any(test, feature = "host", feature = "test-utils"))]
+                delayed_rx: Mutex::new(VecDeque::new()),
                 loopback_only,
             }),
         }
+    }
+
+    /// Swaps the local ephemeral UDP socket to a fresh OS port without tearing down any QUIC
+    /// connection, naturally provoking `0x04 Rebind` + `0x09 RegChallenge` self-healing on the
+    /// next outbound `0x03 FwdData` packet.
+    pub fn rebind_ephemeral_socket(&self) -> io::Result<SocketAddr> {
+        let _rebind_guard = self
+            .inner
+            .rebind_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = self
+            .inner
+            .rt_handle
+            .get()
+            .ok_or_else(|| io::Error::other("LUMAUDP2 transport is not bound yet"))?;
+        let desired = self.inner.cellular_bind_target.load(Ordering::Acquire);
+        let (new_sock, new_local_sa, is_v6) = bind_nonblocking_udp(rt, self.inner.loopback_only, 0)?;
+        if desired > 0 {
+            apply_cellular_bind_socket(&new_sock, is_v6, desired);
+        }
+        *self
+            .inner
+            .socket
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((new_sock, is_v6, desired));
+        self.inner.recv_waker.wake();
+        Ok(canonical_socket_addr(new_local_sa))
     }
 
     pub fn set_relay_config(&self, relay_addr: Option<SocketAddr>, relay_token: String) {
@@ -1547,6 +1617,14 @@ impl LumaUdpRelayTransport {
     /// Sends a 74-byte authenticated Wake-on-Relay knock through `LUMAUDP2` (`0x03 FwdData`)
     /// to wake an offline paired mobile peer without initiating an outbound QUIC connection.
     pub fn send_wake_knock(&self, target_peer: &EndpointId) -> bool {
+        #[cfg(any(test, feature = "host", feature = "test-utils"))]
+        if let Some(ref imp) = self.inner.impairment {
+            let dst_short = peer_short_id(target_peer);
+            if imp.is_udp_relay_blocked(dst_short) {
+                imp.record_blocked_drop(dst_short, ImpairmentDirection::DownlinkTx);
+                return false;
+            }
+        }
         let Some(relay_sa) = *self
             .inner
             .relay_addr
@@ -1736,6 +1814,35 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
         let max_attempts = bufs.len().saturating_mul(4).max(16);
         let mut attempts = 0usize;
         let mut count = 0usize;
+
+        #[cfg(any(test, feature = "host", feature = "test-utils"))]
+        if self.inner.impairment.is_some() {
+            let mut q = self
+                .inner
+                .delayed_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while count < bufs.len() {
+                let Some(pkt) = q.pop_front() else {
+                    break;
+                };
+                if pkt.payload.len() <= bufs[count].len() {
+                    bufs[count][..pkt.payload.len()].copy_from_slice(&pkt.payload);
+                    metas[count] = noq_udp::RecvMeta::default();
+                    metas[count].len = pkt.payload.len();
+                    metas[count].stride = pkt.payload.len();
+                    recv_infos[count] = RecvInfo::new(
+                        encode_lumaudp2_addr(pkt.from_relay, pkt.src_short_id),
+                        local_custom.clone(),
+                    );
+                    count += 1;
+                }
+            }
+            if count == bufs.len() {
+                return Poll::Ready(Ok(count));
+            }
+        }
+
         while count < bufs.len() && attempts < max_attempts {
             attempts += 1;
             match sock.try_recv_from(&mut self.scratch) {
@@ -1828,6 +1935,47 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                                     }
                                     continue;
                                 }
+                                #[cfg(any(test, feature = "host", feature = "test-utils"))]
+                                if let Some(ref imp) = self.inner.impairment {
+                                    if imp.is_udp_relay_blocked(src_short_id) {
+                                        imp.record_blocked_drop(
+                                            src_short_id,
+                                            ImpairmentDirection::UplinkRx,
+                                        );
+                                        continue;
+                                    }
+                                    match imp.decide_packet(
+                                        src_short_id,
+                                        ImpairmentDirection::UplinkRx,
+                                        payload.len(),
+                                    ) {
+                                        PacketAction::PassNow => {}
+                                        PacketAction::Drop => continue,
+                                        PacketAction::Delay(deliver_at) => {
+                                            let inner_c = Arc::clone(&self.inner);
+                                            let delayed = DelayedUdpRelayPacket {
+                                                from_relay: from_sa,
+                                                src_short_id,
+                                                payload: Bytes::copy_from_slice(payload),
+                                            };
+                                            imp.enqueue_callback(
+                                                src_short_id,
+                                                ImpairmentDirection::UplinkRx,
+                                                deliver_at,
+                                                payload.len(),
+                                                move || {
+                                                    inner_c
+                                                        .delayed_rx
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .push_back(delayed);
+                                                    inner_c.recv_waker.wake();
+                                                },
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if payload.len() <= bufs[count].len() {
                                     bufs[count][..payload.len()].copy_from_slice(payload);
                                     metas[count] = noq_udp::RecvMeta::default();
@@ -1846,6 +1994,33 @@ impl CustomEndpoint for LumaUdpRelayEndpoint {
                 }
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    #[cfg(any(test, feature = "host", feature = "test-utils"))]
+                    if self.inner.impairment.is_some() && count < bufs.len() {
+                        // Re-register recv_waker before re-checking delayed_rx to eliminate
+                        // any race with a timer-wheel delivery during the socket drain loop.
+                        self.inner.recv_waker.register(cx.waker());
+                        let mut q = self
+                            .inner
+                            .delayed_rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        while count < bufs.len() {
+                            let Some(pkt) = q.pop_front() else {
+                                break;
+                            };
+                            if pkt.payload.len() <= bufs[count].len() {
+                                bufs[count][..pkt.payload.len()].copy_from_slice(&pkt.payload);
+                                metas[count] = noq_udp::RecvMeta::default();
+                                metas[count].len = pkt.payload.len();
+                                metas[count].stride = pkt.payload.len();
+                                recv_infos[count] = RecvInfo::new(
+                                    encode_lumaudp2_addr(pkt.from_relay, pkt.src_short_id),
+                                    local_custom.clone(),
+                                );
+                                count += 1;
+                            }
+                        }
+                    }
                     if count > 0 {
                         return Poll::Ready(Ok(count));
                     }
@@ -1914,6 +2089,15 @@ impl LumaUdpRelaySender {
         };
         let relay_sa = send_target_addr(is_v6, canonical_relay);
         let seg_size = segment_size.unwrap_or(contents.len()).max(1);
+        #[cfg(any(test, feature = "host", feature = "test-utils"))]
+        if let Some(ref imp) = self.inner.impairment
+            && imp.is_udp_relay_blocked(dst_short_id)
+        {
+            for _ in contents.chunks(seg_size) {
+                imp.record_blocked_drop(dst_short_id, ImpairmentDirection::DownlinkTx);
+            }
+            return Poll::Ready(Ok(()));
+        }
         let mut stack_pkt = [0u8; 1536];
         let mut heap_pkt: Vec<u8> = Vec::new();
         let short_id_le = dst_short_id.to_le_bytes();
@@ -1922,6 +2106,20 @@ impl LumaUdpRelaySender {
             contents.chunks(seg_size),
             |chunk| {
                 let pkt_len = LUMAUDP2_FWD_HDR_LEN + chunk.len();
+                #[cfg(any(test, feature = "host", feature = "test-utils"))]
+                let delayed_deadline = if let Some(ref imp) = self.inner.impairment {
+                    match imp.decide_packet(
+                        dst_short_id,
+                        ImpairmentDirection::DownlinkTx,
+                        pkt_len,
+                    ) {
+                        PacketAction::PassNow => None,
+                        PacketAction::Drop => return Ok(pkt_len),
+                        PacketAction::Delay(when) => Some((imp, when)),
+                    }
+                } else {
+                    None
+                };
                 let wire: &[u8] = if pkt_len <= stack_pkt.len() {
                     stack_pkt[0] = LUMAUDP2_MAGIC;
                     stack_pkt[1] = LUMAUDP2_MSG_FWD_DATA;
@@ -1937,6 +2135,18 @@ impl LumaUdpRelaySender {
                     heap_pkt.extend_from_slice(chunk);
                     &heap_pkt
                 };
+                #[cfg(any(test, feature = "host", feature = "test-utils"))]
+                if let Some((imp, deliver_at)) = delayed_deadline {
+                    imp.enqueue_udp_send(
+                        dst_short_id,
+                        ImpairmentDirection::DownlinkTx,
+                        deliver_at,
+                        Arc::clone(&sock),
+                        relay_sa,
+                        Bytes::copy_from_slice(wire),
+                    );
+                    return Ok(pkt_len);
+                }
                 sock.try_send_to(wire, relay_sa)
             },
             |cx| sock.poll_send_ready(cx),
@@ -1981,10 +2191,11 @@ enum PathTier {
 /// Stateless biased-RTT + 5ms hysteresis `PathSelector` implementing LTP v2 path policy:
 /// - `Ip` / `LUMALAN0` / `SIM_TRANSPORT_ID`: Primary (`+0ms` bias), suppressed under `ForceRelay`
 /// - `LUMAUDP2`: Primary (`+15ms` bias)
-/// - `Relay` (`:3340`): Backup (used only when no Primary path is available)
+/// - `Relay` (`:3340`): Backup (used only when no Primary path is available; suppressed when severed)
 #[derive(Debug, Clone)]
 pub struct LumaPathSelector {
     routing_mode: Arc<AtomicU8>,
+    iroh_relay_severed: Arc<AtomicBool>,
 }
 
 impl Default for LumaPathSelector {
@@ -1998,6 +2209,7 @@ impl LumaPathSelector {
     pub fn new(mode: LumaRoutingMode) -> Self {
         Self {
             routing_mode: Arc::new(AtomicU8::new(Self::encode_mode(mode))),
+            iroh_relay_severed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2025,11 +2237,26 @@ impl LumaPathSelector {
         }
     }
 
-    fn classify_kind(kind: AddrKind, force_relay: bool) -> Option<(PathTier, i128)> {
+    #[inline]
+    pub fn set_iroh_relay_severed(&self, severed: bool) {
+        self.iroh_relay_severed.store(severed, Ordering::Release);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_iroh_relay_severed(&self) -> bool {
+        self.iroh_relay_severed.load(Ordering::Acquire)
+    }
+
+    fn classify_kind(
+        kind: AddrKind,
+        force_relay: bool,
+        iroh_relay_severed: bool,
+    ) -> Option<(PathTier, i128)> {
         match kind {
             AddrKind::IpV4 | AddrKind::IpV6 => (!force_relay).then_some((PathTier::Primary, 0)),
-            #[cfg(any(test, feature = "test-utils"))]
-            AddrKind::Custom(id) if id == SIM_TRANSPORT_ID => {
+            #[cfg(any(test, feature = "host", feature = "test-utils"))]
+            AddrKind::Custom(id) if id == crate::impairment::SIM_TRANSPORT_ID => {
                 (!force_relay).then_some((PathTier::Primary, 0))
             }
             AddrKind::Custom(id) if id == LUMALAN0_TRANSPORT_ID => {
@@ -2039,26 +2266,40 @@ impl LumaPathSelector {
                 Some((PathTier::Primary, UDP_RELAY_BIAS_NS))
             }
             AddrKind::Custom(_) => (!force_relay).then_some((PathTier::Primary, 0)),
-            AddrKind::Relay => Some((PathTier::Backup, 0)),
+            AddrKind::Relay => (!iroh_relay_severed).then_some((PathTier::Backup, 0)),
         }
     }
 
-    fn sort_key_kind(kind: AddrKind, rtt: Duration, force_relay: bool) -> Option<(PathTier, i128)> {
-        let (tier, bias_ns) = Self::classify_kind(kind, force_relay)?;
+    fn sort_key_kind(
+        kind: AddrKind,
+        rtt: Duration,
+        force_relay: bool,
+        iroh_relay_severed: bool,
+    ) -> Option<(PathTier, i128)> {
+        let (tier, bias_ns) = Self::classify_kind(kind, force_relay, iroh_relay_severed)?;
         let biased = (rtt.as_nanos() as i128).saturating_add(bias_ns);
         Some((tier, biased))
     }
 
+    #[cfg(test)]
     pub(crate) fn select_candidate<T>(
         candidates: impl IntoIterator<Item = (T, bool, AddrKind, Duration)>,
         routing_mode: LumaRoutingMode,
+    ) -> Option<T> {
+        Self::select_candidate_with_policy(candidates, routing_mode, false)
+    }
+
+    pub(crate) fn select_candidate_with_policy<T>(
+        candidates: impl IntoIterator<Item = (T, bool, AddrKind, Duration)>,
+        routing_mode: LumaRoutingMode,
+        iroh_relay_severed: bool,
     ) -> Option<T> {
         let force_relay = routing_mode == LumaRoutingMode::ForceRelay;
         let mut best: Option<(T, (PathTier, i128))> = None;
         let mut current_key: Option<(PathTier, i128)> = None;
 
         for (item, is_current, kind, rtt) in candidates {
-            let Some(key) = Self::sort_key_kind(kind, rtt, force_relay) else {
+            let Some(key) = Self::sort_key_kind(kind, rtt, force_relay, iroh_relay_severed) else {
                 continue;
             };
             if is_current && current_key.is_none_or(|c| key < c) {
@@ -2086,7 +2327,7 @@ impl PathSelector for LumaPathSelector {
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
         let mut selection = PathSelection::none();
         let current = ctx.current();
-        let picked = Self::select_candidate(
+        let picked = Self::select_candidate_with_policy(
             ctx.paths().filter_map(|psd| {
                 let (is_current, kind, rtt) = {
                     let np = psd.network_path();
@@ -2096,330 +2337,12 @@ impl PathSelector for LumaPathSelector {
                 Some((psd, is_current, kind, rtt))
             }),
             self.routing_mode(),
+            self.is_iroh_relay_severed(),
         );
         if let Some(best_psd) = picked {
             selection.set(&best_psd);
         }
         selection
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SimImpairedTransport (in-process packet-loss, bandwidth & RTT simulator)
-// ---------------------------------------------------------------------------
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone)]
-pub struct SimImpairmentConfig {
-    pub drop_rate: f64,
-    pub bandwidth_bps: u64,
-    pub one_way_delay: Duration,
-    pub jitter: Duration,
-    pub max_queue_delay: Duration,
-    pub enabled: bool,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl Default for SimImpairmentConfig {
-    fn default() -> Self {
-        Self {
-            drop_rate: 0.0,
-            bandwidth_bps: 0,
-            one_way_delay: Duration::ZERO,
-            jitter: Duration::ZERO,
-            max_queue_delay: Duration::from_millis(400),
-            enabled: true,
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug)]
-struct SimPacket {
-    from: CustomAddr,
-    data: Bytes,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug)]
-struct SimLinkState {
-    config: SimImpairmentConfig,
-    prng: u64,
-    pacer_cursor: Instant,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl SimLinkState {
-    fn next_rand_f64(&mut self) -> f64 {
-        let mut x = self.prng;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.prng = x.max(1);
-        (x as f64) / (u64::MAX as f64)
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone)]
-struct SimEndpointEntry {
-    tx: mpsc::UnboundedSender<SimPacket>,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone)]
-pub struct SimImpairedNetwork {
-    peers: Arc<Mutex<HashMap<EndpointId, SimEndpointEntry>>>,
-    impairment: Arc<Mutex<SimLinkState>>,
-    rt: tokio::runtime::Handle,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl SimImpairedNetwork {
-    pub fn new(config: SimImpairmentConfig) -> Self {
-        Self {
-            peers: Arc::new(Mutex::new(HashMap::new())),
-            impairment: Arc::new(Mutex::new(SimLinkState {
-                config,
-                prng: 0x9E37_79B9_7F4A_7C15,
-                pacer_cursor: Instant::now(),
-            })),
-            rt: tokio::runtime::Handle::current(),
-        }
-    }
-
-    pub fn set_impairment(&self, config: SimImpairmentConfig) {
-        let mut st = self.impairment.lock().unwrap_or_else(|e| e.into_inner());
-        st.config = config;
-        st.pacer_cursor = Instant::now();
-    }
-
-    pub fn create_transport(&self, id: EndpointId) -> Arc<SimImpairedTransport> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, SimEndpointEntry { tx });
-        Arc::new(SimImpairedTransport {
-            id,
-            local_addrs: Watchable::new(vec![encode_sim_addr(id)]),
-            rx: Arc::new(Mutex::new(Some(rx))),
-            network: self.clone(),
-        })
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[must_use]
-pub fn encode_sim_addr(id: EndpointId) -> CustomAddr {
-    CustomAddr::from_parts(SIM_TRANSPORT_ID, &id.as_bytes()[..26])
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug)]
-pub struct SimImpairedTransport {
-    id: EndpointId,
-    local_addrs: Watchable<Vec<CustomAddr>>,
-    rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<SimPacket>>>>,
-    network: SimImpairedNetwork,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl CustomTransport for SimImpairedTransport {
-    fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
-        let rx = self
-            .rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or_else(|| io::Error::other("SimImpairedTransport bound twice"))?;
-        Ok(Box::new(SimImpairedEndpoint {
-            id: self.id,
-            local_addrs: self.local_addrs.clone(),
-            rx,
-            network: self.network.clone(),
-        }))
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug)]
-struct SimImpairedEndpoint {
-    id: EndpointId,
-    local_addrs: Watchable<Vec<CustomAddr>>,
-    rx: mpsc::UnboundedReceiver<SimPacket>,
-    network: SimImpairedNetwork,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl CustomEndpoint for SimImpairedEndpoint {
-    fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
-        self.local_addrs.watch()
-    }
-
-    fn create_sender(&self) -> Arc<dyn CustomSender> {
-        Arc::new(SimImpairedSender {
-            id: self.id,
-            network: self.network.clone(),
-        })
-    }
-
-    fn max_transmit_segments(&self) -> NonZeroUsize {
-        NonZeroUsize::MIN
-    }
-
-    fn poll_recv(
-        &mut self,
-        cx: &mut Context,
-        bufs: &mut [IoSliceMut<'_>],
-        metas: &mut [noq_udp::RecvMeta],
-        recv_infos: &mut [RecvInfo],
-    ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let max_attempts = bufs.len().saturating_mul(4).max(16);
-        let mut attempts = 0usize;
-        let mut count = 0usize;
-        while count < bufs.len() && attempts < max_attempts {
-            attempts += 1;
-            match self.rx.poll_recv(cx) {
-                Poll::Pending => {
-                    return if count > 0 {
-                        Poll::Ready(Ok(count))
-                    } else {
-                        Poll::Pending
-                    };
-                }
-                Poll::Ready(None) => {
-                    return if count > 0 {
-                        Poll::Ready(Ok(count))
-                    } else {
-                        Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "sim channel closed",
-                        )))
-                    };
-                }
-                Poll::Ready(Some(pkt)) => {
-                    if pkt.data.len() <= bufs[count].len() {
-                        bufs[count][..pkt.data.len()].copy_from_slice(&pkt.data);
-                        metas[count] = noq_udp::RecvMeta::default();
-                        metas[count].len = pkt.data.len();
-                        metas[count].stride = pkt.data.len();
-                        recv_infos[count] = RecvInfo::new(pkt.from, Some(encode_sim_addr(self.id)));
-                        count += 1;
-                    }
-                }
-            }
-        }
-        if count > 0 {
-            Poll::Ready(Ok(count))
-        } else {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug)]
-struct SimImpairedSender {
-    id: EndpointId,
-    network: SimImpairedNetwork,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl CustomSender for SimImpairedSender {
-    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        addr.id() == SIM_TRANSPORT_ID && addr.data().len() == 26
-    }
-
-    fn poll_send(
-        &self,
-        _cx: &mut Context,
-        dst: &CustomAddr,
-        _src: Option<&CustomAddr>,
-        transmit: &Transmit<'_>,
-    ) -> Poll<io::Result<()>> {
-        if !self.is_valid_send_addr(dst) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid sim addr",
-            )));
-        }
-        let target_tx = {
-            let peers = self.network.peers.lock().unwrap_or_else(|e| e.into_inner());
-            peers
-                .iter()
-                .find(|(eid, _)| eid.as_bytes()[..26] == *dst.data())
-                .map(|(_, entry)| entry.tx.clone())
-        };
-        let Some(tx) = target_tx else {
-            return Poll::Ready(Ok(()));
-        };
-        let seg_size = transmit
-            .segment_size
-            .unwrap_or(transmit.contents.len())
-            .max(1);
-        let from_addr = encode_sim_addr(self.id);
-        let now = Instant::now();
-
-        for chunk in transmit.contents.chunks(seg_size) {
-            let deliver_at = {
-                let mut st = self
-                    .network
-                    .impairment
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if !st.config.enabled {
-                    None
-                } else {
-                    if st.config.drop_rate > 0.0 && st.next_rand_f64() < st.config.drop_rate {
-                        continue;
-                    }
-                    let ser_delay = if st.config.bandwidth_bps > 0 {
-                        let bits = (chunk.len() as f64) * 8.0;
-                        Duration::from_secs_f64(bits / (st.config.bandwidth_bps as f64))
-                    } else {
-                        Duration::ZERO
-                    };
-                    let start = st.pacer_cursor.max(now);
-                    let finish = start + ser_delay;
-                    if st.config.max_queue_delay > Duration::ZERO
-                        && finish.saturating_duration_since(now) > st.config.max_queue_delay
-                    {
-                        // Tail drop when simulated bottleneck buffer overflows.
-                        continue;
-                    }
-                    st.pacer_cursor = finish;
-                    let jitter_extra = if !st.config.jitter.is_zero() {
-                        Duration::from_secs_f64(
-                            st.config.jitter.as_secs_f64() * st.next_rand_f64(),
-                        )
-                    } else {
-                        Duration::ZERO
-                    };
-                    let deliver = finish + st.config.one_way_delay + jitter_extra;
-                    (deliver > now).then_some(deliver)
-                }
-            };
-
-            let pkt = SimPacket {
-                from: from_addr.clone(),
-                data: Bytes::copy_from_slice(chunk),
-            };
-            if let Some(when) = deliver_at {
-                let tx_clone = tx.clone();
-                self.network.rt.spawn(async move {
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(when)).await;
-                    let _ = tx_clone.send(pkt);
-                });
-            } else {
-                let _ = tx.send(pkt);
-            }
-        }
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -2722,7 +2645,8 @@ fn std_to_sockaddr_storage(addr: SocketAddr, out: &mut libc::sockaddr_storage) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::collections::HashMap;
+    use std::time::Instant;
 
     #[test]
     fn path_selector_bias_hysteresis_backup_and_force_relay() {
@@ -3953,5 +3877,229 @@ mod tests {
         assert_eq!(metas[0].len, expected_payload.len());
         assert_eq!(&storage[..metas[0].len], expected_payload.as_slice());
         relay_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lumaudp2_rebind_ephemeral_socket_triggers_rebind_and_challenge_self_heal() {
+        const TEST_TOK: &str = "rebind-ephemeral-token";
+        const COOKIE: u64 = 0xDEAD_BEEF_1234_5678;
+        let mock_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_sa = mock_relay.local_addr().unwrap();
+
+        let sk = SecretKey::from_bytes(&[0x44u8; 32]);
+        let tr = LumaUdpRelayTransport::new(sk, Some(relay_sa), TEST_TOK.into(), true);
+        let mut ep = tr.bind().expect("bind");
+        let sender = LumaUdpRelaySender {
+            inner: Arc::clone(&tr.inner),
+        };
+
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            // 1. Initial RegReq -> RegAck on original port.
+            let (n, orig_peer) = mock_relay.recv_from(&mut buf).await.unwrap();
+            let req1 = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
+            mock_relay
+                .send_to(&encode_lumaudp2_reg_ack(req1.req_id, TEST_TOK), orig_peer)
+                .await
+                .unwrap();
+
+            // 2. Receive FwdData from NEW ephemeral port -> reply with 0x04 Rebind!
+            let (n2, new_peer) = mock_relay.recv_from(&mut buf).await.unwrap();
+            assert_ne!(
+                new_peer, orig_peer,
+                "rebind_ephemeral_socket must change port"
+            );
+            assert_eq!(buf[0], LUMAUDP2_MAGIC);
+            assert_eq!(buf[1], LUMAUDP2_MSG_FWD_DATA);
+            assert!(n2 > LUMAUDP2_FWD_HDR_LEN);
+            mock_relay
+                .send_to(&encode_lumaudp2_rebind(1, TEST_TOK), new_peer)
+                .await
+                .unwrap();
+
+            // 3. Receive fresh RegReq (cookie == 0) -> reply with 0x09 RegChallenge!
+            let (n3, p3) = mock_relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(p3, new_peer);
+            let req2 = decode_lumaudp2_reg_req(&buf[..n3], TEST_TOK).unwrap();
+            assert_eq!(req2.cookie, 0);
+            mock_relay
+                .send_to(
+                    &encode_lumaudp2_reg_challenge(COOKIE, req2.req_id, TEST_TOK),
+                    new_peer,
+                )
+                .await
+                .unwrap();
+
+            // 4. Receive challenged RegReq (cookie == COOKIE) -> reply with 0x02 RegAck!
+            let (n4, p4) = mock_relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(p4, new_peer);
+            let req3 = decode_lumaudp2_reg_req(&buf[..n4], TEST_TOK).unwrap();
+            assert_eq!(req3.cookie, COOKIE);
+            mock_relay
+                .send_to(&encode_lumaudp2_reg_ack(req3.req_id, TEST_TOK), new_peer)
+                .await
+                .unwrap();
+        });
+
+        let mut st = [0u8; 512];
+        let mut mt = [noq_udp::RecvMeta::default()];
+        let mut inf = [RecvInfo::new(encode_lumaudp2_addr(relay_sa, 0), None)];
+
+        // Drive initial RegAck.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tr.is_connected() {
+                let _ = std::future::poll_fn(|cx| {
+                    let mut sl = [IoSliceMut::new(&mut st)];
+                    let _ = ep.poll_recv(cx, &mut sl, &mut mt, &mut inf);
+                    Poll::Ready(())
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial RegAck");
+        assert_eq!(tr.connected_epoch(), 1);
+
+        // Swap ephemeral socket and send one FwdData -> triggers 0x04 -> 0x01 -> 0x09 -> 0x01 -> 0x02!
+        let new_local = tr
+            .rebind_ephemeral_socket()
+            .expect("rebind_ephemeral_socket");
+        assert!(new_local.ip().is_loopback());
+        let dst = encode_lumaudp2_addr(relay_sa, 0x9999);
+        std::future::poll_fn(|cx| sender.poll_send_chunks(cx, &dst, b"\xC0trigger", None))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tr.connected_epoch() < 2 {
+                let _ = std::future::poll_fn(|cx| {
+                    let mut sl = [IoSliceMut::new(&mut st)];
+                    let _ = ep.poll_recv(cx, &mut sl, &mut mt, &mut inf);
+                    Poll::Ready(())
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rebind + challenge self-heal RegAck");
+        assert!(tr.is_connected());
+        relay_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lumaudp2_with_impairment_applies_directional_delay_and_block_udp_relay() {
+        use crate::impairment::{DirectionalPipeProfile, PeerImpairmentRule};
+
+        const TEST_TOK: &str = "udp-impair-token";
+        const PEER_SHORT: u64 = 0xAABB_CCDD_1122_3344;
+        let mock_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_sa = mock_relay.local_addr().unwrap();
+
+        let ctrl = Arc::new(ImpairmentController::new());
+        ctrl.set_peer_rule(
+            PEER_SHORT,
+            PeerImpairmentRule {
+                uplink_rx: DirectionalPipeProfile {
+                    base_delay_ms: 40,
+                    ..Default::default()
+                },
+                downlink_tx: DirectionalPipeProfile {
+                    base_delay_ms: 35,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let sk = SecretKey::from_bytes(&[0x55u8; 32]);
+        let tr = LumaUdpRelayTransport::with_impairment(
+            sk,
+            Some(relay_sa),
+            TEST_TOK.into(),
+            true,
+            Some(Arc::clone(&ctrl)),
+        );
+        let mut ep = tr.bind().expect("bind");
+        let sender = LumaUdpRelaySender {
+            inner: Arc::clone(&tr.inner),
+        };
+
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = mock_relay.recv_from(&mut buf).await.unwrap();
+            let req = decode_lumaudp2_reg_req(&buf[..n], TEST_TOK).unwrap();
+            mock_relay
+                .send_to(&encode_lumaudp2_reg_ack(req.req_id, TEST_TOK), peer)
+                .await
+                .unwrap();
+            let _ = peer_tx.send(peer);
+
+            // Send uplink FwdData to client.
+            let mut fwd = [0u8; LUMAUDP2_FWD_HDR_LEN + 8];
+            fwd[0] = LUMAUDP2_MAGIC;
+            fwd[1] = LUMAUDP2_MSG_FWD_DATA;
+            fwd[2..10].copy_from_slice(&PEER_SHORT.to_le_bytes());
+            fwd[10..].copy_from_slice(b"\xC0up_pkt!");
+            mock_relay.send_to(&fwd, peer).await.unwrap();
+
+            // Receive delayed downlink FwdData from client.
+            let t_wait = std::time::Instant::now();
+            let (n2, _) = mock_relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[LUMAUDP2_FWD_HDR_LEN..n2], b"\xC0dn_pkt!");
+            t_wait.elapsed()
+        });
+
+        let _ = peer_rx.await.unwrap();
+        let mut storage = [0u8; 512];
+        let mut metas = [noq_udp::RecvMeta::default()];
+        let mut infos = [RecvInfo::new(encode_lumaudp2_addr(relay_sa, 0), None)];
+
+        let t_up = std::time::Instant::now();
+        let got = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut sl = [IoSliceMut::new(&mut storage)];
+                ep.poll_recv(cx, &mut sl, &mut metas, &mut infos)
+            }),
+        )
+        .await
+        .expect("delayed uplink pkt")
+        .unwrap();
+        assert_eq!(got, 1);
+        assert_eq!(&storage[..metas[0].len], b"\xC0up_pkt!");
+        assert!(
+            t_up.elapsed() >= Duration::from_millis(25),
+            "expected >=25ms uplink delay, got {:?}",
+            t_up.elapsed()
+        );
+
+        let t_dn = std::time::Instant::now();
+        let dst = encode_lumaudp2_addr(relay_sa, PEER_SHORT);
+        std::future::poll_fn(|cx| sender.poll_send_chunks(cx, &dst, b"\xC0dn_pkt!", None))
+            .await
+            .unwrap();
+        let _ = relay_task.await.unwrap();
+        assert!(
+            t_dn.elapsed() >= Duration::from_millis(20),
+            "expected >=20ms downlink delay, got {:?}",
+            t_dn.elapsed()
+        );
+
+        // Now verify block_udp_relay silently drops outbound sends and records dropped_blackhole.
+        ctrl.set_peer_rule(
+            PEER_SHORT,
+            PeerImpairmentRule {
+                block_udp_relay: true,
+                ..Default::default()
+            },
+        );
+        std::future::poll_fn(|cx| sender.poll_send_chunks(cx, &dst, b"\xC0blocked", None))
+            .await
+            .unwrap();
+        let snap = ctrl.snapshot_stats();
+        assert_eq!(snap.per_peer[&PEER_SHORT].downlink_tx.dropped_blackhole, 1);
     }
 }

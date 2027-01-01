@@ -280,8 +280,10 @@ impl LiveSenderState {
         irap_timeout: Duration,
     ) {
         self.healthy_since = None;
+        let mut reset_drops = 0u32;
         if let Some(mut s) = active_send {
             let _ = s.reset(0u32.into());
+            reset_drops = reset_drops.saturating_add(1);
         }
         // Protect in-flight IRAP keyframes up to `irap_timeout` so high-RTT / 4-6 Mbps links
         // never abort keyframes mid-flight and fall into a black-screen livelock.
@@ -295,9 +297,13 @@ impl LiveSenderState {
             if now.saturating_duration_since(self.in_flight[idx].sent_at) >= limit {
                 let mut item = self.in_flight.swap_remove(idx);
                 let _ = item.stream.reset(0u32.into());
+                reset_drops = reset_drops.saturating_add(1);
             } else {
                 idx += 1;
             }
+        }
+        if reset_drops > 0 {
+            shared.ingest.record_dropped_live_frames(reset_drops);
         }
         if self.in_flight.is_empty() {
             self.stall_since = None;
@@ -510,6 +516,7 @@ pub(super) async fn run_live_sender_loop(
         }
         if oldest_age > skip_enh_thresh && frame.header.tid() > 0 {
             state.healthy_since = None;
+            shared.ingest.record_dropped_live_frames(1);
             continue;
         }
         if oldest_age <= skip_enh_thresh {
@@ -554,6 +561,7 @@ pub(super) async fn run_live_sender_loop(
                 return;
             }
             LiveOpOutcome::Stalled => {
+                shared.ingest.record_dropped_live_frames(1);
                 state.reset_stalled_streams(
                     &shared,
                     None,

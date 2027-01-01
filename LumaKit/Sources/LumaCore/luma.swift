@@ -1640,18 +1640,30 @@ public struct TelemetrySnapshot: Equatable, Hashable {
     public var actualFpsX10: UInt16
     public var bitrateBps: UInt32
     public var ramBufferBytes: UInt64
+    public var diskSpillBytes: UInt64
     public var unackedFrames: UInt32
+    public var droppedLiveFrames: UInt32
+    public var reconnectCount: UInt32
     public var srttUs: UInt64
+    public var clockOffsetUs: Int64
+    public var clockBestRttUs: UInt64
+    public var clockSynced: Bool
     public var pathKind: LinkPathKind
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(actualFpsX10: UInt16, bitrateBps: UInt32, ramBufferBytes: UInt64, unackedFrames: UInt32, srttUs: UInt64, pathKind: LinkPathKind) {
+    public init(actualFpsX10: UInt16, bitrateBps: UInt32, ramBufferBytes: UInt64, diskSpillBytes: UInt64, unackedFrames: UInt32, droppedLiveFrames: UInt32, reconnectCount: UInt32, srttUs: UInt64, clockOffsetUs: Int64, clockBestRttUs: UInt64, clockSynced: Bool, pathKind: LinkPathKind) {
         self.actualFpsX10 = actualFpsX10
         self.bitrateBps = bitrateBps
         self.ramBufferBytes = ramBufferBytes
+        self.diskSpillBytes = diskSpillBytes
         self.unackedFrames = unackedFrames
+        self.droppedLiveFrames = droppedLiveFrames
+        self.reconnectCount = reconnectCount
         self.srttUs = srttUs
+        self.clockOffsetUs = clockOffsetUs
+        self.clockBestRttUs = clockBestRttUs
+        self.clockSynced = clockSynced
         self.pathKind = pathKind
     }
 
@@ -1674,8 +1686,14 @@ public struct FfiConverterTypeTelemetrySnapshot: FfiConverterRustBuffer {
                 actualFpsX10: FfiConverterUInt16.read(from: &buf), 
                 bitrateBps: FfiConverterUInt32.read(from: &buf), 
                 ramBufferBytes: FfiConverterUInt64.read(from: &buf), 
+                diskSpillBytes: FfiConverterUInt64.read(from: &buf), 
                 unackedFrames: FfiConverterUInt32.read(from: &buf), 
+                droppedLiveFrames: FfiConverterUInt32.read(from: &buf), 
+                reconnectCount: FfiConverterUInt32.read(from: &buf), 
                 srttUs: FfiConverterUInt64.read(from: &buf), 
+                clockOffsetUs: FfiConverterInt64.read(from: &buf), 
+                clockBestRttUs: FfiConverterUInt64.read(from: &buf), 
+                clockSynced: FfiConverterBool.read(from: &buf), 
                 pathKind: FfiConverterTypeLinkPathKind.read(from: &buf)
         )
     }
@@ -1684,8 +1702,14 @@ public struct FfiConverterTypeTelemetrySnapshot: FfiConverterRustBuffer {
         FfiConverterUInt16.write(value.actualFpsX10, into: &buf)
         FfiConverterUInt32.write(value.bitrateBps, into: &buf)
         FfiConverterUInt64.write(value.ramBufferBytes, into: &buf)
+        FfiConverterUInt64.write(value.diskSpillBytes, into: &buf)
         FfiConverterUInt32.write(value.unackedFrames, into: &buf)
+        FfiConverterUInt32.write(value.droppedLiveFrames, into: &buf)
+        FfiConverterUInt32.write(value.reconnectCount, into: &buf)
         FfiConverterUInt64.write(value.srttUs, into: &buf)
+        FfiConverterInt64.write(value.clockOffsetUs, into: &buf)
+        FfiConverterUInt64.write(value.clockBestRttUs, into: &buf)
+        FfiConverterBool.write(value.clockSynced, into: &buf)
         FfiConverterTypeLinkPathKind.write(value.pathKind, into: &buf)
     }
 }

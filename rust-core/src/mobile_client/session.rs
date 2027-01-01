@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(any(test, feature = "host", feature = "test-utils"))]
 use iroh::endpoint::transports::CustomTransport;
 use iroh::endpoint::Connection;
 use iroh::protocol::Router;
@@ -53,7 +53,7 @@ pub struct MobileTestOptions {
     pub iroh_relay_url: String,
     pub iroh_relay_token: String,
     pub udp_relay_addr: String,
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(any(test, feature = "host", feature = "test-utils"))]
     pub extra_custom_transports: Vec<Arc<dyn CustomTransport>>,
     pub clear_ip_transports: bool,
     pub reconnect_stage1_window: Option<Duration>,
@@ -67,7 +67,7 @@ impl Default for MobileTestOptions {
             iroh_relay_url: String::new(),
             iroh_relay_token: String::new(),
             udp_relay_addr: String::new(),
-            #[cfg(any(test, feature = "test-utils"))]
+            #[cfg(any(test, feature = "host", feature = "test-utils"))]
             extra_custom_transports: Vec::new(),
             clear_ip_transports: false,
             reconnect_stage1_window: None,
@@ -193,6 +193,7 @@ pub(super) struct SessionShared {
     pub(super) manual_disconnect: AtomicBool,
     pub(super) version_mismatch_paused: AtomicBool,
     pub(super) reconnect_seq: AtomicU64,
+    pub(super) reconnect_count: AtomicU32,
     pub(super) short_session_backoff_ms: AtomicU64,
     pub(super) next_session_gen: AtomicU64,
     pub(super) active_session_gen: AtomicU64,
@@ -341,29 +342,62 @@ impl SessionShared {
     }
 
     fn next_telemetry_snapshot(&self) -> TelemetrySnapshot {
-        let (actual_fps_x10, bitrate_bps, ram_buffer_bytes, unacked_frames) =
-            self.ingest.telemetry_fields();
+        let (
+            actual_fps_x10,
+            bitrate_bps,
+            ram_buffer_bytes,
+            _spool_ram_bytes,
+            disk_spill_bytes,
+            unacked_frames,
+            dropped_live_frames,
+        ) = self.ingest.telemetry_fields();
+        let clock_synced = self.clock.is_synchronized();
         TelemetrySnapshot {
             actual_fps_x10,
             bitrate_bps,
             ram_buffer_bytes,
+            disk_spill_bytes,
             unacked_frames,
+            dropped_live_frames,
+            reconnect_count: self.reconnect_count.load(Ordering::Acquire),
             srtt_us: self.srtt_us.load(Ordering::Acquire),
+            clock_offset_us: self.clock.offset_us(),
+            clock_best_rtt_us: self.clock.best_rtt_us(),
+            clock_synced,
             path_kind: LinkPathKind::from_u8(self.path_kind.load(Ordering::Acquire)),
         }
     }
 
     pub(super) fn next_peer_telemetry(&self) -> PeerTelemetry {
-        let (actual_fps_x10, bitrate_bps, _, _) = self.ingest.telemetry_fields();
+        let (
+            actual_fps_x10,
+            bitrate_bps,
+            _ram_buffer_bytes,
+            spool_ram_bytes,
+            spool_disk_bytes,
+            unacked_frames,
+            dropped_live_frames,
+        ) = self.ingest.telemetry_fields();
         let health = *self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let clock_synced = self.clock.is_synchronized();
         PeerTelemetry {
             actual_fps_x10,
             bitrate_bps,
             network_kind: MobileNetworkKind::from_u8(self.network_kind.load(Ordering::Acquire)),
+            active_path: LinkPathKind::from_u8(self.path_kind.load(Ordering::Acquire)),
             battery_percent: health.battery_percent,
             bluetooth_audio: health.bluetooth_audio,
             thermal_state: health.thermal_state,
             camera_health: health.camera_health,
+            srtt_us: self.srtt_us.load(Ordering::Acquire),
+            clock_offset_us: self.clock.offset_us(),
+            clock_best_rtt_us: self.clock.best_rtt_us(),
+            clock_synced,
+            spool_ram_bytes,
+            spool_disk_bytes,
+            unacked_frames,
+            dropped_live_frames,
+            reconnect_count: self.reconnect_count.load(Ordering::Acquire),
         }
     }
 }
@@ -821,6 +855,7 @@ impl LumaMobileClient {
             manual_disconnect: AtomicBool::new(false),
             version_mismatch_paused: AtomicBool::new(false),
             reconnect_seq: AtomicU64::new(0),
+            reconnect_count: AtomicU32::new(0),
             short_session_backoff_ms: AtomicU64::new(0),
             next_session_gen: AtomicU64::new(1),
             active_session_gen: AtomicU64::new(0),

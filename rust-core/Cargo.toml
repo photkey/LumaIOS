@@ -14,7 +14,7 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["uniffi-cli"]
 
 [features]
-default = ["host", "mobile-core", "test-utils"]
+default = ["host", "mobile-core"]
 host = [
     "iroh/portmapper",
     "dep:kodecs-h265",

@@ -24,11 +24,14 @@ use crate::crypto::{
     backup_corrupt_file, default_iroh_relay_url, default_relay_token, default_udp_relay_addr,
     is_transient_fs_lock_error, write_file_atomic,
 };
+use crate::impairment::ImpairmentController;
+use crate::lan_proxy::LanImpairmentFrontProxy;
 use crate::protocol::{
     ALPN_LTP_V2, BIND_CONFIRM_TIMEOUT_SECS, ClientError, ClientMsg, CtrlStreamStatus,
     EpochSpoolSummary, FLAG_KEYFRAME, HostMsg, IrohRelayMode, LTP_FRAME_HEADER_LEN,
-    LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LiveFramePacket, LiveFrameSink, LtpFrameHeader,
-    LumaRoutingMode, MAX_PREAUTH_CTRL_FRAME_LEN, MODE_LIVE, MODE_RECORD, MODE_STANDBY,
+    LTP_PROTOCOL_VERSION, LUMA_MDNS_SERVICE_NAME, LinkPathKind, LiveFramePacket, LiveFrameSink,
+    LtpFrameHeader, LumaRoutingMode, MAX_PREAUTH_CTRL_FRAME_LEN, MODE_LIVE, MODE_RECORD,
+    MODE_STANDBY,
     MediaSelection, NetHostEvent, PAIRED_STORE_SCHEMA_VERSION, PRESET_NATIVE_CLEAR,
     PairedStoreAlert, PeerMetadataUpdate, PersistedPairedDevice, PersistedPairedStore,
     TrackDrainProgress, TrackSpec, TrackStopReason, TransportPolicy, UNI_STREAM_BACKFILL,
@@ -41,7 +44,7 @@ use crate::registry::resolve_device_code_udp;
 use crate::transport_iroh::{
     EndpointBindOptions, LumaPathSelector, LumaUdpRelayTransport, MdnsHandle,
     apply_endpoint_relay_map, bind_endpoint_with_opts, canonical_socket_addr,
-    collect_conn_ip_addrs, encode_lumaudp2_addr, inspect_connection_path, peer_short_id,
+    collect_conn_ip_addrs, encode_lumaudp2_addr, inspect_connection_path_resolved, peer_short_id,
     resolve_relay_map, resolve_socket_addr_async,
 };
 use crate::unified_store::{IngestFrame, UnifiedSessionStore};
@@ -218,6 +221,7 @@ pub struct LumaHostConfig {
     pub initial_paired_store: Option<PairedStoreLoadOutcome>,
     pub custom_transports: Vec<Arc<dyn CustomTransport>>,
     pub clear_ip_transports: bool,
+    pub enable_test_impairment: bool,
 }
 
 impl std::fmt::Debug for LumaHostConfig {
@@ -230,6 +234,7 @@ impl std::fmt::Debug for LumaHostConfig {
             .field("iroh_relay_mode", &self.iroh_relay_mode)
             .field("udp_relay_addr", &self.udp_relay_addr)
             .field("routing_mode", &self.routing_mode)
+            .field("enable_test_impairment", &self.enable_test_impairment)
             .finish_non_exhaustive()
     }
 }
@@ -255,6 +260,7 @@ impl Default for LumaHostConfig {
             initial_paired_store: None,
             custom_transports: Vec::new(),
             clear_ip_transports: false,
+            enable_test_impairment: false,
         }
     }
 }
@@ -303,7 +309,10 @@ struct HostShared {
     endpoint: Endpoint,
     endpoint_relay_map: tokio::sync::Mutex<RelayMap>,
     relay_policy_gen: AtomicU64,
+    iroh_relay_severed: AtomicBool,
     udp_relay_transport: Arc<LumaUdpRelayTransport>,
+    impairment: Option<Arc<ImpairmentController>>,
+    lan_proxy: Option<Arc<LanImpairmentFrontProxy>>,
     path_selector: Arc<LumaPathSelector>,
     _mdns: Option<MdnsHandle>,
     active_epoch: AtomicU32,
@@ -508,6 +517,21 @@ impl HostShared {
         let force_relay = cfg.routing_mode == LumaRoutingMode::ForceRelay;
 
         if !force_relay && !cfg.clear_ip_transports {
+            let peer_short = peer_short_id(&peer_id);
+            let push_ip = |addr: &mut EndpointAddr, sa: SocketAddr| {
+                if let Some(ref proxy) = self.lan_proxy {
+                    match proxy.ensure_loopback_peer(sa, Some(peer_short)) {
+                        Ok(lb_sa) => {
+                            addr.addrs.insert(TransportAddr::Ip(lb_sa));
+                        }
+                        Err(err) => {
+                            warn!(%sa, %err, "LAN impairment proxy failed creating outbound slot");
+                        }
+                    }
+                } else {
+                    addr.addrs.insert(TransportAddr::Ip(sa));
+                }
+            };
             if let Some(hints) = self
                 .addr_hints
                 .read()
@@ -515,7 +539,7 @@ impl HostShared {
                 .get(&peer_id)
             {
                 for &sa in hints {
-                    addr.addrs.insert(TransportAddr::Ip(sa));
+                    push_ip(&mut addr, sa);
                 }
             }
             let now = Instant::now();
@@ -527,14 +551,13 @@ impl HostShared {
                 && now.duration_since(hint.seen_at) <= UNPAIRED_LAN_HINT_TTL
             {
                 for &sa in &hint.addrs {
-                    addr.addrs.insert(TransportAddr::Ip(sa));
+                    push_ip(&mut addr, sa);
                 }
             }
         }
-        #[cfg(any(test, feature = "test-utils"))]
         if !cfg.custom_transports.is_empty() {
             addr.addrs.insert(TransportAddr::Custom(
-                crate::transport_iroh::encode_sim_addr(peer_id),
+                crate::impairment::encode_sim_addr(peer_id),
             ));
         }
         if let Some(udp_sa) = self.udp_relay_transport.relay_addr() {
@@ -543,20 +566,22 @@ impl HostShared {
                 peer_short_id(&peer_id),
             )));
         }
-        match cfg.iroh_relay_mode {
-            IrohRelayMode::Disabled => {}
-            IrohRelayMode::Default => {
-                let url = default_iroh_relay_url();
-                if !url.is_empty()
-                    && let Ok(rurl) = url.parse()
-                {
-                    addr.addrs.insert(TransportAddr::Relay(rurl));
-                }
-            }
-            IrohRelayMode::Custom => {
-                for raw in &cfg.custom_iroh_relay_urls {
-                    if let Ok(rurl) = raw.trim().parse() {
+        if !self.iroh_relay_severed.load(Ordering::Acquire) {
+            match cfg.iroh_relay_mode {
+                IrohRelayMode::Disabled => {}
+                IrohRelayMode::Default => {
+                    let url = default_iroh_relay_url();
+                    if !url.is_empty()
+                        && let Ok(rurl) = url.parse()
+                    {
                         addr.addrs.insert(TransportAddr::Relay(rurl));
+                    }
+                }
+                IrohRelayMode::Custom => {
+                    for raw in &cfg.custom_iroh_relay_urls {
+                        if let Ok(rurl) = raw.trim().parse() {
+                            addr.addrs.insert(TransportAddr::Relay(rurl));
+                        }
                     }
                 }
             }
@@ -564,9 +589,47 @@ impl HostShared {
         addr
     }
 
+    fn associate_conn_with_lan_proxy(&self, conn: &Connection) {
+        let Some(ref proxy) = self.lan_proxy else {
+            return;
+        };
+        let short_id = peer_short_id(&conn.remote_id());
+        for sa in collect_conn_ip_addrs(conn) {
+            proxy.associate_loopback_peer(sa, short_id);
+        }
+    }
+
+    fn resolved_conn_ip_addrs(&self, conn: &Connection) -> Vec<SocketAddr> {
+        let raw = collect_conn_ip_addrs(conn);
+        let Some(ref proxy) = self.lan_proxy else {
+            return raw;
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        for sa in raw {
+            let resolved = match proxy.resolve_real_peer_addr(sa) {
+                Some(real) => real,
+                None if !proxy.is_loopback_only() && sa.ip().is_loopback() => continue,
+                None => sa,
+            };
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+        out
+    }
+
+    fn inspect_conn_path(&self, conn: &Connection) -> (LinkPathKind, u64) {
+        inspect_connection_path_resolved(conn, Some(&self.endpoint), |sa| {
+            self.lan_proxy
+                .as_ref()
+                .and_then(|p| p.resolve_real_peer_addr(sa))
+                .unwrap_or(sa)
+        })
+    }
+
     fn record_conn_addr_hints(&self, conn: &Connection) {
         let peer_id = conn.remote_id();
-        let addrs = collect_conn_ip_addrs(conn);
+        let addrs = self.resolved_conn_ip_addrs(conn);
         if !addrs.is_empty() {
             self.addr_hints
                 .write()
@@ -580,7 +643,7 @@ impl HostShared {
         if self.find_paired_by_endpoint(&peer_id).is_some() {
             return;
         }
-        let addrs = collect_conn_ip_addrs(conn);
+        let addrs = self.resolved_conn_ip_addrs(conn);
         if addrs.is_empty() {
             return;
         }
@@ -862,6 +925,9 @@ impl Drop for LumaHost {
                 p.conn.close(0u32.into(), b"host_dropped");
             }
         }
+        if let Some(ref proxy) = self.shared.lan_proxy {
+            proxy.shutdown();
+        }
         self.shared.shutdown.cancel();
         let _ = self.shared.ingest_tx.try_send(HostIngestCmd::Shutdown);
     }
@@ -894,12 +960,59 @@ impl LumaHost {
             resolve_udp_relay_socket_addr(config.iroh_relay_mode, &config.udp_relay_addr).await;
         let init_udp_token =
             resolve_effective_relay_token(config.iroh_relay_mode, &config.iroh_relay_token);
-        let udp_relay_transport = Arc::new(LumaUdpRelayTransport::new(
-            sk.clone(),
-            init_udp_addr,
-            init_udp_token,
-            config.loopback_only,
-        ));
+
+        let (impairment, lan_proxy, udp_relay_transport, ep_bind_port, ep_loopback, mdns_proxy_port) =
+            if config.enable_test_impairment {
+                let imp = Arc::new(ImpairmentController::new());
+                let udp_tr = Arc::new(LumaUdpRelayTransport::with_impairment(
+                    sk.clone(),
+                    init_udp_addr,
+                    init_udp_token,
+                    config.loopback_only,
+                    Some(Arc::clone(&imp)),
+                ));
+                if !config.clear_ip_transports {
+                    let proxy = Arc::new(
+                        LanImpairmentFrontProxy::bind(
+                            config.bind_port,
+                            config.loopback_only,
+                            Arc::clone(&imp),
+                        )
+                        .map_err(|e| {
+                            ClientError::Transport(format!(
+                                "bind LAN impairment front proxy failed: {e}"
+                            ))
+                        })?,
+                    );
+                    let ext_port = proxy.external_port();
+                    (
+                        Some(imp),
+                        Some(proxy),
+                        udp_tr,
+                        None,
+                        true,
+                        Some(ext_port),
+                    )
+                } else {
+                    (
+                        Some(imp),
+                        None,
+                        udp_tr,
+                        bind_port,
+                        config.loopback_only,
+                        None,
+                    )
+                }
+            } else {
+                let udp_tr = Arc::new(LumaUdpRelayTransport::new(
+                    sk.clone(),
+                    init_udp_addr,
+                    init_udp_token,
+                    config.loopback_only,
+                ));
+                (None, None, udp_tr, bind_port, config.loopback_only, None)
+            };
+
         let path_selector = Arc::new(LumaPathSelector::new(config.routing_mode));
 
         let mut custom_transports: Vec<Arc<dyn CustomTransport>> = Vec::new();
@@ -916,17 +1029,34 @@ impl LumaHost {
             Some(sk),
             vec![ALPN_LTP_V2.to_vec()],
             relay_mode,
-            bind_port,
-            config.loopback_only,
+            ep_bind_port,
+            ep_loopback,
             EndpointBindOptions {
                 custom_transports,
                 path_selector: Some(path_selector.clone()),
                 clear_ip_transports: config.clear_ip_transports,
+                mdns_proxy_port,
+                prefer_ipv6_loopback_internal: lan_proxy.is_some(),
             },
             mdns_arg,
         )
         .await
         .map_err(ClientError::Transport)?;
+
+        if let Some(ref proxy) = lan_proxy {
+            let internal_sa = endpoint
+                .addr()
+                .ip_addrs()
+                .copied()
+                .map(canonical_socket_addr)
+                .find(|sa| sa.ip().is_loopback())
+                .ok_or_else(|| {
+                    ClientError::Transport(
+                        "internal loopback iroh endpoint has no loopback address".to_string(),
+                    )
+                })?;
+            proxy.start(internal_sa);
+        }
 
         let (event_tx, _) = broadcast::channel(512);
         let (ingest_tx, ingest_rx) = mpsc::channel(HOST_INGEST_QUEUE_CAPACITY);
@@ -972,7 +1102,10 @@ impl LumaHost {
             endpoint: endpoint.clone(),
             endpoint_relay_map: tokio::sync::Mutex::new(init_relay_map),
             relay_policy_gen: AtomicU64::new(0),
+            iroh_relay_severed: AtomicBool::new(false),
             udp_relay_transport,
+            impairment,
+            lan_proxy,
             path_selector,
             _mdns: mdns,
             active_epoch: AtomicU32::new(1),
@@ -1070,6 +1203,108 @@ impl LumaHost {
             self.shared.udp_relay_transport.is_connected(),
             self.shared.udp_relay_transport.rtt_ms(),
         )
+    }
+
+    /// Returns the shared bidirectional packet impairment controller when
+    /// `LumaHostConfig::enable_test_impairment == true` (always `None` in production).
+    #[must_use]
+    pub fn impairment_controller(&self) -> Option<Arc<ImpairmentController>> {
+        self.shared.impairment.clone()
+    }
+
+    /// Returns the external IPv4 bind address of the LAN impairment front proxy when active.
+    #[must_use]
+    pub fn lan_proxy_addr(&self) -> Option<SocketAddr> {
+        self.shared.lan_proxy.as_ref().map(|p| p.external_v4_addr())
+    }
+
+    /// Resolves the 64-bit `peer_short_id` for a connected or paired `device_id`.
+    #[must_use]
+    pub fn peer_short_id_for_device(&self, device_id: &str) -> Option<u64> {
+        {
+            let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = peers.get(device_id) {
+                return Some(peer_short_id(&handle.conn.remote_id()));
+            }
+        }
+        let paired = self
+            .shared
+            .paired_devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = paired.get(device_id)?;
+        let ep_id = parse_endpoint_id(&entry.peer_endpoint_id).ok()?;
+        Some(peer_short_id(&ep_id))
+    }
+
+    /// Swaps the local ephemeral UDP socket on `LumaUdpRelayTransport` without tearing down
+    /// QUIC connections, naturally triggering `0x04 Rebind` + `0x09 RegChallenge` self-healing.
+    pub fn rebind_udp_relay_socket(&self) -> Result<SocketAddr, String> {
+        self.shared
+            .udp_relay_transport
+            .rebind_ephemeral_socket()
+            .map_err(|e| format!("rebind LUMAUDP2 socket failed: {e}"))
+    }
+
+    /// Rotates the peer's 1:1 loopback proxy socket onto a fresh ephemeral port, triggering real
+    /// QUIC `PATH_CHALLENGE`/`PATH_RESPONSE` path migration when LAN impairment proxy is active.
+    pub fn rotate_lan_peer_port(&self, device_id: &str) -> Result<SocketAddr, String> {
+        let Some(ref proxy) = self.shared.lan_proxy else {
+            return Err("LAN impairment proxy is not enabled on this host".to_string());
+        };
+        let short_id = self
+            .peer_short_id_for_device(device_id)
+            .ok_or_else(|| format!("unknown device '{device_id}'"))?;
+        proxy.rotate_peer_loopback_port(short_id)
+    }
+
+    /// Severs or restores the `:3340` `iroh-relay` fallback path cleanly without altering the
+    /// persisted transport configuration. Non-blocking for UI/test-control callers.
+    pub fn set_iroh_relay_severed(&self, severed: bool) -> Result<(), String> {
+        if !severed {
+            let cfg = self
+                .shared
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = resolve_relay_map(
+                cfg.iroh_relay_mode,
+                &cfg.custom_iroh_relay_urls,
+                Some(&cfg.iroh_relay_token),
+            )?;
+        }
+        self.shared
+            .iroh_relay_severed
+            .store(severed, Ordering::Release);
+        self.shared.path_selector.set_iroh_relay_severed(severed);
+        let shared = Arc::clone(&self.shared);
+        self.shared.rt_handle.spawn(async move {
+            let mut current_relay_map = shared.endpoint_relay_map.lock().await;
+            let effective_map = if shared.iroh_relay_severed.load(Ordering::Acquire) {
+                RelayMap::empty()
+            } else {
+                let cfg = shared.config.read().unwrap_or_else(|e| e.into_inner());
+                match resolve_relay_map(
+                    cfg.iroh_relay_mode,
+                    &cfg.custom_iroh_relay_urls,
+                    Some(&cfg.iroh_relay_token),
+                ) {
+                    Ok(map) => map,
+                    Err(err) => {
+                        warn!("failed resolving relay map while restoring iroh-relay: {err}");
+                        return;
+                    }
+                }
+            };
+            apply_endpoint_relay_map(&shared.endpoint, &current_relay_map, &effective_map).await;
+            *current_relay_map = effective_map;
+        });
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_iroh_relay_severed(&self) -> bool {
+        self.shared.iroh_relay_severed.load(Ordering::Acquire)
     }
 
     pub fn register_addr_hint(&self, addr: EndpointAddr) {
@@ -1236,6 +1471,7 @@ impl LumaHost {
             conn.close(401u32.into(), b"peer_id_mismatch");
             return Err(ClientError::Transport("远端公钥校验不匹配".into()));
         }
+        self.shared.associate_conn_with_lan_proxy(&conn);
 
         let mut send = open_ctrl_uni(&conn, CtrlStreamStatus::Ok)
             .await
@@ -1688,9 +1924,18 @@ impl LumaHost {
             .udp_relay_transport
             .set_relay_config(resolved_udp_sa, eff_iroh_token.clone());
 
-        apply_endpoint_relay_map(&self.shared.endpoint, &current_relay_map, &target_relay_map)
-            .await;
-        *current_relay_map = target_relay_map;
+        let effective_relay_map = if self.shared.iroh_relay_severed.load(Ordering::Acquire) {
+            RelayMap::empty()
+        } else {
+            target_relay_map
+        };
+        apply_endpoint_relay_map(
+            &self.shared.endpoint,
+            &current_relay_map,
+            &effective_relay_map,
+        )
+        .await;
+        *current_relay_map = effective_relay_map;
 
         let eff_policy = TransportPolicy {
             iroh_relay_mode,
@@ -1729,6 +1974,9 @@ impl LumaHost {
         }
 
         let _ = self.router.shutdown().await;
+        if let Some(ref proxy) = self.shared.lan_proxy {
+            proxy.shutdown();
+        }
         self.shared.endpoint.close().await;
 
         let _ = self.shared.ingest_tx.send(HostIngestCmd::Shutdown).await;
@@ -1796,6 +2044,7 @@ async fn handle_incoming_ltp_v2(
     pre_auth_permit: OwnedSemaphorePermit,
 ) -> Result<(), String> {
     let remote_id = conn.remote_id();
+    shared.associate_conn_with_lan_proxy(&conn);
 
     let (mut ctrl_recv, status, peer_ver, early_media) =
         accept_host_ctrl_uni(&conn, Duration::from_secs(6)).await?;
@@ -1986,7 +2235,8 @@ async fn run_active_peer_session(
         });
     }
 
-    let (pk, srtt) = inspect_connection_path(&conn, Some(&shared.endpoint));
+    shared.associate_conn_with_lan_proxy(&conn);
+    let (pk, srtt) = shared.inspect_conn_path(&conn);
     shared.emit(NetHostEvent::DeviceConnected {
         device_id: device_id.clone(),
         alias: alias.clone(),
@@ -2522,7 +2772,8 @@ fn handle_client_ctrl_msg(
             });
         }
         ClientMsg::Telemetry(tel) => {
-            let (pk, srtt) = inspect_connection_path(conn, Some(&shared.endpoint));
+            shared.associate_conn_with_lan_proxy(conn);
+            let (pk, srtt) = shared.inspect_conn_path(conn);
             shared.emit(NetHostEvent::TelemetryUpdated {
                 device_id: device_id.to_string(),
                 path_kind: pk,
@@ -4330,5 +4581,899 @@ mod tests {
         let _ = mob_router.shutdown().await;
         mob_ep.close().await;
         host.shutdown().await;
+    }
+
+    #[cfg(feature = "mobile-core")]
+    mod session_protocol_tests {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::OnceLock;
+
+        use iroh::endpoint::presets;
+        use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
+
+        use super::*;
+        use crate::clock::clock_mono_us;
+        use crate::mobile_client::{LumaMobileClient, MobileTestOptions};
+        use crate::protocol::{
+            ClientConfig, DeviceCapabilities, LiveFramePacket, LiveFrameSink, MODE_LIVE,
+            MobileConnState, MobileEvent, MobileEventListener, PRIO_CONTROL, TrackBeginParams,
+            encode_ctrl_stream_header,
+        };
+
+        struct ChannelLiveFrameSink(mpsc::UnboundedSender<LiveFramePacket>);
+        impl LiveFrameSink for ChannelLiveFrameSink {
+            fn on_live_frame(&self, frame: LiveFramePacket) {
+                let _ = self.0.send(frame);
+            }
+        }
+
+        fn test_caps() -> DeviceCapabilities {
+            DeviceCapabilities {
+                bluetooth_audio: false,
+                lenses: Vec::new(),
+                live_profiles: Vec::new(),
+                record_profiles: Vec::new(),
+                current_selection: sample_selection(0, false),
+                local_selection_override: false,
+            }
+        }
+
+        fn test_idr(tag: u8) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&[
+                0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44,
+                0x01, 0xc1, 0, 0, 0, 1, 0x26, 0x01, 0xaf, tag, 0x11, 0x22,
+            ]);
+            v
+        }
+
+        fn test_p(tag: u8) -> Vec<u8> {
+            vec![0, 0, 0, 1, 0x02, 0x01, 0xd0, tag, 0x11, 0x22]
+        }
+
+        struct EventRecorder {
+            client: OnceLock<Arc<LumaMobileClient>>,
+            events: Mutex<Vec<MobileEvent>>,
+            connected_count: AtomicUsize,
+        }
+
+        impl EventRecorder {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    client: OnceLock::new(),
+                    events: Mutex::new(Vec::new()),
+                    connected_count: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        struct RecorderProxy(Arc<EventRecorder>);
+        impl MobileEventListener for RecorderProxy {
+            fn on_event(&self, event: MobileEvent) {
+                match &event {
+                    MobileEvent::BindRequestReceived { request_id, .. } => {
+                        if let Some(c) = self.0.client.get() {
+                            let _ = c.respond_bind_request(*request_id, true);
+                        }
+                    }
+                    MobileEvent::ConnectionChanged {
+                        state: MobileConnState::Connected,
+                        ..
+                    } => {
+                        self.0.connected_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                self.0.events.lock().unwrap().push(event);
+            }
+        }
+
+        async fn bind_loopback_ep(secret_key: Option<SecretKey>) -> Endpoint {
+            let mut builder = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .alpns(vec![ALPN_LTP_V2.to_vec()])
+                .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .expect("bind loopback addr");
+            if let Some(sk) = secret_key {
+                builder = builder.secret_key(sk);
+            }
+            let ep = builder.bind().await.expect("bind loopback endpoint");
+            assert!(
+                ep.addr().ip_addrs().all(|a| a.ip().is_loopback()),
+                "test endpoint must bind strictly to loopback"
+            );
+            ep
+        }
+
+        async fn bind_loopback_pair(
+            host: &LumaHost,
+            client: &Arc<LumaMobileClient>,
+            code: &str,
+        ) -> String {
+            let c_start = Arc::clone(client);
+            tokio::task::spawn_blocking(move || c_start.start(test_caps()))
+                .await
+                .unwrap()
+                .expect("start mobile");
+            let mob_addr = tokio::task::spawn_blocking({
+                let c = Arc::clone(client);
+                move || c.endpoint_addr()
+            })
+            .await
+            .unwrap()
+            .expect("mob_addr");
+            client.seed_device_code_for_test(code);
+            host.register_device_code_hint(code, mob_addr);
+            let host_ip_csv: String = host
+                .endpoint()
+                .addr()
+                .ip_addrs()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            client.add_lan_addr(host.host_endpoint_id(), host_ip_csv);
+            host.bind_device_by_code(
+                code,
+                "测试机位",
+                Some("TestHost".into()),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("bind_device_by_code")
+            .device_id
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn version_mismatch_preserves_mobile_pairing_and_spool_and_guards_bind() {
+            let tmp = tempfile::tempdir().unwrap();
+            let host_sk = SecretKey::from_bytes(&[0x6Au8; 32]);
+            let host = LumaHost::bind(
+                LumaHostConfig {
+                    secret_key: Some(host_sk.clone()),
+                    paired_db_path: Some(tmp.path().join("host_paired.json")),
+                    iroh_relay_mode: IrohRelayMode::Disabled,
+                    udp_relay_addr: "disabled".into(),
+                    enable_mdns: false,
+                    loopback_only: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("bind host");
+            let host_port = host
+                .endpoint()
+                .addr()
+                .ip_addrs()
+                .next()
+                .copied()
+                .expect("host loopback addr")
+                .port();
+            let host_ep_addr = EndpointAddr::from_parts(
+                host.endpoint().id(),
+                [TransportAddr::Ip(SocketAddr::from((
+                    Ipv4Addr::LOCALHOST,
+                    host_port,
+                )))],
+            );
+
+            // 1. v99 peer sending corrupt non-postcard bytes to LumaHost is rejected via 4-byte
+            //    VersionMismatch header BEFORE any postcard decode occurs.
+            {
+                let v99_ep = bind_loopback_ep(None).await;
+                let conn = v99_ep
+                    .connect(host_ep_addr, ALPN_LTP_V2)
+                    .await
+                    .expect("connect v99 -> host");
+                let mut tx = conn.open_uni().await.unwrap();
+                let _ = tx.set_incremental(false);
+                let _ = tx.set_priority(PRIO_CONTROL);
+                tx.write_all(&encode_ctrl_stream_header(CtrlStreamStatus::Ok, 99))
+                    .await
+                    .unwrap();
+                tx.write_all(&[0xFF, 0xFF, 0xFF, 0x7F, 0xDE, 0xAD, 0xBE, 0xEF])
+                    .await
+                    .unwrap();
+                let _ = tx.finish();
+
+                let (mut rx, status, reported_ver) =
+                    accept_ctrl_uni(&conn, Duration::from_secs(3))
+                        .await
+                        .expect("accept host mismatch reply");
+                assert_eq!(status, CtrlStreamStatus::VersionMismatch);
+                assert_eq!(reported_ver, LTP_PROTOCOL_VERSION);
+                assert!(read_ctrl_msg::<_, HostMsg>(&mut rx).await.unwrap().is_none());
+                conn.close(0u32.into(), b"done");
+                v99_ep.close().await;
+            }
+
+            // 2. Host bind_device_by_code against a v99 mobile fails immediately with version error.
+            {
+                let fake_mob_ep = bind_loopback_ep(None).await;
+                let fake_mob_addr = fake_mob_ep.addr();
+                let fake_ep_clone = fake_mob_ep.clone();
+                let fake_srv = tokio::spawn(async move {
+                    if let Some(inc) = fake_ep_clone.accept().await
+                        && let Ok(conn) = inc.await
+                    {
+                        let (_rx, st, h_ver) =
+                            accept_ctrl_uni(&conn, Duration::from_secs(3)).await.unwrap();
+                        assert_eq!(st, CtrlStreamStatus::Ok);
+                        assert_eq!(h_ver, LTP_PROTOCOL_VERSION);
+                        let mut tx = conn.open_uni().await.unwrap();
+                        tx.write_all(&encode_ctrl_stream_header(
+                            CtrlStreamStatus::VersionMismatch,
+                            99,
+                        ))
+                        .await
+                        .unwrap();
+                        let _ = tx.finish();
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(300), tx.stopped()).await;
+                        conn.close(1u32.into(), b"protocol_version_mismatch");
+                    }
+                });
+
+                host.register_device_code_hint("777788889999", fake_mob_addr);
+                let bind_err = host
+                    .bind_device_by_code(
+                        "777788889999",
+                        "不匹配手机",
+                        Some("PC".into()),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .expect_err("bind to v99 mobile must fail immediately");
+                let err_msg = bind_err.to_string();
+                assert!(
+                    err_msg.contains("协议版本不匹配") && err_msg.contains("v99"),
+                    "expected clear version mismatch error, got: {err_msg}"
+                );
+                let _ = fake_srv.await;
+                fake_mob_ep.close().await;
+            }
+
+            // 3. Pair real mobile, spool 4 frames offline, hit v99 host with same SecretKey:
+            //    pairing & spool stay 100% intact and reconnect pauses; restoring matching host drains all 4 frames.
+            let rec = EventRecorder::new();
+            let mob_dir = tmp.path().join("mob_store");
+            let paired_path = mob_dir.join("paired_host.json");
+            let client = LumaMobileClient::new_with_test_opts(
+                ClientConfig {
+                    device_seed: String::new(),
+                    storage_dir: mob_dir.display().to_string(),
+                },
+                MobileTestOptions::loopback(),
+                Box::new(RecorderProxy(Arc::clone(&rec))),
+            )
+            .expect("create mobile client");
+            let _ = rec.client.set(Arc::clone(&client));
+
+            let mut host_events = host.subscribe_events();
+            let dev_id = bind_loopback_pair(&host, &client, "582910473621").await;
+
+            let join_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut connected_ok = false;
+            while tokio::time::Instant::now() < join_deadline {
+                if let Ok(Ok(NetHostEvent::DeviceConnected { device_id, .. })) =
+                    tokio::time::timeout(Duration::from_millis(200), host_events.recv()).await
+                    && device_id == dev_id
+                {
+                    connected_ok = true;
+                    break;
+                }
+            }
+            assert!(connected_ok, "mobile must connect after bind");
+
+            let host_ep_id_str = host.host_endpoint_id();
+            drop(host_events);
+            host.shutdown().await;
+            drop(host);
+
+            client
+                .begin_track(TrackBeginParams {
+                    mode: MODE_RECORD,
+                    epoch: 2,
+                    width: 1280,
+                    height: 720,
+                    nominal_fps: 60,
+                    bitrate_bps: 8_000_000,
+                    rotation_90: 0,
+                    mirror_h: false,
+                })
+                .expect("begin offline record track");
+            let rec_idr = test_idr(0x55);
+            for i in 0..4i64 {
+                client
+                    .push_annexb_frame(&rec_idr, &[], clock_mono_us() + i * 16_666, true)
+                    .expect("push offline frame");
+            }
+            client.end_track().expect("seal offline track");
+            assert_eq!(client.get_telemetry().unacked_frames, 4);
+
+            rec.events.lock().unwrap().clear();
+            let v99_accept_count = Arc::new(AtomicUsize::new(0));
+            let v99_host_ep = bind_loopback_ep(Some(host_sk.clone())).await;
+            let v99_port = v99_host_ep
+                .addr()
+                .ip_addrs()
+                .next()
+                .copied()
+                .expect("v99 loopback addr")
+                .port();
+            let v99_ip_csv = format!("127.0.0.1:{v99_port}");
+            client.add_lan_addr(host_ep_id_str.clone(), v99_ip_csv.clone());
+            let v99_ep_clone = v99_host_ep.clone();
+            let v99_cnt_clone = Arc::clone(&v99_accept_count);
+            let v99_cancel = CancellationToken::new();
+            let v99_cancel_bg = v99_cancel.clone();
+            let v99_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = v99_cancel_bg.cancelled() => break,
+                        inc_opt = v99_ep_clone.accept() => {
+                            let Some(inc) = inc_opt else { break };
+                            if let Ok(conn) = inc.await {
+                                v99_cnt_clone.fetch_add(1, Ordering::AcqRel);
+                                let (_rx, st, m_ver) =
+                                    accept_ctrl_uni(&conn, Duration::from_secs(3)).await.unwrap();
+                                assert_eq!(st, CtrlStreamStatus::Ok);
+                                assert_eq!(m_ver, LTP_PROTOCOL_VERSION);
+                                let mut tx = conn.open_uni().await.unwrap();
+                                tx.write_all(&encode_ctrl_stream_header(
+                                    CtrlStreamStatus::VersionMismatch,
+                                    99,
+                                ))
+                                .await
+                                .unwrap();
+                                let _ = tx.finish();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    tx.stopped(),
+                                )
+                                .await;
+                                conn.close(1u32.into(), b"protocol_version_mismatch");
+                            }
+                        }
+                    }
+                }
+            });
+
+            client
+                .connect_saved_host()
+                .expect("trigger reconnect to v99 host");
+
+            let mismatch_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut saw_mismatch = false;
+            while tokio::time::Instant::now() < mismatch_dl {
+                if rec.events.lock().unwrap().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        MobileEvent::ProtocolVersionMismatch { reason } if reason.contains("v99")
+                    )
+                }) {
+                    saw_mismatch = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(saw_mismatch, "paired mobile must emit ProtocolVersionMismatch");
+            assert!(
+                !rec.events.lock().unwrap().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        MobileEvent::Unpaired
+                            | MobileEvent::ConnectionChanged {
+                                state: MobileConnState::Unpaired,
+                                ..
+                            }
+                    )
+                }),
+                "VersionMismatch must NEVER unpair mobile"
+            );
+            assert!(
+                rec.events.lock().unwrap().iter().any(|ev| matches!(
+                    ev,
+                    MobileEvent::ConnectionChanged {
+                        state: MobileConnState::Idle,
+                        ..
+                    }
+                )),
+                "VersionMismatch must transition mobile to Idle"
+            );
+            assert!(client.is_paired());
+            assert!(paired_path.is_file());
+            assert_eq!(client.get_telemetry().unacked_frames, 4);
+
+            // Reconnect supervisor must stay paused while version_mismatch_paused is true.
+            let count_after_mismatch = v99_accept_count.load(Ordering::Acquire);
+            client.add_lan_addr(host_ep_id_str.clone(), v99_ip_csv);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                v99_accept_count.load(Ordering::Acquire),
+                count_after_mismatch,
+                "reconnect supervisor must stay paused across version mismatch"
+            );
+
+            v99_cancel.cancel();
+            let _ = v99_task.await;
+            v99_host_ep.close().await;
+
+            // Restore matching host and manually reconnect -> all 4 preserved spool frames drain.
+            let host_restored = LumaHost::bind(
+                LumaHostConfig {
+                    secret_key: Some(host_sk),
+                    paired_db_path: Some(tmp.path().join("host_paired.json")),
+                    iroh_relay_mode: IrohRelayMode::Disabled,
+                    udp_relay_addr: "disabled".into(),
+                    enable_mdns: false,
+                    loopback_only: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("rebind restored host");
+            let restored_port = host_restored
+                .endpoint()
+                .addr()
+                .ip_addrs()
+                .next()
+                .copied()
+                .expect("restored loopback addr")
+                .port();
+            client.add_lan_addr(host_ep_id_str, format!("127.0.0.1:{restored_port}"));
+            host_restored.advance_epoch("rec-e2", 2, MODE_RECORD);
+            let restored_store = host_restored.store();
+
+            client
+                .connect_saved_host()
+                .expect("manual reconnect after version alignment");
+
+            let drain_dl = tokio::time::Instant::now() + Duration::from_secs(6);
+            loop {
+                if restored_store.frame_count(&dev_id) == 4
+                    && client.get_telemetry().unacked_frames == 0
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < drain_dl,
+                    "timed out draining preserved spool; host_frames={}, unacked={}",
+                    restored_store.frame_count(&dev_id),
+                    client.get_telemetry().unacked_frames
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+
+            tokio::task::spawn_blocking(move || {
+                client.disconnect();
+                drop(client);
+            })
+            .await
+            .unwrap();
+            host_restored.shutdown().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn stranger_version_mismatch_does_not_disturb_online_paired_session() {
+            let tmp = tempfile::tempdir().unwrap();
+            let host_sk = SecretKey::from_bytes(&[0x7Bu8; 32]);
+            let host = LumaHost::bind(
+                LumaHostConfig {
+                    secret_key: Some(host_sk.clone()),
+                    paired_db_path: Some(tmp.path().join("host_paired.json")),
+                    iroh_relay_mode: IrohRelayMode::Disabled,
+                    udp_relay_addr: "disabled".into(),
+                    enable_mdns: false,
+                    loopback_only: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("bind host");
+            let mut host_events = host.subscribe_events();
+            let (live_tx, mut live_rx) = mpsc::unbounded_channel();
+            host.set_live_frame_sink(Some(Arc::new(ChannelLiveFrameSink(live_tx))));
+
+            let rec = EventRecorder::new();
+            let client = LumaMobileClient::new_with_test_opts(
+                ClientConfig {
+                    device_seed: String::new(),
+                    storage_dir: tmp.path().join("mob").display().to_string(),
+                },
+                MobileTestOptions::loopback(),
+                Box::new(RecorderProxy(Arc::clone(&rec))),
+            )
+            .expect("mobile client");
+            let _ = rec.client.set(Arc::clone(&client));
+
+            let dev_id = bind_loopback_pair(&host, &client, "582910473621").await;
+            let dl_conn = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < dl_conn
+                && rec.connected_count.load(Ordering::SeqCst) == 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(rec.connected_count.load(Ordering::SeqCst) >= 1);
+            let mob_addr = tokio::task::spawn_blocking({
+                let c = Arc::clone(&client);
+                move || c.endpoint_addr()
+            })
+            .await
+            .unwrap()
+            .expect("mob_addr");
+            while host_events.try_recv().is_ok() {}
+            rec.events.lock().unwrap().clear();
+
+            client
+                .begin_track(TrackBeginParams {
+                    mode: MODE_LIVE,
+                    epoch: 1,
+                    width: 1280,
+                    height: 720,
+                    nominal_fps: 30,
+                    bitrate_bps: 3_000_000,
+                    rotation_90: 0,
+                    mirror_h: false,
+                })
+                .expect("begin live");
+
+            // Stranger (different SecretKey) dials BOTH host and paired mobile with v99.
+            let stranger_ep = bind_loopback_ep(Some(SecretKey::from_bytes(&[0x99u8; 32]))).await;
+
+            // Stranger -> Host
+            {
+                let h_conn = stranger_ep
+                    .connect(host.endpoint().addr(), ALPN_LTP_V2)
+                    .await
+                    .expect("stranger dial host");
+                let mut tx = h_conn.open_uni().await.unwrap();
+                tx.write_all(&encode_ctrl_stream_header(CtrlStreamStatus::Ok, 99))
+                    .await
+                    .unwrap();
+                tx.write_all(&[0xFF, 0xFF, 0xFF, 0x7F]).await.unwrap();
+                let _ = tx.finish();
+                let (_rx, st, host_ver) = accept_ctrl_uni(&h_conn, Duration::from_secs(3))
+                    .await
+                    .expect("stranger receives host VersionMismatch");
+                assert_eq!(st, CtrlStreamStatus::VersionMismatch);
+                assert_eq!(host_ver, LTP_PROTOCOL_VERSION);
+                let _ = tokio::time::timeout(Duration::from_secs(2), h_conn.closed())
+                    .await
+                    .expect("stranger->host connection closes");
+            }
+
+            // Stranger -> Paired Mobile
+            {
+                let m_conn = stranger_ep
+                    .connect(mob_addr.clone(), ALPN_LTP_V2)
+                    .await
+                    .expect("stranger dial paired mobile");
+                let mut tx = m_conn.open_uni().await.unwrap();
+                tx.write_all(&encode_ctrl_stream_header(CtrlStreamStatus::Ok, 99))
+                    .await
+                    .unwrap();
+                tx.write_all(&[0xFF, 0xFF, 0xFF, 0x7F]).await.unwrap();
+                let _ = tx.finish();
+                let (_rx, st, mob_ver) = accept_ctrl_uni(&m_conn, Duration::from_secs(3))
+                    .await
+                    .expect("stranger receives mobile VersionMismatch");
+                assert_eq!(st, CtrlStreamStatus::VersionMismatch);
+                assert_eq!(mob_ver, LTP_PROTOCOL_VERSION);
+                let _ = tokio::time::timeout(Duration::from_secs(2), m_conn.closed())
+                    .await
+                    .expect("stranger->mobile connection closes");
+            }
+
+            // Online paired session must remain undisturbed: live frames keep flowing, zero
+            // DeviceDisconnected on host, zero ProtocolVersionMismatch on mobile.
+            let t0 = clock_mono_us();
+            client
+                .push_annexb_frame(&test_idr(1), &[], t0, true)
+                .expect("push live idr after stranger mismatch");
+            client
+                .push_annexb_frame(&test_p(2), &[], t0 + 33_333, false)
+                .expect("push live p after stranger mismatch");
+            let mut got_live = 0usize;
+            let dl_live = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < dl_live && got_live < 2 {
+                if let Ok(Some(pkt)) =
+                    tokio::time::timeout(Duration::from_millis(100), live_rx.recv()).await
+                    && pkt.device_id == dev_id
+                {
+                    got_live += 1;
+                }
+            }
+            assert!(
+                got_live >= 2,
+                "online paired session must continue delivering live frames after stranger mismatch"
+            );
+            while let Ok(ev) = host_events.try_recv() {
+                assert!(
+                    !matches!(ev, NetHostEvent::DeviceDisconnected { .. }),
+                    "stranger mismatch must not disconnect paired peer"
+                );
+            }
+            assert!(
+                !rec.events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|ev| matches!(ev, MobileEvent::ProtocolVersionMismatch { .. })),
+                "paired mobile must NOT emit ProtocolVersionMismatch for stranger connection"
+            );
+            assert!(client.is_paired());
+
+            stranger_ep.close().await;
+            host.shutdown().await;
+
+            // Conversely, the PAIRED host (same SecretKey) dialing with v99 MUST emit ProtocolVersionMismatch
+            // while keeping pairing intact.
+            rec.events.lock().unwrap().clear();
+            let paired_v99_ep = bind_loopback_ep(Some(host_sk)).await;
+            let paired_conn = paired_v99_ep
+                .connect(mob_addr, ALPN_LTP_V2)
+                .await
+                .expect("paired v99 dial mobile");
+            let mut ptx = paired_conn.open_uni().await.unwrap();
+            ptx.write_all(&encode_ctrl_stream_header(CtrlStreamStatus::Ok, 99))
+                .await
+                .unwrap();
+            ptx.write_all(&[0xFF, 0xFF, 0xFF, 0x7F]).await.unwrap();
+            let _ = ptx.finish();
+            let (_rx, st2, mob_ver2) = accept_ctrl_uni(&paired_conn, Duration::from_secs(3))
+                .await
+                .expect("paired host receives VersionMismatch");
+            assert_eq!(st2, CtrlStreamStatus::VersionMismatch);
+            assert_eq!(mob_ver2, LTP_PROTOCOL_VERSION);
+
+            let dl_pm = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut saw_paired_mismatch = false;
+            while tokio::time::Instant::now() < dl_pm {
+                if rec.events.lock().unwrap().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        MobileEvent::ProtocolVersionMismatch { reason } if reason.contains("v99")
+                    )
+                }) {
+                    saw_paired_mismatch = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                saw_paired_mismatch,
+                "paired mobile must emit ProtocolVersionMismatch for paired host v99"
+            );
+            assert!(client.is_paired());
+
+            paired_v99_ep.close().await;
+            tokio::task::spawn_blocking(move || {
+                client.disconnect();
+                drop(client);
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn conn_gen_session_supersede_delivers_zero_duplicate_live_frames() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mob_dir = tmp.path().join("mob_store");
+            let host = LumaHost::bind(
+                LumaHostConfig {
+                    iroh_relay_mode: IrohRelayMode::Disabled,
+                    udp_relay_addr: "disabled".into(),
+                    enable_mdns: false,
+                    loopback_only: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("bind host");
+            let mut ev_rx = host.subscribe_events();
+            let (live_tx, mut live_rx) = mpsc::unbounded_channel();
+            host.set_live_frame_sink(Some(Arc::new(ChannelLiveFrameSink(live_tx))));
+
+            let rec1 = EventRecorder::new();
+            let client1 = LumaMobileClient::new_with_test_opts(
+                ClientConfig {
+                    device_seed: "android:conn-gen-supersede-phone".into(),
+                    storage_dir: mob_dir.display().to_string(),
+                },
+                MobileTestOptions::loopback(),
+                Box::new(RecorderProxy(Arc::clone(&rec1))),
+            )
+            .expect("new client1");
+            let _ = rec1.client.set(Arc::clone(&client1));
+
+            let dev_id = bind_loopback_pair(&host, &client1, "582910473621").await;
+            let gen1 = host
+                .shared
+                .peers
+                .lock()
+                .unwrap()
+                .get(&dev_id)
+                .map(|p| p.conn_gen);
+
+            client1
+                .begin_track(TrackBeginParams {
+                    mode: MODE_LIVE,
+                    epoch: 1,
+                    width: 1280,
+                    height: 720,
+                    nominal_fps: 30,
+                    bitrate_bps: 3_000_000,
+                    rotation_90: 1,
+                    mirror_h: false,
+                })
+                .expect("begin live #1");
+
+            let t0 = clock_mono_us();
+            for i in 0..8u32 {
+                let kf = i % 4 == 0;
+                let nal = if kf { test_idr(i as u8) } else { test_p(i as u8) };
+                client1
+                    .push_annexb_frame(&nal, &[], t0 + i64::from(i) * 33_333, kf)
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let mut phase1_seen = 0usize;
+            let dl1 = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < dl1 && phase1_seen < 4 {
+                if let Ok(Some(_)) =
+                    tokio::time::timeout(Duration::from_millis(80), live_rx.recv()).await
+                {
+                    phase1_seen += 1;
+                }
+            }
+            assert!(phase1_seen >= 4, "expected >=4 initial live frames");
+            while ev_rx.try_recv().is_ok() {}
+            while live_rx.try_recv().is_ok() {}
+
+            // Supersede live session #1 while client1 is still open by connecting client2 with the
+            // exact same mobile identity + persisted paired_host.json.
+            let rec2 = EventRecorder::new();
+            let client2 = LumaMobileClient::new_with_test_opts(
+                ClientConfig {
+                    device_seed: "android:conn-gen-supersede-phone".into(),
+                    storage_dir: mob_dir.display().to_string(),
+                },
+                MobileTestOptions::loopback(),
+                Box::new(RecorderProxy(Arc::clone(&rec2))),
+            )
+            .expect("new client2");
+            let _ = rec2.client.set(Arc::clone(&client2));
+
+            let host_addrs_csv: String = host
+                .endpoint()
+                .addr()
+                .ip_addrs()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            client2.add_lan_addr(host.host_endpoint_id(), host_addrs_csv);
+            let c2_start = Arc::clone(&client2);
+            tokio::task::spawn_blocking(move || c2_start.start(test_caps()))
+                .await
+                .unwrap()
+                .expect("start client2");
+            let dl_c2 = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < dl_c2
+                && rec2.connected_count.load(Ordering::SeqCst) == 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                rec2.connected_count.load(Ordering::SeqCst) >= 1,
+                "client2 must supersede client1 via Hello"
+            );
+
+            let gen2 = host
+                .shared
+                .peers
+                .lock()
+                .unwrap()
+                .get(&dev_id)
+                .map(|p| p.conn_gen);
+            assert!(
+                gen2 > gen1,
+                "superseding session must strictly advance conn_gen ({gen1:?} -> {gen2:?})"
+            );
+
+            // Drain any pre-supersede frames queued before client2 registered, then start client2
+            // back at frame_id = 0 while pushing stale frames on superseded client1 simultaneously.
+            while live_rx.try_recv().is_ok() {}
+            client2
+                .begin_track(TrackBeginParams {
+                    mode: MODE_LIVE,
+                    epoch: 1,
+                    width: 1280,
+                    height: 720,
+                    nominal_fps: 30,
+                    bitrate_bps: 3_000_000,
+                    rotation_90: 1,
+                    mirror_h: false,
+                })
+                .expect("begin live #2");
+
+            let mut seen = HashSet::new();
+            let mut prev_fid: Option<u32> = None;
+            let mut bogus_disconnects = 0usize;
+            let t1 = clock_mono_us();
+            for i in 0..24u32 {
+                let kf = i % 8 == 0;
+                let nal = if kf { test_idr(i as u8) } else { test_p(i as u8) };
+                client2
+                    .push_annexb_frame(&nal, &[], t1 + i64::from(i) * 33_333, kf)
+                    .unwrap();
+                // Old superseded session pushing frames must NEVER leak into LiveFrameSink.
+                let _ = client1.push_annexb_frame(&test_p(0xEE), &[], t1 + i64::from(i) * 33_333, false);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                while let Ok(pkt) = live_rx.try_recv() {
+                    assert!(
+                        seen.insert(pkt.frame_id),
+                        "conn_gen supersede leaked duplicate live frame_id={}",
+                        pkt.frame_id
+                    );
+                    assert!(
+                        prev_fid.is_none_or(|p| pkt.frame_id > p),
+                        "non-monotonic live frame_id after supersede: {prev_fid:?} -> {}",
+                        pkt.frame_id
+                    );
+                    prev_fid = Some(pkt.frame_id);
+                }
+                while let Ok(ev) = ev_rx.try_recv() {
+                    if matches!(ev, NetHostEvent::DeviceDisconnected { .. }) {
+                        bogus_disconnects += 1;
+                    }
+                }
+            }
+            let drain_until = tokio::time::Instant::now() + Duration::from_millis(350);
+            while tokio::time::Instant::now() < drain_until {
+                if let Ok(Some(pkt)) =
+                    tokio::time::timeout(Duration::from_millis(40), live_rx.recv()).await
+                {
+                    assert!(
+                        seen.insert(pkt.frame_id),
+                        "trailing duplicate live frame_id={} after supersede",
+                        pkt.frame_id
+                    );
+                    assert!(
+                        prev_fid.is_none_or(|p| pkt.frame_id > p),
+                        "trailing non-monotonic live frame_id: {prev_fid:?} -> {}",
+                        pkt.frame_id
+                    );
+                    prev_fid = Some(pkt.frame_id);
+                }
+                while let Ok(ev) = ev_rx.try_recv() {
+                    if matches!(ev, NetHostEvent::DeviceDisconnected { .. }) {
+                        bogus_disconnects += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                bogus_disconnects, 0,
+                "superseded old conn_gen must NOT emit DeviceDisconnected"
+            );
+            assert!(
+                seen.len() >= 12,
+                "expected >=12 unique strictly-monotonic live frames after supersede, got {}",
+                seen.len()
+            );
+
+            tokio::task::spawn_blocking(move || {
+                client2.disconnect();
+                client1.disconnect();
+            })
+            .await
+            .unwrap();
+            host.shutdown().await;
+        }
     }
 }
