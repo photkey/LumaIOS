@@ -2190,12 +2190,15 @@ enum PathTier {
 
 /// Stateless biased-RTT + 5ms hysteresis `PathSelector` implementing LTP v2 path policy:
 /// - `Ip` / `LUMALAN0` / `SIM_TRANSPORT_ID`: Primary (`+0ms` bias), suppressed under `ForceRelay`
-/// - `LUMAUDP2`: Primary (`+15ms` bias)
+///   or active direct penalty window
+/// - `LUMAUDP2`: Primary (`+15ms` bias), suppressed during active UDP relay penalty window
 /// - `Relay` (`:3340`): Backup (used only when no Primary path is available; suppressed when severed)
 #[derive(Debug, Clone)]
 pub struct LumaPathSelector {
     routing_mode: Arc<AtomicU8>,
     iroh_relay_severed: Arc<AtomicBool>,
+    direct_suppressed_until_mono_us: Arc<AtomicU64>,
+    udp_relay_suppressed_until_mono_us: Arc<AtomicU64>,
 }
 
 impl Default for LumaPathSelector {
@@ -2210,6 +2213,8 @@ impl LumaPathSelector {
         Self {
             routing_mode: Arc::new(AtomicU8::new(Self::encode_mode(mode))),
             iroh_relay_severed: Arc::new(AtomicBool::new(false)),
+            direct_suppressed_until_mono_us: Arc::new(AtomicU64::new(0)),
+            udp_relay_suppressed_until_mono_us: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -2248,24 +2253,54 @@ impl LumaPathSelector {
         self.iroh_relay_severed.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn set_direct_suppressed_until(&self, mono_us: u64) {
+        self.direct_suppressed_until_mono_us
+            .store(mono_us, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_udp_relay_suppressed_until(&self, mono_us: u64) {
+        self.udp_relay_suppressed_until_mono_us
+            .store(mono_us, Ordering::Release);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_direct_suppressed_at(&self, now_us: u64) -> bool {
+        now_us < self.direct_suppressed_until_mono_us.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_udp_relay_suppressed_at(&self, now_us: u64) -> bool {
+        now_us
+            < self
+                .udp_relay_suppressed_until_mono_us
+                .load(Ordering::Acquire)
+    }
+
     fn classify_kind(
         kind: AddrKind,
-        force_relay: bool,
+        suppress_direct: bool,
+        suppress_udp_relay: bool,
         iroh_relay_severed: bool,
     ) -> Option<(PathTier, i128)> {
         match kind {
-            AddrKind::IpV4 | AddrKind::IpV6 => (!force_relay).then_some((PathTier::Primary, 0)),
+            AddrKind::IpV4 | AddrKind::IpV6 => {
+                (!suppress_direct).then_some((PathTier::Primary, 0))
+            }
             #[cfg(any(test, feature = "host", feature = "test-utils"))]
             AddrKind::Custom(id) if id == crate::impairment::SIM_TRANSPORT_ID => {
-                (!force_relay).then_some((PathTier::Primary, 0))
+                (!suppress_direct).then_some((PathTier::Primary, 0))
             }
             AddrKind::Custom(id) if id == LUMALAN0_TRANSPORT_ID => {
-                (!force_relay).then_some((PathTier::Primary, 0))
+                (!suppress_direct).then_some((PathTier::Primary, 0))
             }
             AddrKind::Custom(id) if id == LUMAUDP2_TRANSPORT_ID => {
-                Some((PathTier::Primary, UDP_RELAY_BIAS_NS))
+                (!suppress_udp_relay).then_some((PathTier::Primary, UDP_RELAY_BIAS_NS))
             }
-            AddrKind::Custom(_) => (!force_relay).then_some((PathTier::Primary, 0)),
+            AddrKind::Custom(_) => (!suppress_direct).then_some((PathTier::Primary, 0)),
             AddrKind::Relay => (!iroh_relay_severed).then_some((PathTier::Backup, 0)),
         }
     }
@@ -2273,10 +2308,16 @@ impl LumaPathSelector {
     fn sort_key_kind(
         kind: AddrKind,
         rtt: Duration,
-        force_relay: bool,
+        suppress_direct: bool,
+        suppress_udp_relay: bool,
         iroh_relay_severed: bool,
     ) -> Option<(PathTier, i128)> {
-        let (tier, bias_ns) = Self::classify_kind(kind, force_relay, iroh_relay_severed)?;
+        let (tier, bias_ns) = Self::classify_kind(
+            kind,
+            suppress_direct,
+            suppress_udp_relay,
+            iroh_relay_severed,
+        )?;
         let biased = (rtt.as_nanos() as i128).saturating_add(bias_ns);
         Some((tier, biased))
     }
@@ -2286,20 +2327,28 @@ impl LumaPathSelector {
         candidates: impl IntoIterator<Item = (T, bool, AddrKind, Duration)>,
         routing_mode: LumaRoutingMode,
     ) -> Option<T> {
-        Self::select_candidate_with_policy(candidates, routing_mode, false)
+        Self::select_candidate_with_policy(candidates, routing_mode, false, false, false)
     }
 
     pub(crate) fn select_candidate_with_policy<T>(
         candidates: impl IntoIterator<Item = (T, bool, AddrKind, Duration)>,
         routing_mode: LumaRoutingMode,
+        direct_suppressed: bool,
+        udp_relay_suppressed: bool,
         iroh_relay_severed: bool,
     ) -> Option<T> {
-        let force_relay = routing_mode == LumaRoutingMode::ForceRelay;
+        let suppress_direct = routing_mode == LumaRoutingMode::ForceRelay || direct_suppressed;
         let mut best: Option<(T, (PathTier, i128))> = None;
         let mut current_key: Option<(PathTier, i128)> = None;
 
         for (item, is_current, kind, rtt) in candidates {
-            let Some(key) = Self::sort_key_kind(kind, rtt, force_relay, iroh_relay_severed) else {
+            let Some(key) = Self::sort_key_kind(
+                kind,
+                rtt,
+                suppress_direct,
+                udp_relay_suppressed,
+                iroh_relay_severed,
+            ) else {
                 continue;
             };
             if is_current && current_key.is_none_or(|c| key < c) {
@@ -2327,6 +2376,7 @@ impl PathSelector for LumaPathSelector {
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
         let mut selection = PathSelection::none();
         let current = ctx.current();
+        let now_us = clock_mono_us().max(0) as u64;
         let picked = Self::select_candidate_with_policy(
             ctx.paths().filter_map(|psd| {
                 let (is_current, kind, rtt) = {
@@ -2337,6 +2387,8 @@ impl PathSelector for LumaPathSelector {
                 Some((psd, is_current, kind, rtt))
             }),
             self.routing_mode(),
+            self.is_direct_suppressed_at(now_us),
+            self.is_udp_relay_suppressed_at(now_us),
             self.is_iroh_relay_severed(),
         );
         if let Some(best_psd) = picked {
@@ -2727,6 +2779,113 @@ mod tests {
             LumaRoutingMode::ForceRelay,
         );
         assert_eq!(forced_relay_only, Some("relay"));
+    }
+
+    #[test]
+    fn path_selector_suppression_windows_and_auto_expiry() {
+        let ms = |v: u64| Duration::from_millis(v);
+        let selector = LumaPathSelector::new(LumaRoutingMode::Auto);
+        let t0 = 50_000_000u64;
+        let deadline = t0 + 25_000_000;
+
+        // 1. Direct suppression blocks IpV4/IpV6/LUMALAN0/SIM and steers to LUMAUDP2 or Relay.
+        selector.set_direct_suppressed_until(deadline);
+        assert!(selector.is_direct_suppressed_at(t0));
+        assert!(selector.is_direct_suppressed_at(deadline - 1));
+        assert!(!selector.is_direct_suppressed_at(deadline));
+
+        let picked_udp2 = LumaPathSelector::select_candidate_with_policy(
+            [
+                ("ip4", true, AddrKind::IpV4, ms(1)),
+                ("ip6", false, AddrKind::IpV6, ms(1)),
+                ("lan", false, AddrKind::Custom(LUMALAN0_TRANSPORT_ID), ms(1)),
+                (
+                    "sim",
+                    false,
+                    AddrKind::Custom(crate::impairment::SIM_TRANSPORT_ID),
+                    ms(1),
+                ),
+                ("udp2", false, AddrKind::Custom(LUMAUDP2_TRANSPORT_ID), ms(35)),
+                ("relay", false, AddrKind::Relay, ms(20)),
+            ],
+            LumaRoutingMode::Auto,
+            selector.is_direct_suppressed_at(deadline - 1),
+            selector.is_udp_relay_suppressed_at(deadline - 1),
+            false,
+        );
+        assert_eq!(picked_udp2, Some("udp2"));
+
+        // Direct suppression without LUMAUDP2 falls back to IrohRelay even if LAN is 1ms.
+        let picked_relay = LumaPathSelector::select_candidate_with_policy(
+            [
+                ("lan", true, AddrKind::Custom(LUMALAN0_TRANSPORT_ID), ms(1)),
+                ("relay", false, AddrKind::Relay, ms(25)),
+            ],
+            LumaRoutingMode::Auto,
+            selector.is_direct_suppressed_at(t0),
+            false,
+            false,
+        );
+        assert_eq!(picked_relay, Some("relay"));
+
+        // Auto-expiry at `now_us == deadline` restores direct/LAN immediately.
+        let restored_lan = LumaPathSelector::select_candidate_with_policy(
+            [
+                ("relay", true, AddrKind::Relay, ms(25)),
+                ("lan", false, AddrKind::Custom(LUMALAN0_TRANSPORT_ID), ms(2)),
+            ],
+            LumaRoutingMode::Auto,
+            selector.is_direct_suppressed_at(deadline),
+            false,
+            false,
+        );
+        assert_eq!(restored_lan, Some("lan"));
+
+        // 2. UDP relay suppression blocks LUMAUDP2 while active and expires cleanly at deadline.
+        let udp_deadline = t0 + 30_000_000;
+        selector.set_udp_relay_suppressed_until(udp_deadline);
+        assert!(selector.is_udp_relay_suppressed_at(t0));
+        assert!(selector.is_udp_relay_suppressed_at(udp_deadline - 1));
+        assert!(!selector.is_udp_relay_suppressed_at(udp_deadline));
+
+        let escape_to_iroh = LumaPathSelector::select_candidate_with_policy(
+            [
+                ("ip", false, AddrKind::IpV4, ms(1)),
+                ("udp2", true, AddrKind::Custom(LUMAUDP2_TRANSPORT_ID), ms(10)),
+                ("relay", false, AddrKind::Relay, ms(40)),
+            ],
+            LumaRoutingMode::Auto,
+            selector.is_direct_suppressed_at(t0),
+            selector.is_udp_relay_suppressed_at(t0),
+            false,
+        );
+        assert_eq!(escape_to_iroh, Some("relay"));
+
+        // Under ForceRelay + UDP relay suppression, only Relay remains.
+        let force_relay_escape = LumaPathSelector::select_candidate_with_policy(
+            [
+                ("udp2", true, AddrKind::Custom(LUMAUDP2_TRANSPORT_ID), ms(10)),
+                ("relay", false, AddrKind::Relay, ms(40)),
+            ],
+            LumaRoutingMode::ForceRelay,
+            false,
+            selector.is_udp_relay_suppressed_at(udp_deadline - 1),
+            false,
+        );
+        assert_eq!(force_relay_escape, Some("relay"));
+
+        // Auto-expiry restores LUMAUDP2 over Relay.
+        let restored_udp2 = LumaPathSelector::select_candidate_with_policy(
+            [
+                ("relay", true, AddrKind::Relay, ms(40)),
+                ("udp2", false, AddrKind::Custom(LUMAUDP2_TRANSPORT_ID), ms(30)),
+            ],
+            LumaRoutingMode::ForceRelay,
+            false,
+            selector.is_udp_relay_suppressed_at(udp_deadline),
+            false,
+        );
+        assert_eq!(restored_udp2, Some("udp2"));
     }
 
     #[cfg(not(target_os = "ios"))]

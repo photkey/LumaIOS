@@ -860,12 +860,14 @@ func reduceIosControllerEvent(
 
     case let .backfillDrainStateChanged(active, remainingFrames):
         var next = state
-        let draining = state.isPaired && active && remainingFrames > 0
+        let isRecording = state.hostRequestedMode == .record || state.activeCaptureMode == .record
+        let draining = state.isPaired && !isRecording && active && remainingFrames > 0
+        let startedDraining = !state.postStopDraining && draining
         let finishedDraining = state.postStopDraining && !draining
         next.postStopDraining = draining
-        let hysteresisAction: IosCellularHysteresisAction = if !state.isPaired {
+        let hysteresisAction: IosCellularHysteresisAction = if !state.isPaired || startedDraining {
             .cancel
-        } else if finishedDraining && next.hostRequestedMode != .record && next.activeCaptureMode != .record {
+        } else if finishedDraining && !isRecording {
             .start
         } else {
             .keep
@@ -877,7 +879,7 @@ func reduceIosControllerEvent(
             closeAlignmentPreview: false,
             postStopDrainFallbackAction: draining ? .start : ((finishedDraining || !state.isPaired) ? .cancel : .keep),
             cellularHysteresisAction: hysteresisAction,
-            endDrainBackgroundTask: !draining && next.activeCaptureMode != .record,
+            endDrainBackgroundTask: !draining && !isRecording,
             syncCapturePipeline: false,
             syncCellularStandby: true
         )

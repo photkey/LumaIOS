@@ -251,6 +251,7 @@ struct TrackIndex {
     expected_total_frames: Option<u32>,
     last_progress_mono_ms: u64,
     track_finished: bool,
+    abandoned: bool,
     in_memory_order: VecDeque<u32>,
     in_memory_bytes: usize,
 }
@@ -270,6 +271,7 @@ impl TrackIndex {
             expected_total_frames: None,
             last_progress_mono_ms: Self::now_progress_mono_ms(),
             track_finished: false,
+            abandoned: false,
             in_memory_order: VecDeque::with_capacity(4096),
             in_memory_bytes: 0,
         }
@@ -551,6 +553,7 @@ impl DeviceTrack {
 struct PendingTrackHint {
     expected_total_frames: Option<u32>,
     track_finished: bool,
+    abandoned: bool,
     last_progress_mono_ms: u64,
 }
 
@@ -697,6 +700,9 @@ impl UnifiedSessionStore {
                 if hint.track_finished {
                     idx.track_finished = true;
                 }
+                if hint.abandoned {
+                    idx.abandoned = true;
+                }
                 if hint.last_progress_mono_ms > idx.last_progress_mono_ms {
                     idx.last_progress_mono_ms = hint.last_progress_mono_ms;
                 }
@@ -730,33 +736,79 @@ impl UnifiedSessionStore {
         let now_ms = TrackIndex::now_progress_mono_ms();
         // Acquire `tracks` before `pending_hints` (matching `get_or_create_track` lock order)
         // so hints can never be lost or reordered around track creation.
+        let mut updated = false;
         {
             let tracks = self.tracks.read().unwrap_or_else(|e| e.into_inner());
             if let Some(track) = tracks.get(device_id) {
                 let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(v) = expected_total_frames {
-                    idx.expected_total_frames = Some(v);
+                if !idx.abandoned {
+                    if let Some(v) = expected_total_frames {
+                        idx.expected_total_frames = Some(v);
+                    }
+                    if let Some(v) = track_finished {
+                        idx.track_finished = v;
+                    }
+                    idx.last_progress_mono_ms = now_ms;
+                    updated = true;
                 }
-                if let Some(v) = track_finished {
-                    idx.track_finished = v;
-                }
-                idx.last_progress_mono_ms = now_ms;
             } else {
                 let mut hints = self
                     .pending_hints
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let entry = hints.entry(device_id.to_string()).or_default();
-                if expected_total_frames.is_some() {
-                    entry.expected_total_frames = expected_total_frames;
+                if !entry.abandoned {
+                    if expected_total_frames.is_some() {
+                        entry.expected_total_frames = expected_total_frames;
+                    }
+                    if let Some(v) = track_finished {
+                        entry.track_finished = v;
+                    }
+                    entry.last_progress_mono_ms = now_ms;
+                    updated = true;
                 }
-                if let Some(v) = track_finished {
-                    entry.track_finished = v;
-                }
-                entry.last_progress_mono_ms = now_ms;
             }
         }
+        if updated {
+            self.notify_progress();
+        }
+    }
+
+    /// Abandons remaining unreceived frames for `device_id` so archive workers immediately observe
+    /// completion while preserving all already-received frames intact for MP4 archiving.
+    pub fn mark_track_abandoned(&self, device_id: &str) -> TrackDrainProgress {
+        let now_ms = TrackIndex::now_progress_mono_ms();
+        // Acquire `tracks` before `pending_hints` (matching `get_or_create_track` lock order).
+        let progress = {
+            let tracks = self.tracks.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(track) = tracks.get(device_id) {
+                let mut idx = track.index.write().unwrap_or_else(|e| e.into_inner());
+                idx.expected_total_frames = Some(idx.contiguous_next_id);
+                idx.track_finished = true;
+                idx.abandoned = true;
+                idx.last_progress_mono_ms = now_ms;
+                idx.drain_progress_snapshot()
+            } else {
+                let mut hints = self
+                    .pending_hints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = hints.entry(device_id.to_string()).or_default();
+                entry.expected_total_frames = Some(0);
+                entry.track_finished = true;
+                entry.abandoned = true;
+                entry.last_progress_mono_ms = now_ms;
+                TrackDrainProgress {
+                    expected_total_frames: Some(0),
+                    contiguous_frames: 0,
+                    total_received_frames: 0,
+                    last_progress_mono_ms: now_ms,
+                    track_finished: true,
+                }
+            }
+        };
         self.notify_progress();
+        progress
     }
 
     /// Frees oldest cold in-memory frames from whichever track currently holds the most RAM until
@@ -1958,5 +2010,112 @@ mod tests {
             store.read_encoded_frame_bytes("cam2", 1).unwrap().2.len(),
             16 * 1024
         );
+    }
+
+    #[test]
+    fn mark_track_abandoned_completes_existing_partial_track_and_preserves_frames_for_mp4() {
+        let store = Arc::new(UnifiedSessionStore::new("s-abandon-partial", 1));
+        let spec = test_spec();
+        let vps_sps_pps_idr: Vec<u8> = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+            0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09, 0, 0, 0, 1,
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0x96, 0x56, 0x69, 0x24,
+            0xca, 0xe0, 0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73, 0xc0, 0x20, 0, 0, 0, 1, 0x26, 0x01,
+            0xaf, 0x11,
+        ];
+        // Contiguous frames 0, 1, 2 plus out-of-order frame 5 (frame 3..4 missing), expecting 10 total.
+        for fid in [0u32, 1, 2, 5] {
+            let payload = if fid == 0 {
+                vps_sps_pps_idr.clone()
+            } else {
+                vec![0, 0, 0, 1, 0x02, 0x01, fid as u8]
+            };
+            store
+                .append_frame(
+                    IngestFrame {
+                        device_id: "cam1",
+                        frame_id: fid,
+                        gop_idr_frame_id: 0,
+                        capture_utc_us: 1_000_000 + i64::from(fid) * 16_666,
+                        flags: if fid == 0 { FLAG_KEYFRAME } else { 0 },
+                        annexb_bytes: Bytes::from(payload),
+                    },
+                    Some(spec),
+                )
+                .unwrap();
+        }
+        store.set_track_progress_hint("cam1", Some(10), Some(false));
+        let seq_before = store.progress_seq();
+
+        let waiter_store = Arc::clone(&store);
+        let waiter = std::thread::spawn(move || {
+            waiter_store.wait_for_progress_timeout(seq_before, Duration::from_secs(2))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+
+        let abandoned = store.mark_track_abandoned("cam1");
+        let seq_after = waiter.join().expect("waiter join");
+        assert!(
+            seq_after > seq_before,
+            "mark_track_abandoned must bump progress_seq and wake archive waiters"
+        );
+        assert_eq!(abandoned.contiguous_frames, 3);
+        assert_eq!(abandoned.expected_total_frames, Some(3));
+        assert_eq!(abandoned.total_received_frames, 4);
+        assert!(abandoned.track_finished);
+        assert!(
+            abandoned.track_finished
+                && abandoned
+                    .expected_total_frames
+                    .is_some_and(|e| abandoned.contiguous_frames >= e)
+        );
+        assert_eq!(store.drain_progress("cam1"), abandoned);
+
+        // Late in-flight TrackEnded hint must never un-complete an abandoned track.
+        store.set_track_progress_hint("cam1", Some(99), Some(true));
+        assert_eq!(store.drain_progress("cam1"), abandoned);
+
+        // Received frames remain intact and archive cleanly to Faststart MP4.
+        for fid in [0u32, 1, 2, 5] {
+            assert!(store.read_encoded_frame_bytes("cam1", fid).is_ok());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let (mp4_name, mp4_bytes) = store
+            .archive_track_to_mp4("cam1", "", dir.path(), &cancel)
+            .expect("abandoned partial track must still archive received frames to MP4");
+        assert!(mp4_bytes > 0);
+        assert!(dir.path().join(mp4_name).is_file());
+    }
+
+    #[test]
+    fn mark_track_abandoned_completes_absent_track_via_pending_hints() {
+        let store = Arc::new(UnifiedSessionStore::new("s-abandon-absent", 1));
+        store.set_track_progress_hint("cam-stale", Some(42), Some(false));
+
+        for dev in ["cam-never-seen", "cam-stale"] {
+            let seq_before = store.progress_seq();
+            let waiter_store = Arc::clone(&store);
+            let waiter = std::thread::spawn(move || {
+                waiter_store.wait_for_progress_timeout(seq_before, Duration::from_secs(2))
+            });
+            std::thread::sleep(Duration::from_millis(20));
+
+            let abandoned = store.mark_track_abandoned(dev);
+            let seq_after = waiter.join().expect("waiter join");
+            assert!(seq_after > seq_before);
+            assert_eq!(abandoned.expected_total_frames, Some(0));
+            assert_eq!(abandoned.contiguous_frames, 0);
+            assert_eq!(abandoned.total_received_frames, 0);
+            assert!(abandoned.track_finished);
+            assert!(abandoned.last_progress_mono_ms > 0);
+            assert_eq!(store.drain_progress(dev), abandoned);
+            store.set_track_progress_hint(dev, Some(50), Some(true));
+            assert_eq!(store.drain_progress(dev), abandoned);
+        }
+        let ids = store.device_ids();
+        assert!(ids.contains(&"cam-never-seen".to_string()));
+        assert!(ids.contains(&"cam-stale".to_string()));
     }
 }

@@ -1908,6 +1908,174 @@ final class LumaCoreLogicTests: XCTestCase {
         XCTAssertFalse(staleDuringRecord.handled)
     }
 
+    func testReduceIosControllerEventExclusiveDrainSequencesA_B_CAndGuards() {
+        let recording = IosControllerEventState(
+            hostRequestedMode: .record,
+            activeCaptureMode: .record,
+            epoch: 40,
+            isPaired: true,
+            postStopDraining: false,
+            statusMessage: ""
+        )
+
+        // Sequence A: RECORD -> SetCaptureState(STANDBY, next_epoch) -> encoder drains + spool drains
+        // -> BackfillDrainStateChanged(false) -> SetCaptureState(LIVE, next_epoch).
+        let stopToStandby = reduceIosControllerEvent(
+            state: recording,
+            event: .setCaptureState(mode: .standby, epoch: 41)
+        )
+        XCTAssertTrue(stopToStandby.handled)
+        XCTAssertEqual(stopToStandby.state.hostRequestedMode, .standby)
+        XCTAssertEqual(stopToStandby.state.epoch, 41)
+        XCTAssertTrue(stopToStandby.state.postStopDraining)
+        XCTAssertEqual(stopToStandby.postStopDrainFallbackAction, .start)
+        XCTAssertEqual(stopToStandby.cellularHysteresisAction, .cancel)
+        XCTAssertFalse(stopToStandby.endDrainBackgroundTask)
+        XCTAssertTrue(stopToStandby.syncCapturePipeline)
+        XCTAssertTrue(stopToStandby.syncCellularStandby)
+
+        // Simulate syncEffectiveCapturePipeline resolving STANDBY (0% encode load while draining).
+        let standbyPipeline = resolveEffectivePipelineTarget(
+            isConnected: true,
+            isPaired: true,
+            isUnpaired: false,
+            hostRequestedMode: stopToStandby.state.hostRequestedMode,
+            isAlignmentPreviewActive: false
+        )
+        XCTAssertEqual(standbyPipeline.activeCaptureMode, .standby)
+        var standbyDraining = stopToStandby.state
+        standbyDraining.activeCaptureMode = standbyPipeline.activeCaptureMode
+
+        // 5G cellular hot-standby stays ON during STANDBY exclusive drain.
+        XCTAssertTrue(shouldEnableCellularHotStandby(
+            mode: standbyDraining.activeCaptureMode,
+            isPaired: standbyDraining.isPaired,
+            postStopDraining: standbyDraining.postStopDraining,
+            holdHysteresisActive: false
+        ))
+
+        // Encoder drains & TrackEnded reports 36 unacked frames -> stays draining, re-arms 5s guard.
+        let trackEndedPending = reduceIosControllerEvent(
+            state: standbyDraining,
+            event: .recordTrackEnded(unackedFrames: 36)
+        )
+        XCTAssertTrue(trackEndedPending.handled)
+        XCTAssertTrue(trackEndedPending.state.postStopDraining)
+        XCTAssertEqual(trackEndedPending.postStopDrainFallbackAction, .start)
+        XCTAssertEqual(trackEndedPending.cellularHysteresisAction, .keep)
+        XCTAssertFalse(trackEndedPending.endDrainBackgroundTask)
+
+        // Mid-drain reconnect in STANDBY preserves pairing, STANDBY mode, and postStopDraining.
+        let midDrainDrop = reduceIosConnectionChanged(
+            phase: .reconnecting,
+            previousHostId: "host-a",
+            nextHostId: "",
+            clientReportsPaired: true,
+            currentRequestedMode: trackEndedPending.state.hostRequestedMode
+        )
+        XCTAssertTrue(midDrainDrop.isPaired)
+        XCTAssertEqual(midDrainDrop.nextRequestedMode, .standby)
+        let reassertStandby = reduceIosControllerEvent(
+            state: trackEndedPending.state,
+            event: .setCaptureState(mode: .standby, epoch: 41)
+        )
+        XCTAssertTrue(reassertStandby.state.postStopDraining)
+        XCTAssertEqual(reassertStandby.postStopDrainFallbackAction, .keep)
+        XCTAssertEqual(reassertStandby.cellularHysteresisAction, .keep)
+
+        // Spool finishes draining -> BackfillDrainStateChanged(false, 0) releases drain & bg task, starts 45s hysteresis.
+        let drainComplete = reduceIosControllerEvent(
+            state: reassertStandby.state,
+            event: .backfillDrainStateChanged(active: false, remainingFrames: 0)
+        )
+        XCTAssertFalse(drainComplete.state.postStopDraining)
+        XCTAssertEqual(drainComplete.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(drainComplete.cellularHysteresisAction, .start)
+        XCTAssertTrue(drainComplete.endDrainBackgroundTask)
+        XCTAssertTrue(drainComplete.syncCellularStandby)
+
+        // Host releases camera to LIVE -> pipeline reopens LIVE, hysteresis keeps counting down cleanly.
+        let releasedLive = reduceIosControllerEvent(
+            state: drainComplete.state,
+            event: .setCaptureState(mode: .live, epoch: 41)
+        )
+        XCTAssertEqual(releasedLive.state.hostRequestedMode, .live)
+        XCTAssertFalse(releasedLive.state.postStopDraining)
+        XCTAssertEqual(releasedLive.postStopDrainFallbackAction, .keep)
+        XCTAssertEqual(releasedLive.cellularHysteresisAction, .keep)
+        XCTAssertTrue(releasedLive.syncCapturePipeline)
+        let livePipeline = resolveEffectivePipelineTarget(
+            isConnected: true,
+            isPaired: true,
+            isUnpaired: false,
+            hostRequestedMode: releasedLive.state.hostRequestedMode,
+            isAlignmentPreviewActive: false
+        )
+        XCTAssertEqual(livePipeline.activeCaptureMode, .live)
+        XCTAssertTrue(livePipeline.emitTrack)
+        XCTAssertFalse(shouldEnableCellularHotStandby(
+            mode: livePipeline.activeCaptureMode,
+            isPaired: true,
+            postStopDraining: releasedLive.state.postStopDraining,
+            holdHysteresisActive: false
+        ))
+
+        // Sequence B (60s timeout or manual abandon): SetCaptureState(LIVE) arriving BEFORE BackfillDrainStateChanged(false).
+        let liveBeforeAbandon = reduceIosControllerEvent(
+            state: trackEndedPending.state,
+            event: .setCaptureState(mode: .live, epoch: 41)
+        )
+        XCTAssertEqual(liveBeforeAbandon.state.hostRequestedMode, .live)
+        XCTAssertTrue(liveBeforeAbandon.state.postStopDraining)
+        var liveStillDraining = liveBeforeAbandon.state
+        liveStillDraining.activeCaptureMode = .live
+        let abandonAfterLive = reduceIosControllerEvent(
+            state: liveStillDraining,
+            event: .backfillDrainStateChanged(active: false, remainingFrames: 0)
+        )
+        XCTAssertFalse(abandonAfterLive.state.postStopDraining)
+        XCTAssertEqual(abandonAfterLive.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(abandonAfterLive.cellularHysteresisAction, .start)
+        XCTAssertTrue(abandonAfterLive.endDrainBackgroundTask)
+
+        // Sequence C (timeout == 0 immediate abandon): ArchiveDrained(40) + SetCaptureState(LIVE, 41).
+        let immediateLive = reduceIosControllerEvent(
+            state: recording,
+            event: .setCaptureState(mode: .live, epoch: 41)
+        )
+        XCTAssertTrue(immediateLive.state.postStopDraining)
+        var immediateLiveActive = immediateLive.state
+        immediateLiveActive.activeCaptureMode = .live
+        let immediateTrackEnded = reduceIosControllerEvent(
+            state: immediateLiveActive,
+            event: .recordTrackEnded(unackedFrames: 0)
+        )
+        XCTAssertFalse(immediateTrackEnded.state.postStopDraining)
+        XCTAssertEqual(immediateTrackEnded.postStopDrainFallbackAction, .cancel)
+        XCTAssertEqual(immediateTrackEnded.cellularHysteresisAction, .start)
+        XCTAssertTrue(immediateTrackEnded.endDrainBackgroundTask)
+
+        // Guard 1: Resuming backfill (postStopDraining: false -> true) during 45s hysteresis cancels stale hysteresis.
+        let resumedBackfill = reduceIosControllerEvent(
+            state: drainComplete.state,
+            event: .backfillDrainStateChanged(active: true, remainingFrames: 12)
+        )
+        XCTAssertTrue(resumedBackfill.state.postStopDraining)
+        XCTAssertEqual(resumedBackfill.cellularHysteresisAction, .cancel)
+        XCTAssertEqual(resumedBackfill.postStopDrainFallbackAction, .start)
+        XCTAssertFalse(resumedBackfill.endDrainBackgroundTask)
+
+        // Guard 2: Late BackfillDrainStateChanged(active: true) while already in .record MUST NOT latch postStopDraining.
+        let lateBackfillDuringRecord = reduceIosControllerEvent(
+            state: recording,
+            event: .backfillDrainStateChanged(active: true, remainingFrames: 15)
+        )
+        XCTAssertFalse(lateBackfillDuringRecord.state.postStopDraining)
+        XCTAssertEqual(lateBackfillDuringRecord.postStopDrainFallbackAction, .keep)
+        XCTAssertEqual(lateBackfillDuringRecord.cellularHysteresisAction, .keep)
+        XCTAssertFalse(lateBackfillDuringRecord.endDrainBackgroundTask)
+    }
+
     func testReduceIosControllerEventProtocolVersionMismatchResetsStandbyAndPreservesReason() {
         let initial = IosControllerEventState(
             hostRequestedMode: .record,

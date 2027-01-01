@@ -17,21 +17,80 @@ use crate::mobile_client::spool::{
 };
 use crate::protocol::{
     BACKFILL_INFLIGHT_DRAIN_MAX_BYTES, BACKFILL_INFLIGHT_STREAMING_MAX_BYTES, LTP_FRAME_HEADER_LEN,
-    MODE_LIVE, MODE_RECORD, PRIO_BACKFILL, PRIO_LIVE_BASE, PRIO_LIVE_ENH, UNI_STREAM_BACKFILL,
-    UNI_STREAM_LIVE_FRAME,
+    MODE_LIVE, MODE_RECORD, PRIO_BACKFILL, PRIO_BACKFILL_SEALED, PRIO_LIVE_BASE, PRIO_LIVE_ENH,
+    UNI_STREAM_BACKFILL, UNI_STREAM_LIVE_FRAME,
 };
 
+use super::path_health::{BackfillHealthTracker, FailoverReason, FailoverTarget};
 use super::session::SessionShared;
 
 const LIVE_SEND_STALL_TIMEOUT: Duration = Duration::from_millis(250);
 const LIVE_IRAP_HARD_STALL_TIMEOUT: Duration = Duration::from_millis(1200);
 const LIVE_ABR_CONGESTION_COOLDOWN: Duration = Duration::from_millis(800);
 const LIVE_ABR_STALL_COOLDOWN: Duration = Duration::from_millis(300);
-const CELLULAR_FAILOVER_STALL_TIMEOUT: Duration = Duration::from_millis(600);
-const CELLULAR_BACKFILL_STALL_TIMEOUT: Duration = Duration::from_millis(800);
 const BACKFILL_DRAIN_STREAMS: usize = 4;
 const BACKFILL_CHUNK_MAX_BYTES: usize = 1024 * 1024;
 const BACKFILL_CHUNK_MAX_FRAMES: usize = 32;
+
+#[inline]
+const fn backfill_stream_priority(has_sealed_unacked: bool) -> i32 {
+    if has_sealed_unacked {
+        PRIO_BACKFILL_SEALED
+    } else {
+        PRIO_BACKFILL
+    }
+}
+
+#[inline]
+fn live_failover_stall_timeout(shared: &SessionShared) -> Option<Duration> {
+    shared
+        .next_failover_target()
+        .map(FailoverTarget::live_stall_timeout)
+}
+
+#[inline]
+fn live_failover_deadline(
+    state: &LiveSenderState,
+    shared: &SessionShared,
+    now: Instant,
+) -> Option<Instant> {
+    let timeout = live_failover_stall_timeout(shared)?;
+    let st = state.stall_since?;
+    let mut deadline = st + timeout;
+    if let Some(rem) = shared.failover_cooldown_remaining() {
+        deadline = deadline.max(now + rem);
+    }
+    Some(deadline)
+}
+
+#[inline]
+fn backfill_health_deadline(
+    health: &BackfillHealthTracker,
+    shared: &SessionShared,
+    now: Instant,
+) -> Option<Instant> {
+    let target = shared.next_failover_target()?;
+    let mut deadline = health.next_check_deadline(now, target.is_cellular_fast())?;
+    if let Some(rem) = shared.failover_cooldown_remaining() {
+        deadline = deadline.max(now + rem);
+    }
+    Some(deadline)
+}
+
+#[inline]
+fn evaluate_backfill_health_failover(
+    health: &BackfillHealthTracker,
+    shared: &Arc<SessionShared>,
+    now: Instant,
+) -> bool {
+    let Some(target) = shared.next_failover_target() else {
+        return false;
+    };
+    let Some(reason) = health.evaluate(now, target.is_cellular_fast()) else {
+        return false;
+    };
+    shared.maybe_trigger_path_failover(reason)
+}
 
 #[inline]
 fn compute_live_stall_timeouts(srtt_us: u64) -> (Duration, Duration) {
@@ -261,7 +320,7 @@ impl LiveSenderState {
         &self,
         non_irap_timeout: Duration,
         irap_timeout: Duration,
-        can_failover: bool,
+        failover_deadline: Option<Instant>,
     ) -> Option<Instant> {
         let mut deadline: Option<Instant> = None;
         if let Some(t) = self.oldest_non_irap_sent() {
@@ -272,11 +331,9 @@ impl LiveSenderState {
             let d = t + irap_timeout;
             deadline = Some(deadline.map_or(d, |cur| cur.min(d)));
         }
-        if can_failover
-            && !self.in_flight.is_empty()
-            && let Some(st) = self.stall_since
+        if !self.in_flight.is_empty()
+            && let Some(d) = failover_deadline
         {
-            let d = st + CELLULAR_FAILOVER_STALL_TIMEOUT;
             deadline = Some(deadline.map_or(d, |cur| cur.min(d)));
         }
         deadline
@@ -288,15 +345,16 @@ impl LiveSenderState {
         op_is_irap: bool,
         non_irap_timeout: Duration,
         irap_timeout: Duration,
-        can_failover: bool,
+        failover_deadline: Option<Instant>,
     ) -> Instant {
         let mut deadline = op_started + if op_is_irap { irap_timeout } else { non_irap_timeout };
-        if let Some(d) = self.earliest_inflight_deadline(non_irap_timeout, irap_timeout, can_failover)
+        if let Some(d) =
+            self.earliest_inflight_deadline(non_irap_timeout, irap_timeout, failover_deadline)
         {
             deadline = deadline.min(d);
         }
-        if can_failover && let Some(st) = self.stall_since {
-            deadline = deadline.min(st + CELLULAR_FAILOVER_STALL_TIMEOUT);
+        if let Some(d) = failover_deadline {
+            deadline = deadline.min(d);
         }
         deadline
     }
@@ -337,9 +395,6 @@ impl LiveSenderState {
         if reset_drops > 0 {
             shared.ingest.record_dropped_live_frames(reset_drops);
         }
-        if self.in_flight.is_empty() {
-            self.stall_since = None;
-        }
         shared.ingest.drop_stale_non_irap_live();
         if mode == MODE_LIVE {
             if now.saturating_duration_since(self.last_abr_step_down) >= LIVE_ABR_STALL_COOLDOWN {
@@ -372,7 +427,6 @@ async fn drive_live_stream_op<F, T>(
     frame_is_irap: bool,
     non_irap_timeout: Duration,
     irap_timeout: Duration,
-    failover_reason: &'static str,
     op: F,
 ) -> LiveOpOutcome<T>
 where
@@ -386,12 +440,15 @@ where
     tokio::pin!(op);
     let mut failover_checked = false;
     loop {
+        let failover_deadline = (!failover_checked)
+            .then(|| live_failover_deadline(state, shared, Instant::now()))
+            .flatten();
         let wake_at = state.next_stall_deadline(
             op_started,
             frame_is_irap,
             non_irap_timeout,
             irap_timeout,
-            !failover_checked && shared.can_cellular_fast_failover(),
+            failover_deadline,
         );
         tokio::select! {
             _ = shutdown.cancelled() => return LiveOpOutcome::Shutdown,
@@ -402,10 +459,11 @@ where
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {
                 let tick_now = Instant::now();
                 if !failover_checked
-                    && state.stall_elapsed(tick_now) >= CELLULAR_FAILOVER_STALL_TIMEOUT
+                    && let Some(timeout) = live_failover_stall_timeout(shared)
+                    && state.stall_elapsed(tick_now) >= timeout
                 {
                     failover_checked = true;
-                    if shared.maybe_trigger_cellular_fast_failover(failover_reason) {
+                    if shared.maybe_trigger_path_failover(FailoverReason::LiveStall) {
                         return LiveOpOutcome::Failover;
                     }
                 }
@@ -485,8 +543,13 @@ pub(super) async fn run_live_sender_loop(
             .oldest_non_irap_sent()
             .map(|t| now.saturating_duration_since(t))
             .unwrap_or(Duration::ZERO);
-        if state.stall_elapsed(now) >= CELLULAR_FAILOVER_STALL_TIMEOUT
-            && shared.maybe_trigger_cellular_fast_failover("live_stall")
+        if mode != MODE_LIVE && mode != MODE_RECORD && state.in_flight.is_empty() {
+            state.stall_since = None;
+        }
+        if (!state.in_flight.is_empty() || snap.queued_frames > 0)
+            && let Some(timeout) = live_failover_stall_timeout(&shared)
+            && state.stall_elapsed(now) >= timeout
+            && shared.maybe_trigger_path_failover(FailoverReason::LiveStall)
         {
             return;
         }
@@ -531,7 +594,7 @@ pub(super) async fn run_live_sender_loop(
             let mut wake_deadline = state.earliest_inflight_deadline(
                 non_irap_timeout,
                 irap_timeout,
-                shared.can_cellular_fast_failover(),
+                live_failover_deadline(&state, &shared, now),
             );
             if mode == MODE_LIVE && link_healthy_for_step_up && cur_bitrate < target_live_bitrate {
                 let hs = *state.healthy_since.get_or_insert(now);
@@ -590,7 +653,6 @@ pub(super) async fn run_live_sender_loop(
             frame_is_irap,
             non_irap_timeout,
             irap_timeout,
-            "live_open_stall",
             conn.open_uni(),
         )
         .await
@@ -645,7 +707,6 @@ pub(super) async fn run_live_sender_loop(
             frame_is_irap,
             non_irap_timeout,
             irap_timeout,
-            "live_write_stall",
             send_stream.write_all_chunks(&mut chunks),
         )
         .await;
@@ -731,27 +792,27 @@ fn reclaim_acked_backfill_inflight(
     in_flight_bytes: &mut usize,
     last_acked_snapshot: &mut HashMap<u32, u32>,
     watermarks: &[(u32, u32)],
-) -> bool {
-    let mut ack_advanced = false;
+) -> u64 {
     for &(ep, wm) in watermarks {
         let prev = last_acked_snapshot.get(&ep).copied().unwrap_or(0);
         if wm > prev {
             last_acked_snapshot.insert(ep, wm);
-            ack_advanced = true;
         }
     }
+    let mut reclaimed_bytes = 0u64;
     sent_in_flight.retain(|&(ep, fid, sz)| {
         let acked = last_acked_snapshot.get(&ep).copied().unwrap_or(0);
         let still_exists = watermarks.iter().any(|&(w_ep, _)| w_ep == ep);
         if !still_exists || fid < acked {
             *in_flight_bytes = in_flight_bytes.saturating_sub(sz);
-            ack_advanced = true;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(sz as u64);
             false
         } else {
             true
         }
     });
-    ack_advanced
+    last_acked_snapshot.retain(|ep, _| watermarks.iter().any(|&(w_ep, _)| w_ep == *ep));
+    reclaimed_bytes
 }
 
 fn pop_next_retry_backfill_batch(
@@ -856,7 +917,7 @@ impl BackfillSenderState {
                     return BackfillWriteDisposition::Fatal;
                 }
                 if done.stalled {
-                    if shared.maybe_trigger_cellular_fast_failover("backfill_write_stall") {
+                    if shared.maybe_trigger_path_failover(FailoverReason::BackfillWriteStall) {
                         return BackfillWriteDisposition::Failover;
                     }
                     if let Some(meta) = meta
@@ -897,7 +958,7 @@ impl BackfillSenderState {
         if !frames.is_empty() {
             self.retry_batches.push_front((epoch, frames));
         }
-        shared.maybe_trigger_cellular_fast_failover("backfill_open_stall")
+        shared.maybe_trigger_path_failover(FailoverReason::BackfillOpenStall)
     }
 }
 
@@ -909,7 +970,7 @@ pub(super) async fn run_backfill_sender_loop(
     let mut st = BackfillSenderState::new();
     let mut active_writes: tokio::task::JoinSet<BackfillStreamWriteDone> =
         tokio::task::JoinSet::new();
-    let mut last_drain_progress = Instant::now();
+    let mut health = BackfillHealthTracker::new(Instant::now());
     let mut fatal_close = false;
 
     loop {
@@ -937,7 +998,7 @@ pub(super) async fn run_backfill_sender_loop(
 
         // Reclaim in-flight bytes acknowledged via HostMsg::ArchiveWatermark across all streams.
         let watermarks = shared.spool.acked_watermarks();
-        let ack_advanced = reclaim_acked_backfill_inflight(
+        let reclaimed_bytes = reclaim_acked_backfill_inflight(
             &mut st.sent_in_flight,
             &mut st.in_flight_bytes,
             &mut st.last_acked_snapshot,
@@ -949,19 +1010,29 @@ pub(super) async fn run_backfill_sender_loop(
         let (throttle_for_live_record, desired_streams, cap) =
             compute_backfill_pacing(&conn, is_streaming, has_sealed_unacked);
         let total_inflight = st.in_flight_bytes.saturating_add(st.pending_write_bytes);
-        if throttle_for_live_record || ack_advanced || total_inflight == 0 {
-            last_drain_progress = Instant::now();
-        }
-        if total_inflight >= cap || active_writes.len() >= desired_streams {
-            if !throttle_for_live_record
-                && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
-                && shared.maybe_trigger_cellular_fast_failover("backfill_watermark_stall")
-            {
-                break;
+        let now = Instant::now();
+        if !has_sealed_unacked {
+            health.reset(now);
+        } else if total_inflight > 0 {
+            health.note_active(now);
+            if reclaimed_bytes > 0 {
+                health.record_acked_bytes(now, reclaimed_bytes);
             }
-            let failover_deadline = (!throttle_for_live_record
-                && shared.can_cellular_fast_failover())
-            .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
+        } else if reclaimed_bytes > 0 && health.is_active() {
+            health.record_acked_bytes(now, reclaimed_bytes);
+        }
+
+        if has_sealed_unacked
+            && total_inflight > 0
+            && evaluate_backfill_health_failover(&health, &shared, now)
+        {
+            break;
+        }
+
+        if total_inflight >= cap || active_writes.len() >= desired_streams {
+            let failover_deadline = has_sealed_unacked
+                .then(|| backfill_health_deadline(&health, &shared, now))
+                .flatten();
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 Some(joined) = active_writes.join_next_with_id(), if !active_writes.is_empty() => {
@@ -1009,7 +1080,17 @@ pub(super) async fn run_backfill_sender_loop(
             {
                 Ok(BackfillBatchPoll::Batch { epoch, frames, .. }) => (epoch, frames),
                 Ok(BackfillBatchPoll::Wait(dur)) => {
-                    let wake = Instant::now() + dur;
+                    let wait_now = Instant::now();
+                    if !has_sealed_unacked || total_inflight == 0 {
+                        health.reset(wait_now);
+                    }
+                    let mut wake = wait_now + dur;
+                    if has_sealed_unacked
+                        && total_inflight > 0
+                        && let Some(fd) = backfill_health_deadline(&health, &shared, wait_now)
+                    {
+                        wake = wake.min(fd);
+                    }
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         Some(joined) = active_writes.join_next_with_id(), if !active_writes.is_empty() => {
@@ -1029,17 +1110,15 @@ pub(super) async fn run_backfill_sender_loop(
                     }
                 }
                 Ok(BackfillBatchPoll::Idle) => {
-                    if !throttle_for_live_record
-                        && total_inflight > 0
-                        && last_drain_progress.elapsed() >= CELLULAR_BACKFILL_STALL_TIMEOUT
-                        && shared.maybe_trigger_cellular_fast_failover("backfill_tail_stall")
-                    {
+                    let idle_now = Instant::now();
+                    if !has_sealed_unacked || total_inflight == 0 {
+                        health.reset(idle_now);
+                    } else if evaluate_backfill_health_failover(&health, &shared, idle_now) {
                         break;
                     }
-                    let failover_deadline = (!throttle_for_live_record
-                        && total_inflight > 0
-                        && shared.can_cellular_fast_failover())
-                    .then_some(last_drain_progress + CELLULAR_BACKFILL_STALL_TIMEOUT);
+                    let failover_deadline = (has_sealed_unacked && total_inflight > 0)
+                        .then(|| backfill_health_deadline(&health, &shared, idle_now))
+                        .flatten();
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         Some(joined) = active_writes.join_next_with_id(), if !active_writes.is_empty() => {
@@ -1073,9 +1152,20 @@ pub(super) async fn run_backfill_sender_loop(
 
         // Open a dedicated uni stream per batch and finish it immediately after write so
         // `stream.reset(0)` on a stalled batch can NEVER abort earlier unacked batches.
-        let use_stall_timeout = !throttle_for_live_record && shared.can_cellular_fast_failover();
-        let open_deadline =
-            use_stall_timeout.then(|| Instant::now() + CELLULAR_BACKFILL_STALL_TIMEOUT);
+        let stall_timeout = (!throttle_for_live_record)
+            .then(|| {
+                shared
+                    .next_failover_target()
+                    .map(FailoverTarget::backfill_stall_timeout)
+            })
+            .flatten();
+        let cooldown_rem = shared.failover_cooldown_remaining();
+        let open_deadline = stall_timeout.map(|dur| {
+            let open_now = Instant::now();
+            let eff = cooldown_rem.map_or(dur, |rem| dur.max(rem));
+            open_now + eff
+        });
+        let write_timeout = stall_timeout.map(|dur| cooldown_rem.map_or(dur, |rem| dur.max(rem)));
         let mut stream =
             match drive_backfill_open_op(&shutdown, open_deadline, conn.open_uni()).await {
                 BackfillOpenOutcome::Ready(Ok(s)) => s,
@@ -1092,15 +1182,11 @@ pub(super) async fn run_backfill_sender_loop(
                 }
             };
         let _ = stream.set_incremental(false);
-        let _ = stream.set_priority(PRIO_BACKFILL);
+        let _ = stream.set_priority(backfill_stream_priority(has_sealed_unacked));
 
         let handle = active_writes.spawn(async move {
-            if use_stall_timeout {
-                match tokio::time::timeout(
-                    CELLULAR_BACKFILL_STALL_TIMEOUT,
-                    stream.write_all_chunks(&mut chunks),
-                )
-                .await
+            if let Some(timeout_dur) = write_timeout {
+                match tokio::time::timeout(timeout_dur, stream.write_all_chunks(&mut chunks)).await
                 {
                     Ok(Ok(())) => {
                         let _ = stream.finish();
@@ -1145,6 +1231,9 @@ pub(super) async fn run_backfill_sender_loop(
             }
         });
         st.register_pending_write(handle.id(), epoch, batch_wire_bytes, frames);
+        if has_sealed_unacked {
+            health.note_active(Instant::now());
+        }
     }
 
     active_writes.abort_all();
@@ -1207,12 +1296,15 @@ mod tests {
     use iroh::endpoint::{RecvStream, presets};
     use iroh::{Endpoint, RelayMode, SecretKey};
 
+    use super::super::path_health::{
+        CELLULAR_STALL_TIMEOUT, CRAWL_WINDOW, DialPathOverride, RELAY_STALL_TIMEOUT,
+    };
     use super::*;
     use crate::mobile_client::pairing::SavedPairingRecord;
     use crate::mobile_client::session::{LumaMobileClient, MobileTestOptions};
     use crate::protocol::{
-        ALPN_LTP_V2, ClientConfig, LinkPathKind, LtpFrameHeader, MobileEvent, MobileEventListener,
-        TransportPolicy,
+        ALPN_LTP_V2, ClientConfig, IrohRelayMode, LinkPathKind, LtpFrameHeader, LumaRoutingMode,
+        MobileEvent, MobileEventListener, TransportPolicy,
     };
 
     #[test]
@@ -1384,19 +1476,40 @@ mod tests {
         let mut last_acked = HashMap::new();
 
         // Host watermark acknowledges contiguous 0..2 while 32..34 remain unacked at the front.
-        let advanced = reclaim_acked_backfill_inflight(
+        let reclaimed = reclaim_acked_backfill_inflight(
             &mut sent_in_flight,
             &mut in_flight_bytes,
             &mut last_acked,
             &[(7, 2)],
         );
-        assert!(advanced);
+        assert_eq!(reclaimed, 4096);
         assert_eq!(in_flight_bytes, 2048);
         assert_eq!(
             sent_in_flight.iter().map(|x| x.1).collect::<Vec<_>>(),
             vec![32, 33],
             "acked lower frame_ids behind an out-of-order front entry must be reclaimed"
         );
+
+        // Stale watermark that advances below in-flight frame_ids reclaims 0 bytes.
+        let reclaimed_none = reclaim_acked_backfill_inflight(
+            &mut sent_in_flight,
+            &mut in_flight_bytes,
+            &mut last_acked,
+            &[(7, 10)],
+        );
+        assert_eq!(reclaimed_none, 0);
+        assert_eq!(in_flight_bytes, 2048);
+
+        // Completed/removed epoch reclaims all remaining bytes cleanly.
+        let reclaimed_tail = reclaim_acked_backfill_inflight(
+            &mut sent_in_flight,
+            &mut in_flight_bytes,
+            &mut last_acked,
+            &[],
+        );
+        assert_eq!(reclaimed_tail, 2048);
+        assert_eq!(in_flight_bytes, 0);
+        assert!(last_acked.is_empty());
 
         // Retry batch filtering skips already-acked frames and completed epochs without cursor rewind.
         let mk_frame = |fid: u32| SpooledFrame {
@@ -1427,6 +1540,15 @@ mod tests {
             remaining.iter().map(|f| f.header.frame_id).collect::<Vec<_>>(),
             vec![2, 3]
         );
+    }
+
+    #[test]
+    fn backfill_stream_priority_promotes_sealed_epochs_above_live_base() {
+        let sealed_prio = backfill_stream_priority(true);
+        let active_prio = backfill_stream_priority(false);
+        assert_eq!(sealed_prio, PRIO_BACKFILL_SEALED);
+        assert_eq!(active_prio, PRIO_BACKFILL);
+        assert!(sealed_prio > PRIO_LIVE_BASE);
     }
 
     #[tokio::test]
@@ -1464,22 +1586,30 @@ mod tests {
             .path_kind
             .store(LinkPathKind::Lan.to_u8(), Ordering::Release);
         client.set_cellular_backup_interface(7);
-        assert!(client.shared.can_cellular_fast_failover());
+        assert_eq!(
+            client.shared.next_failover_target(),
+            Some(FailoverTarget::UdpRelay)
+        );
+        assert_eq!(
+            FailoverTarget::UdpRelay.backfill_stall_timeout(),
+            CELLULAR_STALL_TIMEOUT
+        );
+        assert_eq!(
+            FailoverTarget::RelayOnly.backfill_stall_timeout(),
+            RELAY_STALL_TIMEOUT
+        );
 
         let shutdown = CancellationToken::new();
+        let short_timeout = Duration::from_millis(80);
         let started = Instant::now();
         let outcome = drive_backfill_open_op(
             &shutdown,
-            Some(started + CELLULAR_BACKFILL_STALL_TIMEOUT),
+            Some(started + short_timeout),
             std::future::pending::<()>(),
         )
         .await;
         assert_eq!(outcome, BackfillOpenOutcome::Stalled);
-        assert!(
-            started.elapsed()
-                >= CELLULAR_BACKFILL_STALL_TIMEOUT.saturating_sub(Duration::from_millis(50)),
-            "open stall must wait for CELLULAR_BACKFILL_STALL_TIMEOUT"
-        );
+        assert!(started.elapsed() >= short_timeout.saturating_sub(Duration::from_millis(15)));
 
         let frame = SpooledFrame {
             header: LtpFrameHeader {
@@ -1501,9 +1631,13 @@ mod tests {
         let mut st = BackfillSenderState::new();
         assert!(
             st.handle_open_stall(&client.shared, 3, vec![frame]),
-            "stalled open/prelude must trigger cellular fast failover"
+            "stalled open/prelude must trigger unified path failover"
         );
-        assert!(client.shared.prefer_udp_relay_once.load(Ordering::Acquire));
+        assert_eq!(
+            client.shared.path_failover.lock().unwrap().dial_override,
+            DialPathOverride::PreferUdpRelayOnce
+        );
+        assert!(client.shared.is_direct_penalized());
         assert_eq!(st.retry_batches.len(), 1);
         assert_eq!(st.retry_batches[0].0, 3);
         assert_eq!(st.retry_batches[0].1[0].header.frame_id, 10);
@@ -1524,6 +1658,95 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn backfill_crawl_rate_triggers_low_goodput_failover_while_healthy_drain_never_triggers() {
+        struct NoopListener;
+        impl MobileEventListener for NoopListener {
+            fn on_event(&self, _event: MobileEvent) {}
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut opts = MobileTestOptions::loopback();
+        opts.iroh_relay_url = "https://relay.example.invalid:3340".into();
+        let client = LumaMobileClient::new_with_test_opts(
+            ClientConfig {
+                device_seed: String::new(),
+                storage_dir: dir.path().to_string_lossy().into_owned(),
+            },
+            opts,
+            Box::new(NoopListener),
+        )
+        .expect("mobile client");
+
+        let host_id = SecretKey::from_bytes(&[0x55; 32]).public();
+        *client.shared.saved_record.write().unwrap() = Some(SavedPairingRecord {
+            device_code: "123456789012".into(),
+            host_name: "PC".into(),
+            host_endpoint_id: host_id,
+            host_addrs: Vec::new(),
+            policy: TransportPolicy {
+                iroh_relay_mode: IrohRelayMode::Custom,
+                custom_iroh_relay_urls: vec!["https://relay.example.invalid:3340".into()],
+                iroh_relay_token: String::new(),
+                udp_relay_addr: "disabled".into(),
+                routing_mode: LumaRoutingMode::Auto,
+            },
+        });
+        client.shared.connected.store(true, Ordering::Release);
+        client
+            .shared
+            .path_kind
+            .store(LinkPathKind::Lan.to_u8(), Ordering::Release);
+        // Wi-Fi-only device (no cellular interface) gets RelayOnly target.
+        assert_eq!(
+            client.shared.next_failover_target(),
+            Some(FailoverTarget::RelayOnly)
+        );
+
+        let t0 = Instant::now();
+
+        // 1. Healthy 500 KB/s drain (250 KB every 500ms over 10s) must never trigger failover.
+        let mut healthy = BackfillHealthTracker::new(t0);
+        healthy.note_active(t0);
+        for step in 1..=20u64 {
+            let ts = t0 + Duration::from_millis(step * 500);
+            healthy.record_acked_bytes(ts, 250_000);
+            assert!(
+                !evaluate_backfill_health_failover(&healthy, &client.shared, ts),
+                "500 KB/s drain must never trigger failover at step {step}"
+            );
+        }
+        assert!(client.shared.connected.load(Ordering::Acquire));
+        assert!(!client.shared.is_direct_penalized());
+
+        // 2. Degraded 14 KB/s trickle (7 KB every 500ms) keeps resetting stall timeout, but
+        //    triggers BackfillLowGoodput failover cleanly at 6.0s on Wi-Fi-only client.
+        let mut crawl = BackfillHealthTracker::new(t0);
+        crawl.note_active(t0);
+        for step in 1..12u64 {
+            let ts = t0 + Duration::from_millis(step * 500);
+            crawl.record_acked_bytes(ts, 7_000);
+            assert!(!evaluate_backfill_health_failover(&crawl, &client.shared, ts));
+        }
+        let ts_6s = t0 + CRAWL_WINDOW;
+        assert_eq!(
+            crawl.evaluate(ts_6s, false),
+            Some(FailoverReason::BackfillLowGoodput)
+        );
+        assert!(evaluate_backfill_health_failover(
+            &crawl,
+            &client.shared,
+            ts_6s
+        ));
+        assert_eq!(
+            client.shared.path_failover.lock().unwrap().dial_override,
+            DialPathOverride::RelayOnly
+        );
+        assert!(client.shared.is_direct_penalized());
+
+        client.disconnect();
     }
 
     #[tokio::test]

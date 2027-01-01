@@ -39,6 +39,7 @@ use super::pairing::{
     PendingBindPrompt, load_cached_device_code, load_pairing, spawn_device_code_acquire_supervisor,
     spawn_unpaired_presence_supervisor,
 };
+use super::path_health::PathFailoverState;
 use super::supervisor::{handle_wake_knock, spawn_reconnect_supervisor};
 
 pub use super::pairing::SavedPairingRecord;
@@ -208,8 +209,7 @@ pub(super) struct SessionShared {
     pub(super) presence_task: Mutex<Option<JoinHandle<()>>>,
     pub(super) acquire_task: Mutex<Option<JoinHandle<()>>>,
     pub(super) mbb_requested: AtomicBool,
-    pub(super) prefer_udp_relay_once: AtomicBool,
-    pub(super) last_cellular_failover_mono_us: AtomicU64,
+    pub(super) path_failover: Mutex<PathFailoverState>,
     pub(super) reconnect_trigger_gen: AtomicU64,
     pub(super) last_wake_knock_mono_us: AtomicU64,
     pub(super) rt_handle: tokio::runtime::Handle,
@@ -509,6 +509,7 @@ impl LumaMobileClient {
         self.shared
             .version_mismatch_paused
             .store(false, Ordering::Release);
+        self.shared.clear_path_failover_penalties();
         spawn_device_code_acquire_supervisor(Arc::clone(&self.shared));
         if !self.shared.connected.load(Ordering::Acquire) {
             let bound_host_id = encode_endpoint_id(&saved.host_endpoint_id);
@@ -666,11 +667,15 @@ impl LumaMobileClient {
             .upsert(host_endpoint_id, parsed);
         if should_upgrade_mbb && !self.shared.version_mismatch_paused.load(Ordering::Acquire) {
             let cur_pk = LinkPathKind::from_u8(self.shared.path_kind.load(Ordering::Acquire));
-            let need_mbb = cur_pk != LinkPathKind::Lan;
+            let need_mbb = cur_pk != LinkPathKind::Lan && !self.shared.is_direct_penalized();
             if need_mbb {
                 self.shared.mbb_requested.store(true, Ordering::Release);
             }
-            self.shared.signal_reconnect_trigger(true, need_mbb);
+            if need_mbb || !self.shared.connected.load(Ordering::Acquire) {
+                self.shared.signal_reconnect_trigger(true, need_mbb);
+            } else {
+                self.shared.lan_notify.notify_waiters();
+            }
         } else {
             self.shared.lan_notify.notify_waiters();
         }
@@ -683,6 +688,7 @@ impl LumaMobileClient {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            self.shared.clear_path_failover_penalties();
         }
         let shared = Arc::clone(&self.shared);
         self.rt().spawn(async move {
@@ -693,9 +699,6 @@ impl LumaMobileClient {
             #[cfg(not(target_os = "ios"))]
             shared.lan_transport.notify_network_change();
             shared.udp_relay_transport.notify_network_change();
-            if clear_lan_addrs {
-                let _ = shared.maybe_trigger_cellular_fast_failover("lan_lost");
-            }
             let should_spawn = !shared.manual_disconnect.load(Ordering::Acquire)
                 && !shared.version_mismatch_paused.load(Ordering::Acquire)
                 && shared
@@ -713,6 +716,7 @@ impl LumaMobileClient {
 
     pub fn disconnect(&self) {
         self.shared.manual_disconnect.store(true, Ordering::Release);
+        self.shared.clear_path_failover_penalties();
         self.shared.stop_reconnect_supervisor();
         self.shared.stop_unpaired_presence_supervisor();
         self.shared.stop_device_code_acquire_supervisor();
@@ -870,8 +874,7 @@ impl LumaMobileClient {
             presence_task: Mutex::new(None),
             acquire_task: Mutex::new(None),
             mbb_requested: AtomicBool::new(false),
-            prefer_udp_relay_once: AtomicBool::new(false),
-            last_cellular_failover_mono_us: AtomicU64::new(0),
+            path_failover: Mutex::new(PathFailoverState::default()),
             reconnect_trigger_gen: AtomicU64::new(0),
             last_wake_knock_mono_us: AtomicU64::new(0),
             rt_handle,
@@ -953,12 +956,14 @@ impl Drop for LumaMobileClient {
 mod tests {
     use iroh::TransportAddr;
 
+    use super::super::path_health::{DialPathOverride, PATH_PENALTY_US};
     use super::*;
+    use crate::clock::clock_mono_us;
     use crate::protocol::TransportPolicy;
     use crate::transport_iroh::{encode_lumaudp2_addr, peer_short_id};
 
     #[test]
-    fn effective_udp_relay_addr_and_prefer_udp_relay_failover_dial_addr() {
+    fn effective_udp_relay_addr_and_failover_dial_overrides_and_penalties() {
         struct NoopListener;
         impl MobileEventListener for NoopListener {
             fn on_event(&self, _event: MobileEvent) {}
@@ -984,6 +989,7 @@ mod tests {
             storage_dir: dir2.path().to_string_lossy().into_owned(),
         };
         let mut opts = MobileTestOptions::loopback();
+        opts.iroh_relay_url = "https://relay.example.invalid:3340".to_string();
         opts.iroh_relay_token = "test-tok".to_string();
         opts.udp_relay_addr = "127.0.0.1:39411".to_string();
         let client = LumaMobileClient::new_with_test_opts(cfg2, opts, Box::new(NoopListener))
@@ -993,29 +999,110 @@ mod tests {
         let relay_sa: SocketAddr = "127.0.0.1:39411".parse().unwrap();
         let host_id = SecretKey::from_bytes(&[0x77; 32]).public();
         let lan_sa: SocketAddr = "192.168.1.50:39410".parse().unwrap();
-        let normal_dial = client
-            .shared
-            .build_dial_addr_with_mode(host_id, &[lan_sa], false);
+        let udp2_ta = TransportAddr::Custom(encode_lumaudp2_addr(relay_sa, peer_short_id(&host_id)));
+
+        let normal_dial = client.shared.build_dial_addr_with_override(
+            host_id,
+            &[lan_sa],
+            DialPathOverride::Normal,
+        );
         assert!(
             normal_dial.addrs.contains(&TransportAddr::Ip(lan_sa)),
             "normal dial should include LAN IP"
         );
-        let failover_dial = client
-            .shared
-            .build_dial_addr_with_mode(host_id, &[lan_sa], true);
+        assert!(normal_dial.addrs.contains(&udp2_ta));
         assert!(
-            !failover_dial.addrs.contains(&TransportAddr::Ip(lan_sa)),
-            "5G failover dial must omit dead LAN IP"
-        );
-        assert!(
-            failover_dial
+            normal_dial
                 .addrs
-                .contains(&TransportAddr::Custom(encode_lumaudp2_addr(
-                    relay_sa,
-                    peer_short_id(&host_id),
-                ))),
-            "5G failover dial must target LUMAUDP2"
+                .iter()
+                .any(|a| matches!(a, TransportAddr::Relay(_)))
         );
+
+        let udp_failover_dial = client.shared.build_dial_addr_with_override(
+            host_id,
+            &[lan_sa],
+            DialPathOverride::PreferUdpRelayOnce,
+        );
+        assert!(
+            !udp_failover_dial.addrs.contains(&TransportAddr::Ip(lan_sa)),
+            "PreferUdpRelayOnce dial must omit degraded LAN IP"
+        );
+        assert!(
+            udp_failover_dial.addrs.contains(&udp2_ta),
+            "PreferUdpRelayOnce dial must target LUMAUDP2"
+        );
+
+        let relay_only_dial = client.shared.build_dial_addr_with_override(
+            host_id,
+            &[lan_sa],
+            DialPathOverride::RelayOnly,
+        );
+        assert!(!relay_only_dial.addrs.contains(&TransportAddr::Ip(lan_sa)));
+        assert!(relay_only_dial.addrs.contains(&udp2_ta));
+        assert!(
+            relay_only_dial
+                .addrs
+                .iter()
+                .any(|a| matches!(a, TransportAddr::Relay(_)))
+        );
+
+        let iroh_only_dial = client.shared.build_dial_addr_with_override(
+            host_id,
+            &[lan_sa],
+            DialPathOverride::IrohRelayOnly,
+        );
+        assert!(!iroh_only_dial.addrs.contains(&TransportAddr::Ip(lan_sa)));
+        assert!(!iroh_only_dial.addrs.contains(&udp2_ta));
+        assert!(
+            iroh_only_dial
+                .addrs
+                .iter()
+                .any(|a| matches!(a, TransportAddr::Relay(_))),
+            "IrohRelayOnly dial must target IrohRelay exclusively"
+        );
+
+        // Active direct & UDP relay penalties suppress degraded paths even on Normal dial.
+        let now_us = (clock_mono_us().max(0) as u64).max(1);
+        {
+            let mut pf = client.shared.path_failover.lock().unwrap();
+            pf.direct_penalty_until_mono_us = now_us + PATH_PENALTY_US;
+        }
+        let penalized_direct = client.shared.build_dial_addr_with_override(
+            host_id,
+            &[lan_sa],
+            DialPathOverride::Normal,
+        );
+        assert!(!penalized_direct.addrs.contains(&TransportAddr::Ip(lan_sa)));
+        assert!(penalized_direct.addrs.contains(&udp2_ta));
+
+        {
+            let mut pf = client.shared.path_failover.lock().unwrap();
+            pf.udp_relay_penalty_until_mono_us = now_us + PATH_PENALTY_US;
+        }
+        let penalized_both = client.shared.build_dial_addr_with_override(
+            host_id,
+            &[lan_sa],
+            DialPathOverride::Normal,
+        );
+        assert!(!penalized_both.addrs.contains(&TransportAddr::Ip(lan_sa)));
+        assert!(!penalized_both.addrs.contains(&udp2_ta));
+        assert!(
+            penalized_both
+                .addrs
+                .iter()
+                .any(|a| matches!(a, TransportAddr::Relay(_)))
+        );
+
+        // Clearing penalties restores normal LAN + LUMAUDP2 dialing.
+        client.shared.clear_path_failover_penalties();
+        let restored = client.shared.build_dial_addr_with_override(
+            host_id,
+            &[lan_sa],
+            DialPathOverride::Normal,
+        );
+        assert!(restored.addrs.contains(&TransportAddr::Ip(lan_sa)));
+        assert!(restored.addrs.contains(&udp2_ta));
+
         client.disconnect();
     }
 

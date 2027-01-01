@@ -15,8 +15,9 @@ pub const LUMA_MDNS_SERVICE_NAME: &str = "luma1";
 pub const LUMA_LAN_DEFAULT_PORT: u16 = 39410;
 pub const LUMA_UDP_RELAY_DEFAULT_PORT: u16 = 39411;
 
-/// Fixed 4-class QUIC unidirectional stream priorities (`set_incremental(false)`).
+/// Fixed QUIC unidirectional stream priorities (`set_incremental(false)`).
 pub const PRIO_CONTROL: i32 = 30;
+pub const PRIO_BACKFILL_SEALED: i32 = 25;
 pub const PRIO_LIVE_BASE: i32 = 20;
 pub const PRIO_LIVE_ENH: i32 = 10;
 pub const PRIO_BACKFILL: i32 = 0;
@@ -2027,6 +2028,12 @@ pub enum NetHostEvent {
         epoch: u32,
         device_id: String,
         progress: TrackDrainProgress,
+    },
+    ExclusiveDrainUpdated {
+        device_id: String,
+        epoch: u32,
+        active: bool,
+        deadline_mono_ms: Option<u64>,
     },
     StorageFull {
         device_id: String,

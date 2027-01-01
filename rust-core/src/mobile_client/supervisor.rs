@@ -33,6 +33,9 @@ use super::pairing::{
     MobileBindAcceptor, SavedPairingRecord, apply_remote_unpair,
     spawn_device_code_acquire_supervisor,
 };
+use super::path_health::{
+    DialPathOverride, FailoverReason, FailoverTarget, resolve_failover_target,
+};
 use super::senders::{run_backfill_sender_loop, run_live_sender_loop};
 use super::session::{
     ActiveConnectionHandles, PersistentNode, SessionShared, lan_key_matches_host,
@@ -54,10 +57,14 @@ const FREEZE_DIAL_OVERSHOOT_MARGIN: Duration = Duration::from_millis(1500);
 const FREEZE_SLEEP_OVERSHOOT_MARGIN: Duration = Duration::from_secs(2);
 const WAKE_KNOCK_CLIENT_COOLDOWN_US: u64 = 2_000_000;
 const MBB_OLD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
-const CELLULAR_FAILOVER_COOLDOWN_US: u64 = 2_000_000;
 const RELAY_LAN_UPGRADE_INITIAL_INTERVAL: Duration = Duration::from_secs(10);
 const RELAY_LAN_UPGRADE_MAX_INTERVAL: Duration = Duration::from_secs(60);
 const MBB_LAN_PROBE_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[inline]
+fn now_mono_us() -> u64 {
+    (clock_mono_us().max(0) as u64).max(1)
+}
 
 #[inline]
 fn next_relay_lan_probe_interval(current: Duration) -> Duration {
@@ -201,6 +208,9 @@ impl SessionShared {
             return false;
         }
         self.path_selector.set_routing_mode(routing);
+        if saved_opt.is_none() {
+            self.clear_path_failover_penalties();
+        }
         self.udp_relay_transport
             .set_relay_config(udp_addr, udp_token);
         true
@@ -364,16 +374,16 @@ impl SessionShared {
         host_id: EndpointId,
         base_addrs: &[SocketAddr],
     ) -> EndpointAddr {
-        self.build_dial_addr_with_mode(host_id, base_addrs, false)
+        self.build_dial_addr_with_override(host_id, base_addrs, DialPathOverride::Normal)
     }
 
-    pub(super) fn build_dial_addr_with_mode(
+    pub(super) fn build_dial_addr_with_override(
         &self,
         host_id: EndpointId,
         base_addrs: &[SocketAddr],
-        prefer_udp_relay: bool,
+        dial_override: DialPathOverride,
     ) -> EndpointAddr {
-        self.build_dial_addr_inner(host_id, base_addrs, prefer_udp_relay, false)
+        self.build_dial_addr_inner(host_id, base_addrs, dial_override, false)
     }
 
     pub(super) fn build_lan_probe_dial_addr(
@@ -381,14 +391,14 @@ impl SessionShared {
         host_id: EndpointId,
         base_addrs: &[SocketAddr],
     ) -> EndpointAddr {
-        self.build_dial_addr_inner(host_id, base_addrs, false, true)
+        self.build_dial_addr_inner(host_id, base_addrs, DialPathOverride::Normal, true)
     }
 
     fn build_dial_addr_inner(
         &self,
         host_id: EndpointId,
         base_addrs: &[SocketAddr],
-        prefer_udp_relay: bool,
+        dial_override: DialPathOverride,
         direct_only_if_present: bool,
     ) -> EndpointAddr {
         let mut merged = EndpointAddr::new(host_id);
@@ -400,8 +410,21 @@ impl SessionShared {
         let force_relay = saved_opt
             .as_ref()
             .is_some_and(|r| r.policy.routing_mode == LumaRoutingMode::ForceRelay);
+        let now_us = now_mono_us();
+        let (direct_penalized, udp_relay_penalized) = {
+            let st = self
+                .path_failover
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                st.is_direct_penalized(now_us),
+                st.is_udp_relay_penalized(now_us),
+            )
+        };
+        let allow_direct =
+            !force_relay && !direct_penalized && dial_override == DialPathOverride::Normal;
 
-        if !force_relay && !prefer_udp_relay && !self.test_opts.clear_ip_transports {
+        if allow_direct && !self.test_opts.clear_ip_transports {
             let lan_guard = self.lan_addrs.lock().unwrap_or_else(|e| e.into_inner());
             let mut fresh_addrs: Vec<SocketAddr> = Vec::new();
             let mut fresh_ips: Vec<IpAddr> = Vec::new();
@@ -450,13 +473,17 @@ impl SessionShared {
         }
 
         #[cfg(any(test, feature = "host", feature = "test-utils"))]
-        if !self.test_opts.extra_custom_transports.is_empty() {
+        if allow_direct && !self.test_opts.extra_custom_transports.is_empty() {
             merged.addrs.insert(TransportAddr::Custom(
                 crate::impairment::encode_sim_addr(host_id),
             ));
         }
 
-        if let Some(udp_sa) = self.udp_relay_transport.relay_addr() {
+        let allow_udp_relay = dial_override != DialPathOverride::IrohRelayOnly
+            && (!udp_relay_penalized || dial_override == DialPathOverride::PreferUdpRelayOnce);
+        if allow_udp_relay
+            && let Some(udp_sa) = self.udp_relay_transport.relay_addr()
+        {
             merged.addrs.insert(TransportAddr::Custom(encode_lumaudp2_addr(
                 udp_sa,
                 peer_short_id(&host_id),
@@ -564,6 +591,7 @@ impl SessionShared {
             || !self.connected.load(Ordering::Acquire)
             || !matches!(active_pk, LinkPathKind::IrohRelay | LinkPathKind::UdpRelay)
             || self.spool.has_sealed_unacked()
+            || self.is_direct_penalized()
         {
             return false;
         }
@@ -600,28 +628,87 @@ impl SessionShared {
         ) && !saved.host_addrs.is_empty()
     }
 
-    pub(super) fn can_cellular_fast_failover(&self) -> bool {
-        let now_us = (clock_mono_us().max(0) as u64).max(1);
-        let prev = self.last_cellular_failover_mono_us.load(Ordering::Acquire);
-        if prev != 0 && now_us.saturating_sub(prev) < CELLULAR_FAILOVER_COOLDOWN_US {
-            return false;
-        }
-        self.connected.load(Ordering::Acquire)
-            && !self.manual_disconnect.load(Ordering::Acquire)
-            && self.udp_relay_transport.cellular_bind_target() > 0
-            && self.udp_relay_transport.relay_addr().is_some()
-            && LinkPathKind::from_u8(self.path_kind.load(Ordering::Acquire))
-                != LinkPathKind::UdpRelay
-            && self
-                .saved_record
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
+    pub(super) fn clear_path_failover_penalties(&self) {
+        self.path_failover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_penalties();
+        self.path_selector.set_direct_suppressed_until(0);
+        self.path_selector.set_udp_relay_suppressed_until(0);
     }
 
-    /// Fast-switches off a stalled or lost non-`UdpRelay` connection onto the pre-warmed 5G
-    /// `LUMAUDP2` transport. Closes the dead connection first so `iroh 1.7.0`'s `RemoteStateActor`
-    /// clears `selected_path = None` and routes the replacement QUIC Initial directly over 5G.
+    pub(super) fn is_direct_penalized(&self) -> bool {
+        let now_us = now_mono_us();
+        self.path_failover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_direct_penalized(now_us)
+    }
+
+    pub(super) fn failover_cooldown_remaining(&self) -> Option<Duration> {
+        let now_us = now_mono_us();
+        self.path_failover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cooldown_remaining(now_us)
+    }
+
+    fn take_dial_override(&self) -> DialPathOverride {
+        self.path_failover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_dial_override()
+    }
+
+    fn has_iroh_relay_configured(&self, saved: &SavedPairingRecord) -> bool {
+        if self.path_selector.is_iroh_relay_severed() {
+            return false;
+        }
+        match saved.policy.iroh_relay_mode {
+            IrohRelayMode::Disabled => false,
+            IrohRelayMode::Default => {
+                let url = default_iroh_relay_url();
+                !url.is_empty() && url.parse::<iroh::RelayUrl>().is_ok()
+            }
+            IrohRelayMode::Custom => saved
+                .policy
+                .custom_iroh_relay_urls
+                .iter()
+                .any(|raw| raw.trim().parse::<iroh::RelayUrl>().is_ok()),
+        }
+    }
+
+    pub(super) fn next_failover_target(&self) -> Option<FailoverTarget> {
+        if !self.connected.load(Ordering::Acquire) || self.manual_disconnect.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let saved = self
+            .saved_record
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let now_us = now_mono_us();
+        let udp_relay_penalized = self
+            .path_failover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_udp_relay_penalized(now_us);
+        let current_path = LinkPathKind::from_u8(self.path_kind.load(Ordering::Acquire));
+        let has_any_udp_relay =
+            !udp_relay_penalized && self.udp_relay_transport.relay_addr().is_some();
+        let has_cellular_udp_relay =
+            has_any_udp_relay && self.udp_relay_transport.cellular_bind_target() > 0;
+        let has_iroh_relay = self.has_iroh_relay_configured(&saved);
+        resolve_failover_target(
+            current_path,
+            saved.policy.routing_mode,
+            has_cellular_udp_relay,
+            has_any_udp_relay,
+            has_iroh_relay,
+        )
+    }
+
     pub(super) fn signal_reconnect_trigger(
         self: &Arc<Self>,
         clear_penalty: bool,
@@ -637,35 +724,78 @@ impl SessionShared {
         self.lan_notify.notify_waiters();
     }
 
-    pub(super) fn maybe_trigger_cellular_fast_failover(
+    /// Unified all-path failover replacing a stalled or low-goodput session with the next healthy
+    /// escape path (`UdpRelay`, `RelayOnly`, or `IrohRelayOnly`), applying a 25s penalty window to
+    /// both dial address construction and `LumaPathSelector` so `iroh`'s cached `RemoteStateActor`
+    /// paths cannot drag the connection back onto the impaired path before penalty expiry.
+    pub(super) fn maybe_trigger_path_failover(
         self: &Arc<Self>,
-        reason: &'static str,
+        reason: FailoverReason,
     ) -> bool {
-        if !self.can_cellular_fast_failover() {
-            return false;
-        }
-        let now_us = (clock_mono_us().max(0) as u64).max(1);
-        let prev = self.last_cellular_failover_mono_us.load(Ordering::Acquire);
-        if prev != 0 && now_us.saturating_sub(prev) < CELLULAR_FAILOVER_COOLDOWN_US {
-            return false;
-        }
-        if self
-            .last_cellular_failover_mono_us
-            .compare_exchange(prev, now_us, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        if !self.connected.load(Ordering::Acquire) || self.manual_disconnect.load(Ordering::Acquire)
         {
             return false;
         }
+        let Some(saved) = self
+            .saved_record
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        let current_path = LinkPathKind::from_u8(self.path_kind.load(Ordering::Acquire));
+        let has_iroh_relay = self.has_iroh_relay_configured(&saved);
+        let has_udp_relay_addr = self.udp_relay_transport.relay_addr().is_some();
+        let has_cellular_bind = self.udp_relay_transport.cellular_bind_target() > 0;
+        let now_us = now_mono_us();
+
+        let (target, direct_until, udp_until) = {
+            let mut st = self
+                .path_failover
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.is_in_cooldown(now_us) {
+                return false;
+            }
+            let udp_relay_penalized = st.is_udp_relay_penalized(now_us);
+            let has_any_udp_relay = !udp_relay_penalized && has_udp_relay_addr;
+            let has_cellular_udp_relay = has_any_udp_relay && has_cellular_bind;
+            let Some(target) = resolve_failover_target(
+                current_path,
+                saved.policy.routing_mode,
+                has_cellular_udp_relay,
+                has_any_udp_relay,
+                has_iroh_relay,
+            ) else {
+                return false;
+            };
+            st.record_failover(target, now_us);
+            (
+                target,
+                st.direct_penalty_until_mono_us,
+                st.udp_relay_penalty_until_mono_us,
+            )
+        };
+
+        self.path_selector.set_direct_suppressed_until(direct_until);
+        self.path_selector.set_udp_relay_suppressed_until(udp_until);
+
         info!(
-            reason,
-            "triggering fast 5G LUMAUDP2 failover (replacing stalled non-UDP-relay connection)"
+            reason = reason.as_str(),
+            from_path = ?current_path,
+            target = ?target,
+            "triggering unified path failover (replacing degraded session)"
         );
-        if !self.udp_relay_transport.is_connected() {
+        if matches!(target, FailoverTarget::UdpRelay | FailoverTarget::RelayOnly)
+            && has_udp_relay_addr
+            && !self.udp_relay_transport.is_connected()
+        {
             self.udp_relay_transport.refresh_registration();
         }
+        self.mbb_requested.store(false, Ordering::Release);
         self.short_session_backoff_ms.store(0, Ordering::Release);
-        self.prefer_udp_relay_once.store(true, Ordering::Release);
-        self.teardown_session_only_sync(b"cellular_failover");
+        self.teardown_session_only_sync(b"path_failover");
         let s = Arc::clone(self);
         self.rt_handle.spawn(async move {
             // Brief yield lets iroh RemoteStateActor observe OnClosed and clear selected_path.
@@ -760,7 +890,11 @@ pub(super) fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
             };
 
             let is_connected = s.connected.load(Ordering::Acquire);
-            let mbb_wanted = s.mbb_requested.swap(false, Ordering::AcqRel);
+            let cur_pk = LinkPathKind::from_u8(s.path_kind.load(Ordering::Acquire));
+            let mbb_wanted = s.mbb_requested.swap(false, Ordering::AcqRel)
+                && !(is_connected
+                    && s.is_direct_penalized()
+                    && matches!(cur_pk, LinkPathKind::IrohRelay | LinkPathKind::UdpRelay));
             if is_connected && !mbb_wanted {
                 break;
             }
@@ -850,10 +984,11 @@ pub(super) fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
                 ReconnectCycleAction::Dial {
                     timeout: dial_timeout,
                 } => {
-                    let prefer_udp_relay = s.prefer_udp_relay_once.swap(false, Ordering::AcqRel);
+                    let dial_override = s.take_dial_override();
                     let relay_mbb_upgrade_only = is_connected
                         && mbb_wanted
-                        && !prefer_udp_relay
+                        && dial_override == DialPathOverride::Normal
+                        && !s.is_direct_penalized()
                         && matches!(
                             LinkPathKind::from_u8(s.path_kind.load(Ordering::Acquire)),
                             LinkPathKind::IrohRelay | LinkPathKind::UdpRelay
@@ -865,10 +1000,10 @@ pub(super) fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
                         )
                     } else {
                         (
-                            s.build_dial_addr_with_mode(
+                            s.build_dial_addr_with_override(
                                 saved.host_endpoint_id,
                                 &saved.host_addrs,
-                                prefer_udp_relay,
+                                dial_override,
                             ),
                             dial_timeout,
                         )
@@ -931,6 +1066,7 @@ pub(super) fn spawn_reconnect_supervisor(shared: Arc<SessionShared>) {
                                             continue;
                                         }
                                         Err(HelloError::UntrustedHost) => {
+                                            s.clear_path_failover_penalties();
                                             apply_remote_unpair(&s, false).await;
                                             break;
                                         }
@@ -1384,7 +1520,7 @@ fn activate_ltp_v2_session(
             })
         };
 
-        // Task 5: Record Backfill Uni-Stream Sender (`PRIO_BACKFILL = 0`)
+        // Task 5: Record Backfill Uni-Stream Sender (`PRIO_BACKFILL_SEALED = 25` / `PRIO_BACKFILL = 0`)
         let backfill_task = {
             let s = Arc::clone(&shared);
             let tok = shutdown.clone();
@@ -1586,6 +1722,7 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
                             prev_path = ?cur_pk,
                             "switching active session from ForceRelay to Auto via MBB upgrade"
                         );
+                        shared.clear_path_failover_penalties();
                         shared.mbb_requested.store(true, Ordering::Release);
                         shared.signal_reconnect_trigger(true, true);
                     }
@@ -1593,6 +1730,7 @@ async fn handle_host_ctrl_msg(shared: &Arc<SessionShared>, msg: HostMsg) {
             }
         }
         HostMsg::Unpair => {
+            shared.clear_path_failover_penalties();
             apply_remote_unpair(shared, true).await;
         }
         HostMsg::Heartbeat | HostMsg::BindRequest { .. } | HostMsg::HelloAck { .. } => {}
@@ -2161,11 +2299,208 @@ mod tests {
                 .shared
                 .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay)
         );
+        // Full watermark completion resumes probe once direct penalty is not active.
         client.shared.spool.update_watermark(1, 1, true);
         assert!(
             client
                 .shared
                 .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay)
+        );
+
+        // Active 25s direct penalty suppresses MBB probes and auto-resumes upon expiry.
+        let now_us = now_mono_us();
+        {
+            let mut pf = client.shared.path_failover.lock().unwrap();
+            pf.direct_penalty_until_mono_us = now_us + super::super::path_health::PATH_PENALTY_US;
+        }
+        assert!(
+            !client
+                .shared
+                .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay),
+            "MBB probe must stay quiet during active 25s direct penalty window"
+        );
+        assert!(
+            !client
+                .shared
+                .should_probe_lan_mbb_upgrade(LinkPathKind::UdpRelay)
+        );
+        {
+            let mut pf = client.shared.path_failover.lock().unwrap();
+            pf.direct_penalty_until_mono_us = now_us.saturating_sub(1);
+        }
+        assert!(
+            client
+                .shared
+                .should_probe_lan_mbb_upgrade(LinkPathKind::IrohRelay),
+            "MBB probe must resume automatically once direct penalty expires"
+        );
+
+        client.disconnect();
+    }
+
+    #[test]
+    fn unified_path_failover_handles_wifi_only_relay_udp_to_iroh_and_penalty_clearing() {
+        struct NoopListener;
+        impl MobileEventListener for NoopListener {
+            fn on_event(&self, _event: MobileEvent) {}
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut opts = MobileTestOptions::loopback();
+        opts.iroh_relay_url = "https://relay.example.invalid:3340".into();
+        opts.iroh_relay_token = "tok".into();
+        opts.udp_relay_addr = "127.0.0.1:39411".into();
+        let client = LumaMobileClient::new_with_test_opts(
+            ClientConfig {
+                device_seed: String::new(),
+                storage_dir: dir.path().to_string_lossy().into_owned(),
+            },
+            opts,
+            Box::new(NoopListener),
+        )
+        .expect("mobile client");
+
+        let host_id = SecretKey::from_bytes(&[0x44; 32]).public();
+        let lan_sa: SocketAddr = "192.168.50.9:39410".parse().unwrap();
+        *client.shared.saved_record.write().unwrap() = Some(SavedPairingRecord {
+            device_code: "123456789012".into(),
+            host_name: "Desk".into(),
+            host_endpoint_id: host_id,
+            host_addrs: vec![lan_sa],
+            policy: TransportPolicy {
+                iroh_relay_mode: IrohRelayMode::Custom,
+                custom_iroh_relay_urls: vec!["https://relay.example.invalid:3340".into()],
+                iroh_relay_token: "tok".into(),
+                udp_relay_addr: "127.0.0.1:39411".into(),
+                routing_mode: LumaRoutingMode::Auto,
+            },
+        });
+        client.shared.connected.store(true, Ordering::Release);
+        client
+            .shared
+            .path_kind
+            .store(LinkPathKind::Lan.to_u8(), Ordering::Release);
+
+        // 1. Wi-Fi-only device (no cellular interface) on Lan fails over to RelayOnly.
+        assert_eq!(
+            client.shared.next_failover_target(),
+            Some(FailoverTarget::RelayOnly)
+        );
+        assert!(
+            client
+                .shared
+                .maybe_trigger_path_failover(FailoverReason::BackfillLowGoodput)
+        );
+        {
+            let pf = client.shared.path_failover.lock().unwrap();
+            assert_eq!(pf.dial_override, DialPathOverride::RelayOnly);
+            assert!(pf.direct_penalty_until_mono_us > now_mono_us());
+            assert_eq!(pf.udp_relay_penalty_until_mono_us, 0);
+        }
+        assert!(
+            client
+                .shared
+                .path_selector
+                .is_direct_suppressed_at(now_mono_us()),
+            "LumaPathSelector must suppress direct paths during 25s penalty"
+        );
+        assert!(
+            !client
+                .shared
+                .path_selector
+                .is_udp_relay_suppressed_at(now_mono_us())
+        );
+
+        // 2. Cooldown blocks immediate second failover even after simulated reconnect.
+        client.shared.connected.store(true, Ordering::Release);
+        client
+            .shared
+            .path_kind
+            .store(LinkPathKind::UdpRelay.to_u8(), Ordering::Release);
+        assert!(
+            !client
+                .shared
+                .maybe_trigger_path_failover(FailoverReason::BackfillWatermarkStall),
+            "4s cooldown must block immediate back-to-back failover"
+        );
+
+        // 3. After cooldown expires, UdpRelay -> IrohRelayOnly suppresses both direct & LUMAUDP2.
+        {
+            let mut pf = client.shared.path_failover.lock().unwrap();
+            pf.last_failover_mono_us =
+                now_mono_us().saturating_sub(super::super::path_health::FAILOVER_COOLDOWN_US + 1);
+        }
+        assert_eq!(
+            client.shared.next_failover_target(),
+            Some(FailoverTarget::IrohRelayOnly)
+        );
+        assert!(
+            client
+                .shared
+                .maybe_trigger_path_failover(FailoverReason::BackfillWatermarkStall)
+        );
+        {
+            let pf = client.shared.path_failover.lock().unwrap();
+            assert_eq!(pf.dial_override, DialPathOverride::IrohRelayOnly);
+            assert!(pf.udp_relay_penalty_until_mono_us > now_mono_us());
+        }
+        assert!(
+            client
+                .shared
+                .path_selector
+                .is_udp_relay_suppressed_at(now_mono_us()),
+            "LumaPathSelector must suppress LUMAUDP2 after UdpRelay -> IrohRelayOnly failover"
+        );
+
+        // 4. Last-resort IrohRelay never self-kills.
+        client.shared.connected.store(true, Ordering::Release);
+        client
+            .shared
+            .path_kind
+            .store(LinkPathKind::IrohRelay.to_u8(), Ordering::Release);
+        assert_eq!(client.shared.next_failover_target(), None);
+        assert!(
+            !client
+                .shared
+                .maybe_trigger_path_failover(FailoverReason::LiveStall)
+        );
+
+        // 5. notify_network_change(true) and connect_saved_host() clear penalties and selector suppression.
+        client.notify_network_change(true);
+        assert!(!client.shared.is_direct_penalized());
+        assert!(
+            !client
+                .shared
+                .path_selector
+                .is_direct_suppressed_at(now_mono_us())
+        );
+        assert!(
+            !client
+                .shared
+                .path_selector
+                .is_udp_relay_suppressed_at(now_mono_us())
+        );
+
+        // Set penalties again and verify connect_saved_host clears them too.
+        {
+            let mut pf = client.shared.path_failover.lock().unwrap();
+            pf.record_failover(FailoverTarget::IrohRelayOnly, now_mono_us());
+            client
+                .shared
+                .path_selector
+                .set_direct_suppressed_until(pf.direct_penalty_until_mono_us);
+            client
+                .shared
+                .path_selector
+                .set_udp_relay_suppressed_until(pf.udp_relay_penalty_until_mono_us);
+        }
+        client.connect_saved_host().expect("connect_saved_host");
+        assert!(!client.shared.is_direct_penalized());
+        assert!(
+            !client
+                .shared
+                .path_selector
+                .is_udp_relay_suppressed_at(now_mono_us())
         );
 
         client.disconnect();

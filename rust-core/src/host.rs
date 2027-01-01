@@ -70,6 +70,16 @@ const UNI_PRELUDE_TIMEOUT: Duration = Duration::from_secs(15);
 const HOST_INGEST_QUEUE_CAPACITY: usize = 4096;
 const UNPAIR_FORCE_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 const STALE_BACKFILL_DRAINED_COOLDOWN: Duration = Duration::from_millis(500);
+const DEFAULT_POST_RECORD_DRAIN_TIMEOUT_SECS: u32 = 60;
+const MAX_POST_RECORD_DRAIN_TIMEOUT_SECS: u32 = 300;
+
+#[inline]
+fn is_track_drain_complete(progress: TrackDrainProgress) -> bool {
+    progress.track_finished
+        && progress
+            .expected_total_frames
+            .is_some_and(|exp| progress.contiguous_frames >= exp)
+}
 
 /// Single authoritative startup outcome of loading `state/paired_devices.json`,
 /// shared by `DeviceStore` and `LumaHost` to prevent split-brain reads or destructive overwrites.
@@ -222,6 +232,7 @@ pub struct LumaHostConfig {
     pub custom_transports: Vec<Arc<dyn CustomTransport>>,
     pub clear_ip_transports: bool,
     pub enable_test_impairment: bool,
+    pub post_record_drain_timeout_secs: u32,
 }
 
 impl std::fmt::Debug for LumaHostConfig {
@@ -235,6 +246,10 @@ impl std::fmt::Debug for LumaHostConfig {
             .field("udp_relay_addr", &self.udp_relay_addr)
             .field("routing_mode", &self.routing_mode)
             .field("enable_test_impairment", &self.enable_test_impairment)
+            .field(
+                "post_record_drain_timeout_secs",
+                &self.post_record_drain_timeout_secs,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -261,6 +276,7 @@ impl Default for LumaHostConfig {
             custom_transports: Vec::new(),
             clear_ip_transports: false,
             enable_test_impairment: false,
+            post_record_drain_timeout_secs: DEFAULT_POST_RECORD_DRAIN_TIMEOUT_SECS,
         }
     }
 }
@@ -304,6 +320,14 @@ struct UnpairedLanHint {
     seen_at: Instant,
 }
 
+struct DrainingRecordState {
+    epoch: u32,
+    store: Arc<UnifiedSessionStore>,
+    deadline: Instant,
+    deadline_mono_ms: u64,
+    exclusive_devices: HashSet<String>,
+}
+
 struct HostShared {
     config: RwLock<LumaHostConfig>,
     endpoint: Endpoint,
@@ -319,7 +343,9 @@ struct HostShared {
     active_mode: AtomicU8,
     next_bind_req_id: AtomicU64,
     store: RwLock<Arc<UnifiedSessionStore>>,
-    draining_record_store: RwLock<Option<(u32, Arc<UnifiedSessionStore>)>>,
+    draining_state: RwLock<Option<DrainingRecordState>>,
+    post_record_drain_timeout_secs: AtomicU32,
+    drain_deadline_notify: Notify,
     paired_devices: RwLock<HashMap<String, PersistedPairedDevice>>,
     paired_db_readonly: AtomicBool,
     paired_io_lock: Mutex<()>,
@@ -371,10 +397,7 @@ impl HostShared {
         tracker: &PeerProgressTracker,
         ctrl_tx: &mpsc::UnboundedSender<HostMsg>,
     ) {
-        let complete = progress.track_finished
-            && progress
-                .expected_total_frames
-                .is_some_and(|exp| progress.contiguous_frames >= exp);
+        let complete = is_track_drain_complete(progress);
         let force = complete || progress.total_received_frames == 1;
         let due = tracker.note_ingested_and_check_due(added_bytes, force);
         if complete || due {
@@ -392,6 +415,9 @@ impl HostShared {
                 progress,
             });
         }
+        if complete {
+            self.maybe_release_exclusive_drain_device(epoch, device_id);
+        }
     }
 
     fn current_store(&self) -> Arc<UnifiedSessionStore> {
@@ -406,15 +432,137 @@ impl HostShared {
             }
         }
         let drain = self
-            .draining_record_store
+            .draining_state
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((dep, ref ds)) = *drain
-            && dep == epoch
+        if let Some(ref st) = *drain
+            && st.epoch == epoch
         {
-            return Some(Arc::clone(ds));
+            return Some(Arc::clone(&st.store));
         }
         None
+    }
+
+    fn maybe_release_exclusive_drain_device(&self, epoch: u32, device_id: &str) {
+        let should_release = self
+            .draining_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|st| st.epoch == epoch && st.exclusive_devices.contains(device_id));
+        if !should_release {
+            return;
+        }
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = {
+            let mut guard = self
+                .draining_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut st) = *guard
+                && st.epoch == epoch
+            {
+                st.exclusive_devices.remove(device_id)
+            } else {
+                false
+            }
+        };
+        if !removed {
+            return;
+        }
+        let active_epoch = self.active_epoch.load(Ordering::Acquire);
+        let hw_mode = self.target_hw_mode_for_device(device_id);
+        if let Some(peer) = peers.get(device_id) {
+            let _ = peer.ctrl_tx.send(HostMsg::SetCaptureState {
+                hw_mode,
+                epoch: active_epoch,
+            });
+        }
+        self.emit(NetHostEvent::ExclusiveDrainUpdated {
+            device_id: device_id.to_string(),
+            epoch,
+            active: false,
+            deadline_mono_ms: None,
+        });
+        self.drain_deadline_notify.notify_one();
+    }
+
+    fn abandon_exclusive_drain_device_for_epoch(
+        &self,
+        device_id: &str,
+        expected_epoch: Option<u32>,
+    ) -> bool {
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = {
+            let mut guard = self
+                .draining_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut st) = *guard
+                && expected_epoch.is_none_or(|ep| st.epoch == ep)
+                && st.exclusive_devices.remove(device_id)
+            {
+                Some((st.epoch, Arc::clone(&st.store)))
+            } else {
+                None
+            }
+        };
+        let Some((drained_epoch, drained_store)) = removed else {
+            return false;
+        };
+        let progress = drained_store.mark_track_abandoned(device_id);
+        self.emit(NetHostEvent::SessionWriteAdvanced {
+            session_id: drained_store.session_id().to_string(),
+            epoch: drained_epoch,
+            device_id: device_id.to_string(),
+            progress,
+        });
+        let active_epoch = self.active_epoch.load(Ordering::Acquire);
+        let hw_mode = self.target_hw_mode_for_device(device_id);
+        if let Some(peer) = peers.get(device_id) {
+            let _ = peer.ctrl_tx.send(HostMsg::ArchiveDrained {
+                epoch: drained_epoch,
+            });
+            let _ = peer.ctrl_tx.send(HostMsg::SetCaptureState {
+                hw_mode,
+                epoch: active_epoch,
+            });
+        }
+        self.emit(NetHostEvent::ExclusiveDrainUpdated {
+            device_id: device_id.to_string(),
+            epoch: drained_epoch,
+            active: false,
+            deadline_mono_ms: None,
+        });
+        self.drain_deadline_notify.notify_one();
+        true
+    }
+
+    fn expire_overdue_exclusive_drains_at(&self, now: Instant) -> usize {
+        let overdue = {
+            let guard = self
+                .draining_state
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(st) if now >= st.deadline && !st.exclusive_devices.is_empty() => {
+                    let mut devices: Vec<String> = st.exclusive_devices.iter().cloned().collect();
+                    devices.sort();
+                    Some((st.epoch, devices))
+                }
+                _ => None,
+            }
+        };
+        let Some((epoch, devices)) = overdue else {
+            return 0;
+        };
+        let mut abandoned = 0usize;
+        for dev_id in devices {
+            if self.abandon_exclusive_drain_device_for_epoch(&dev_id, Some(epoch)) {
+                abandoned += 1;
+            }
+        }
+        abandoned
     }
 
     fn full_transport_policy_snapshot(&self) -> TransportPolicy {
@@ -693,10 +841,18 @@ impl HostShared {
             } else {
                 MODE_STANDBY
             }
-        } else if live_on {
-            MODE_LIVE
         } else {
-            MODE_STANDBY
+            let in_exclusive_drain = self
+                .draining_state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|st| st.exclusive_devices.contains(device_id));
+            if in_exclusive_drain || !live_on {
+                MODE_STANDBY
+            } else {
+                MODE_LIVE
+            }
         }
     }
 
@@ -1097,6 +1253,11 @@ impl LumaHost {
             (fifo_tx, pending)
         });
 
+        let post_record_drain_timeout_secs = config
+            .post_record_drain_timeout_secs
+            .min(MAX_POST_RECORD_DRAIN_TIMEOUT_SECS);
+        config.post_record_drain_timeout_secs = post_record_drain_timeout_secs;
+
         let shared = Arc::new(HostShared {
             config: RwLock::new(config),
             endpoint: endpoint.clone(),
@@ -1112,7 +1273,9 @@ impl LumaHost {
             active_mode: AtomicU8::new(MODE_LIVE),
             next_bind_req_id: AtomicU64::new(1),
             store: RwLock::new(store),
-            draining_record_store: RwLock::new(None),
+            draining_state: RwLock::new(None),
+            post_record_drain_timeout_secs: AtomicU32::new(post_record_drain_timeout_secs),
+            drain_deadline_notify: Notify::new(),
             paired_devices: RwLock::new(initial_paired),
             paired_db_readonly: AtomicBool::new(paired_readonly),
             paired_io_lock: Mutex::new(()),
@@ -1152,11 +1315,12 @@ impl LumaHost {
             .spawn();
 
         let relay_status_task = spawn_relay_status_monitor(Arc::clone(&shared));
+        let drain_deadline_task = spawn_drain_deadline_watcher(Arc::clone(&shared));
 
         Ok(Self {
             shared,
             router,
-            tasks: Mutex::new(vec![relay_status_task]),
+            tasks: Mutex::new(vec![relay_status_task, drain_deadline_task]),
             ingest_thread: Mutex::new(Some(ingest_thread)),
         })
     }
@@ -1626,6 +1790,7 @@ impl LumaHost {
     }
 
     pub fn set_device_consumer_flags(&self, device_id: &str, live_on: bool, detect_on: bool) {
+        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         self.shared
             .device_consumers
             .write()
@@ -1633,7 +1798,6 @@ impl LumaHost {
             .insert(device_id.to_string(), (live_on, detect_on));
         let epoch = self.active_epoch();
         let hw_mode = self.shared.target_hw_mode_for_device(device_id);
-        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(peer) = peers.get(device_id) {
             let _ = peer
                 .ctrl_tx
@@ -1642,6 +1806,7 @@ impl LumaHost {
     }
 
     pub fn sync_device_consumer_flags(&self, flags: &[(String, bool, bool)]) {
+        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut map = self
                 .shared
@@ -1653,13 +1818,109 @@ impl LumaHost {
             }
         }
         let epoch = self.active_epoch();
-        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         for (dev_id, peer) in peers.iter() {
             let hw_mode = self.shared.target_hw_mode_for_device(dev_id);
             let _ = peer
                 .ctrl_tx
                 .send(HostMsg::SetCaptureState { hw_mode, epoch });
         }
+    }
+
+    pub fn set_post_record_drain_timeout(&self, timeout_secs: u32) {
+        let clamped = timeout_secs.min(MAX_POST_RECORD_DRAIN_TIMEOUT_SECS);
+        self.shared
+            .post_record_drain_timeout_secs
+            .store(clamped, Ordering::Release);
+        self.shared
+            .config
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .post_record_drain_timeout_secs = clamped;
+        if clamped == 0 {
+            let active = {
+                let guard = self
+                    .shared
+                    .draining_state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().map(|st| {
+                    let mut devices: Vec<String> = st.exclusive_devices.iter().cloned().collect();
+                    devices.sort();
+                    (st.epoch, devices)
+                })
+            };
+            if let Some((epoch, devices)) = active {
+                for dev_id in devices {
+                    self.shared
+                        .abandon_exclusive_drain_device_for_epoch(&dev_id, Some(epoch));
+                }
+                let mut guard = self
+                    .shared
+                    .draining_state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|st| st.epoch == epoch) {
+                    *guard = None;
+                }
+                drop(guard);
+                self.shared.drain_deadline_notify.notify_one();
+            }
+        } else {
+            let now = Instant::now();
+            let new_deadline = now + Duration::from_secs(u64::from(clamped));
+            let now_mono_ms = (clock_mono_us().max(0) / 1000) as u64;
+            let new_deadline_mono_ms =
+                now_mono_ms.saturating_add(u64::from(clamped).saturating_mul(1000));
+            let shortened_events = {
+                let mut guard = self
+                    .shared
+                    .draining_state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut st) = *guard
+                    && new_deadline < st.deadline
+                {
+                    st.deadline = new_deadline;
+                    st.deadline_mono_ms = st.deadline_mono_ms.min(new_deadline_mono_ms);
+                    let mut devs: Vec<String> = st.exclusive_devices.iter().cloned().collect();
+                    devs.sort();
+                    Some((st.epoch, st.deadline_mono_ms, devs))
+                } else {
+                    None
+                }
+            };
+            if let Some((epoch, deadline_mono_ms, devs)) = shortened_events {
+                for dev_id in devs {
+                    self.shared.emit(NetHostEvent::ExclusiveDrainUpdated {
+                        device_id: dev_id,
+                        epoch,
+                        active: true,
+                        deadline_mono_ms: Some(deadline_mono_ms),
+                    });
+                }
+                self.shared.drain_deadline_notify.notify_one();
+            }
+        }
+    }
+
+    pub fn abandon_exclusive_drain_device(&self, device_id: &str) -> bool {
+        self.shared
+            .abandon_exclusive_drain_device_for_epoch(device_id, None)
+    }
+
+    #[must_use]
+    pub fn exclusive_drain_deadline_mono_ms(&self, device_id: &str) -> Option<u64> {
+        self.shared
+            .draining_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|st| st.exclusive_devices.contains(device_id))
+            .map(|st| st.deadline_mono_ms)
+    }
+
+    pub fn expire_overdue_exclusive_drains_at(&self, now: Instant) -> usize {
+        self.shared.expire_overdue_exclusive_drains_at(now)
     }
 
     pub fn advance_epoch(&self, session_id: impl Into<String>, new_epoch: u32, mode: u8) {
@@ -1673,6 +1934,41 @@ impl LumaHost {
         mode: u8,
         consumer_flags: Option<&[(String, bool, bool)]>,
     ) {
+        // Hold `peers` across state transition + control enqueues so concurrent `Hello`,
+        // completion releases, and abandonment cannot reorder `SetCaptureState`.
+        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_epoch = self.shared.active_epoch.load(Ordering::Acquire);
+        let prev_mode = self.shared.active_mode.load(Ordering::Acquire);
+        let prev_store = self.shared.current_store();
+
+        // Snapshot recording-epoch candidates from the PREVIOUS `device_consumers` BEFORE
+        // overwriting them with post-stop `consumer_flags` (e.g., Window 1 minimized on Stop
+        // sets `live_on = false` for live-only cameras that still recorded frames).
+        let record_stop_candidates: HashSet<String> =
+            if prev_mode == MODE_RECORD && mode == MODE_LIVE {
+                let mut candidates: HashSet<String> = HashSet::new();
+                {
+                    let consumers = self
+                        .shared
+                        .device_consumers
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for dev_id in peers.keys() {
+                        let (live_on, detect_on) =
+                            consumers.get(dev_id).copied().unwrap_or((true, true));
+                        if live_on || detect_on {
+                            candidates.insert(dev_id.clone());
+                        }
+                    }
+                }
+                for dev_id in prev_store.device_ids() {
+                    candidates.insert(dev_id);
+                }
+                candidates
+            } else {
+                HashSet::new()
+            };
+
         if let Some(flags) = consumer_flags {
             let mut map = self
                 .shared
@@ -1684,34 +1980,133 @@ impl LumaHost {
             }
         }
 
-        let prev_epoch = self.shared.active_epoch.load(Ordering::Acquire);
-        let prev_mode = self.shared.active_mode.load(Ordering::Acquire);
-        let prev_store = self.shared.current_store();
         let mut epochs_to_drain: Vec<u32> = Vec::with_capacity(2);
         if prev_mode == MODE_RECORD && mode == MODE_LIVE {
-            let mut drain_guard = self
+            let candidates = record_stop_candidates;
+
+            let timeout_secs = self
                 .shared
-                .draining_record_store
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((old_dep, _old_store)) = drain_guard.replace((prev_epoch, prev_store))
-                && old_dep != prev_epoch
-                && !epochs_to_drain.contains(&old_dep)
-            {
-                epochs_to_drain.push(old_dep);
+                .post_record_drain_timeout_secs
+                .load(Ordering::Acquire);
+            if timeout_secs == 0 {
+                let old_opt = self
+                    .shared
+                    .draining_state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(old_st) = old_opt {
+                    let mut old_devs: Vec<String> = old_st.exclusive_devices.into_iter().collect();
+                    old_devs.sort();
+                    for dev_id in old_devs {
+                        self.shared.emit(NetHostEvent::ExclusiveDrainUpdated {
+                            device_id: dev_id,
+                            epoch: old_st.epoch,
+                            active: false,
+                            deadline_mono_ms: None,
+                        });
+                    }
+                    if old_st.epoch != prev_epoch && !epochs_to_drain.contains(&old_st.epoch) {
+                        epochs_to_drain.push(old_st.epoch);
+                    }
+                }
+                let mut sorted_candidates: Vec<String> = candidates.into_iter().collect();
+                sorted_candidates.sort();
+                for dev_id in sorted_candidates {
+                    let progress = prev_store.mark_track_abandoned(&dev_id);
+                    self.shared.emit(NetHostEvent::SessionWriteAdvanced {
+                        session_id: prev_store.session_id().to_string(),
+                        epoch: prev_epoch,
+                        device_id: dev_id,
+                        progress,
+                    });
+                }
+                if !epochs_to_drain.contains(&prev_epoch) {
+                    epochs_to_drain.push(prev_epoch);
+                }
+                self.shared.drain_deadline_notify.notify_one();
+            } else {
+                let timeout = Duration::from_secs(u64::from(timeout_secs));
+                let deadline = Instant::now() + timeout;
+                let now_mono_ms = (clock_mono_us().max(0) / 1000) as u64;
+                let deadline_mono_ms =
+                    now_mono_ms.saturating_add(u64::from(timeout_secs).saturating_mul(1000));
+
+                // Inspect completion and install `draining_state` under the same write lock so
+                // concurrent ingest/`TrackEnded` completion can never race past installation.
+                let (old_opt, sorted_exclusive) = {
+                    let mut drain_guard = self
+                        .shared
+                        .draining_state
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut exclusive_devices = HashSet::new();
+                    for dev_id in candidates {
+                        let dp = prev_store.drain_progress(&dev_id);
+                        if !is_track_drain_complete(dp) {
+                            exclusive_devices.insert(dev_id);
+                        }
+                    }
+                    let mut sorted_exclusive: Vec<String> =
+                        exclusive_devices.iter().cloned().collect();
+                    sorted_exclusive.sort();
+                    let old_opt = drain_guard.replace(DrainingRecordState {
+                        epoch: prev_epoch,
+                        store: prev_store,
+                        deadline,
+                        deadline_mono_ms,
+                        exclusive_devices,
+                    });
+                    (old_opt, sorted_exclusive)
+                };
+                if let Some(old_st) = old_opt {
+                    let mut old_devs: Vec<String> = old_st.exclusive_devices.into_iter().collect();
+                    old_devs.sort();
+                    for dev_id in old_devs {
+                        self.shared.emit(NetHostEvent::ExclusiveDrainUpdated {
+                            device_id: dev_id,
+                            epoch: old_st.epoch,
+                            active: false,
+                            deadline_mono_ms: None,
+                        });
+                    }
+                    if old_st.epoch != prev_epoch && !epochs_to_drain.contains(&old_st.epoch) {
+                        epochs_to_drain.push(old_st.epoch);
+                    }
+                }
+                for dev_id in sorted_exclusive {
+                    self.shared.emit(NetHostEvent::ExclusiveDrainUpdated {
+                        device_id: dev_id,
+                        epoch: prev_epoch,
+                        active: true,
+                        deadline_mono_ms: Some(deadline_mono_ms),
+                    });
+                }
+                self.shared.drain_deadline_notify.notify_one();
             }
         } else if mode == MODE_RECORD {
             drop(prev_store);
-            let mut drain_guard = self
+            let old_opt = self
                 .shared
-                .draining_record_store
+                .draining_state
                 .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((old_dep, _old_store)) = drain_guard.take()
-                && old_dep != new_epoch
-                && !epochs_to_drain.contains(&old_dep)
-            {
-                epochs_to_drain.push(old_dep);
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(old_st) = old_opt {
+                let mut old_devs: Vec<String> = old_st.exclusive_devices.into_iter().collect();
+                old_devs.sort();
+                for dev_id in old_devs {
+                    self.shared.emit(NetHostEvent::ExclusiveDrainUpdated {
+                        device_id: dev_id,
+                        epoch: old_st.epoch,
+                        active: false,
+                        deadline_mono_ms: None,
+                    });
+                }
+                if old_st.epoch != new_epoch && !epochs_to_drain.contains(&old_st.epoch) {
+                    epochs_to_drain.push(old_st.epoch);
+                }
+                self.shared.drain_deadline_notify.notify_one();
             }
             if prev_mode == MODE_RECORD
                 && prev_epoch != new_epoch
@@ -1729,7 +2124,6 @@ impl LumaHost {
         self.shared.active_epoch.store(new_epoch, Ordering::Release);
         self.shared.active_mode.store(mode, Ordering::Release);
 
-        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         for (dev_id, peer) in peers.iter() {
             for &drained_ep in &epochs_to_drain {
                 let _ = peer
@@ -1832,23 +2226,45 @@ impl LumaHost {
     }
 
     pub fn notify_archive_drained(&self, epoch: u32) {
+        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         let active_ep = self.shared.active_epoch.load(Ordering::Acquire);
-        {
+        let cleared = {
             let mut drain = self
                 .shared
-                .draining_record_store
+                .draining_state
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if drain
                 .as_ref()
-                .is_some_and(|(ep, _)| *ep <= epoch && *ep < active_ep)
+                .is_some_and(|st| st.epoch <= epoch && st.epoch < active_ep)
             {
-                *drain = None;
+                drain.take()
+            } else {
+                None
             }
-        }
-        let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        };
         for peer in peers.values() {
             let _ = peer.ctrl_tx.send(HostMsg::ArchiveDrained { epoch });
+        }
+        if let Some(st) = cleared {
+            let mut remaining: Vec<String> = st.exclusive_devices.into_iter().collect();
+            remaining.sort();
+            for dev_id in remaining {
+                let hw_mode = self.shared.target_hw_mode_for_device(&dev_id);
+                if let Some(peer) = peers.get(&dev_id) {
+                    let _ = peer.ctrl_tx.send(HostMsg::SetCaptureState {
+                        hw_mode,
+                        epoch: active_ep,
+                    });
+                }
+                self.shared.emit(NetHostEvent::ExclusiveDrainUpdated {
+                    device_id: dev_id,
+                    epoch: st.epoch,
+                    active: false,
+                    deadline_mono_ms: None,
+                });
+            }
+            self.shared.drain_deadline_notify.notify_one();
         }
     }
 
@@ -1860,6 +2276,7 @@ impl LumaHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(device_id);
+        let _ = self.abandon_exclusive_drain_device(device_id);
         if let Some(peer) = peer_opt {
             peer.alive.store(false, Ordering::Release);
             peer.ingest_allowed.store(false, Ordering::Release);
@@ -2170,6 +2587,9 @@ async fn run_active_peer_session(
     // Atomically verify pairing and register PeerHandle BEFORE enqueuing the initial
     // `SetCaptureState` and spool reconciliation so concurrent `advance_epoch` or `unpair_peer`
     // can never be lost or reordered around peer activation.
+    // Defer `SessionWriteAdvanced` / `ExclusiveDrainUpdated` until AFTER `DeviceConnected` is
+    // emitted so UI consumers always see the device online before per-session drain events.
+    let mut post_connect_events: Vec<NetHostEvent> = Vec::new();
     let old_peer = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         let still_paired = shared
@@ -2182,22 +2602,54 @@ async fn run_active_peer_session(
             return Ok(());
         }
         let host_epoch = shared.active_epoch.load(Ordering::Acquire);
-        let hw_mode = shared.target_hw_mode_for_device(&device_id);
-        let _ = ctrl_tx.send(HostMsg::SetCaptureState {
-            hw_mode,
-            epoch: host_epoch,
-        });
+        let mut spool_msgs: Vec<HostMsg> = Vec::with_capacity(spooled_epochs.len());
         for summary in spooled_epochs {
             if let Some(st) = shared.store_for_epoch(summary.epoch) {
                 if let Some(total) = summary.total_frames {
                     st.set_track_progress_hint(&device_id, Some(total), Some(true));
                 }
                 let progress = st.drain_progress(&device_id);
-                let complete = progress.track_finished
-                    && progress
-                        .expected_total_frames
-                        .is_some_and(|exp| progress.contiguous_frames >= exp);
-                let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
+                let complete = is_track_drain_complete(progress);
+                if summary.total_frames.is_some() {
+                    post_connect_events.push(NetHostEvent::SessionWriteAdvanced {
+                        session_id: st.session_id().to_string(),
+                        epoch: summary.epoch,
+                        device_id: device_id.clone(),
+                        progress,
+                    });
+                }
+                let drain_event = {
+                    let mut drain = shared
+                        .draining_state
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut ds) = *drain
+                        && ds.epoch == summary.epoch
+                    {
+                        if complete {
+                            ds.exclusive_devices
+                                .remove(&device_id)
+                                .then_some((ds.epoch, false, None))
+                        } else if Instant::now() < ds.deadline {
+                            ds.exclusive_devices.insert(device_id.clone());
+                            Some((ds.epoch, true, Some(ds.deadline_mono_ms)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((ep, active, deadline_mono_ms)) = drain_event {
+                    post_connect_events.push(NetHostEvent::ExclusiveDrainUpdated {
+                        device_id: device_id.clone(),
+                        epoch: ep,
+                        active,
+                        deadline_mono_ms,
+                    });
+                    shared.drain_deadline_notify.notify_one();
+                }
+                spool_msgs.push(HostMsg::ArchiveWatermark {
                     epoch: summary.epoch,
                     contiguous_frames: progress.contiguous_frames,
                     complete,
@@ -2205,10 +2657,18 @@ async fn run_active_peer_session(
             } else {
                 // Any spooled epoch not tracked by active/draining stores (including higher epochs
                 // left over from before a desktop host restart) is abandoned immediately.
-                let _ = ctrl_tx.send(HostMsg::ArchiveDrained {
+                spool_msgs.push(HostMsg::ArchiveDrained {
                     epoch: summary.epoch,
                 });
             }
+        }
+        let hw_mode = shared.target_hw_mode_for_device(&device_id);
+        let _ = ctrl_tx.send(HostMsg::SetCaptureState {
+            hw_mode,
+            epoch: host_epoch,
+        });
+        for msg in spool_msgs {
+            let _ = ctrl_tx.send(msg);
         }
         peers.insert(
             device_id.clone(),
@@ -2243,6 +2703,9 @@ async fn run_active_peer_session(
         path_kind: pk,
         srtt_us: srtt,
     });
+    for ev in post_connect_events {
+        shared.emit(ev);
+    }
 
     let last_inbound_mono_ms = Arc::new(AtomicU64::new((clock_mono_us() / 1000).max(0) as u64));
 
@@ -2302,12 +2765,12 @@ async fn run_active_peer_session(
                             if s_w.active_mode.load(Ordering::Acquire) == MODE_RECORD {
                                 candidates.push(s_w.current_store());
                             }
-                            if let Some((_, ref ds)) = *s_w
-                                .draining_record_store
+                            if let Some(ref ds) = *s_w
+                                .draining_state
                                 .read()
                                 .unwrap_or_else(|e| e.into_inner())
                             {
-                                candidates.push(Arc::clone(ds));
+                                candidates.push(Arc::clone(&ds.store));
                             }
                             let mut msgs = Vec::new();
                             for st in candidates {
@@ -2316,10 +2779,7 @@ async fn run_active_peer_session(
                                 if progress.contiguous_frames == 0 && !progress.track_finished {
                                     continue;
                                 }
-                                let complete = progress.track_finished
-                                    && progress
-                                        .expected_total_frames
-                                        .is_some_and(|exp| progress.contiguous_frames >= exp);
+                                let complete = is_track_drain_complete(progress);
                                 if try_advance_wm(&mut last_wm_sent, ep, progress.contiguous_frames, complete) {
                                     msgs.push(HostMsg::ArchiveWatermark {
                                         epoch: ep,
@@ -2815,7 +3275,7 @@ fn handle_client_ctrl_msg(
             if let Some(st) = shared.store_for_epoch(epoch) {
                 st.set_track_progress_hint(device_id, Some(total_frames), Some(true));
                 let progress = st.drain_progress(device_id);
-                let complete = progress.contiguous_frames >= total_frames;
+                let complete = is_track_drain_complete(progress);
                 let _ = ctrl_tx.send(HostMsg::ArchiveWatermark {
                     epoch,
                     contiguous_frames: progress.contiguous_frames,
@@ -2827,6 +3287,9 @@ fn handle_client_ctrl_msg(
                     device_id: device_id.to_string(),
                     progress,
                 });
+                if complete {
+                    shared.maybe_release_exclusive_drain_device(epoch, device_id);
+                }
             }
             if stop_reason == TrackStopReason::StorageFull {
                 shared.emit(NetHostEvent::StorageFull {
@@ -2935,6 +3398,8 @@ fn dispatch_live_frame_bytes(
                     tracker.as_ref(),
                     ctrl_tx,
                 );
+            } else if is_track_drain_complete(progress) {
+                shared.maybe_release_exclusive_drain_device(frame_epoch, device_id.as_ref());
             }
             return;
         }
@@ -3326,6 +3791,56 @@ fn spawn_wake_knock_burst(shared: Arc<HostShared>) {
             resent, "LUMAUDP2 wake knock burst #2 sent to still-offline paired devices"
         );
     });
+}
+
+fn spawn_drain_deadline_watcher(shared: Arc<HostShared>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if shared.shutdown.is_cancelled() {
+                break;
+            }
+            // Register Notify waiter BEFORE inspecting `draining_state` so concurrent
+            // state installations or updates can never lose a wakeup.
+            let notified = shared.drain_deadline_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let next_deadline: Option<Instant> = {
+                let guard = shared
+                    .draining_state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .filter(|st| !st.exclusive_devices.is_empty())
+                    .map(|st| st.deadline)
+            };
+
+            match next_deadline {
+                None => {
+                    tokio::select! {
+                        _ = shared.shutdown.cancelled() => break,
+                        _ = notified => {}
+                    }
+                }
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        shared.expire_overdue_exclusive_drains_at(now);
+                        continue;
+                    }
+                    let sleep_until = tokio::time::Instant::from_std(deadline);
+                    tokio::select! {
+                        _ = shared.shutdown.cancelled() => break,
+                        _ = notified => {}
+                        _ = tokio::time::sleep_until(sleep_until) => {
+                            shared.expire_overdue_exclusive_drains_at(Instant::now().max(deadline));
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn spawn_relay_status_monitor(shared: Arc<HostShared>) -> tokio::task::JoinHandle<()> {
@@ -5530,5 +6045,1116 @@ mod tests {
             Duration::from_millis(10),
             MAX_PRELUDE_INFLIGHT / 2,
         ));
+    }
+
+    async fn connect_raw_paired_peer(
+        host: &LumaHost,
+        mob_sk: SecretKey,
+        device_id: &str,
+        spooled_epochs: Vec<EpochSpoolSummary>,
+    ) -> (Endpoint, Connection, SendStream, RecvStream) {
+        let (mob_ep, _mdns) = bind_endpoint_with_opts(
+            Some(mob_sk),
+            vec![ALPN_LTP_V2.to_vec()],
+            RelayMode::Disabled,
+            None,
+            true,
+            EndpointBindOptions::default(),
+            None,
+        )
+        .await
+        .expect("bind raw mobile ep");
+        let conn = mob_ep
+            .connect(host.endpoint().addr(), ALPN_LTP_V2)
+            .await
+            .expect("connect raw peer to host");
+        let mut ctrl_tx = open_ctrl_uni(&conn, CtrlStreamStatus::Ok)
+            .await
+            .expect("open ctrl");
+        write_ctrl_msg(
+            &mut ctrl_tx,
+            &ClientMsg::Hello {
+                device_code: device_id.to_string(),
+                spooled_epochs,
+            },
+        )
+        .await
+        .expect("write Hello");
+        let (mut ctrl_rx, status, _) = accept_ctrl_uni(&conn, Duration::from_secs(5))
+            .await
+            .expect("accept host ctrl");
+        assert_eq!(status, CtrlStreamStatus::Ok);
+        let ack = read_ctrl_msg::<_, HostMsg>(&mut ctrl_rx)
+            .await
+            .expect("read HelloAck");
+        assert!(matches!(ack, Some(HostMsg::HelloAck { .. })));
+        (mob_ep, conn, ctrl_tx, ctrl_rx)
+    }
+
+    async fn read_next_host_msg_matching<F>(
+        ctrl_rx: &mut RecvStream,
+        timeout: Duration,
+        mut pred: F,
+    ) -> HostMsg
+    where
+        F: FnMut(&HostMsg) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out awaiting matching HostMsg; saw {seen:?}"
+            );
+            let msg = tokio::time::timeout(rem, read_ctrl_msg::<_, HostMsg>(ctrl_rx))
+                .await
+                .expect("read_ctrl_msg timeout")
+                .expect("read_ctrl_msg io")
+                .expect("unexpected EOF on host ctrl stream");
+            if pred(&msg) {
+                return msg;
+            }
+            seen.push(format!("{msg:?}"));
+        }
+    }
+
+    async fn send_backfill_frame_raw(
+        conn: &Connection,
+        epoch: u32,
+        frame_id: u32,
+        is_keyframe: bool,
+    ) {
+        let mut tx = conn.open_uni().await.expect("open backfill uni");
+        tx.write_all(&[UNI_STREAM_BACKFILL])
+            .await
+            .expect("write backfill prelude");
+        let payload = [0u8, 0, 0, 1, 0x26, 0x01, 0xAF, (frame_id & 0xff) as u8];
+        let hdr = LtpFrameHeader {
+            epoch,
+            frame_id,
+            gop_idr_frame_id: 0,
+            base_seq: frame_id,
+            capture_utc_us: 1_000_000 + i64::from(frame_id) * 16_666,
+            width: 1440,
+            height: 1080,
+            nominal_fps: 60,
+            flags: (if is_keyframe {
+                crate::protocol::LTP_FLAG_IRAP
+            } else {
+                0
+            }) | crate::protocol::LTP_FLAG_MODE_RECORD,
+            color_spec: crate::protocol::ColorSpec::default().to_u8(),
+            reserved: 0,
+        };
+        tx.write_all(&(payload.len() as u32).to_le_bytes())
+            .await
+            .expect("write bf len");
+        tx.write_all(&hdr.encode()).await.expect("write bf hdr");
+        tx.write_all(&payload).await.expect("write bf payload");
+        tx.finish().expect("finish bf uni");
+        let _ = tokio::time::timeout(Duration::from_secs(3), tx.stopped()).await;
+    }
+
+    fn seed_paired_db(path: &Path, devices: &[(&str, &SecretKey)]) {
+        let store = PersistedPairedStore {
+            schema_version: PAIRED_STORE_SCHEMA_VERSION,
+            devices: devices
+                .iter()
+                .map(|(dev_id, sk)| PersistedPairedDevice {
+                    device_id: (*dev_id).to_string(),
+                    peer_endpoint_id: encode_endpoint_id(&sk.public()),
+                    alias: (*dev_id).to_string(),
+                    saved_selection: None,
+                    mirror_vertical: false,
+                    active_preset: PRESET_NATIVE_CLEAR.to_string(),
+                    saved_post: VideoPostParams::native_clear(),
+                })
+                .collect(),
+        };
+        save_paired_store_file(path, &store).expect("seed paired db");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exclusive_drain_releases_cameras_independently_on_completion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("paired.json");
+        let sk_fast = SecretKey::from_bytes(&[0x31u8; 32]);
+        let sk_slow = SecretKey::from_bytes(&[0x32u8; 32]);
+        seed_paired_db(&db_path, &[("cam-fast", &sk_fast), ("cam-slow", &sk_slow)]);
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(db_path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        let mut ev_rx = host.subscribe_events();
+
+        let (ep_fast, conn_fast, mut tx_fast, mut rx_fast) =
+            connect_raw_paired_peer(&host, sk_fast, "cam-fast", Vec::new()).await;
+        let (ep_slow, conn_slow, mut tx_slow, mut rx_slow) =
+            connect_raw_paired_peer(&host, sk_slow, "cam-slow", Vec::new()).await;
+
+        // Consume initial epoch-1 SetCaptureState.
+        let _ = read_next_host_msg_matching(&mut rx_fast, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 1, .. })
+        })
+        .await;
+        let _ = read_next_host_msg_matching(&mut rx_slow, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 1, .. })
+        })
+        .await;
+
+        // Enter MODE_RECORD epoch 2.
+        host.advance_epoch("rec-2", 2, MODE_RECORD);
+        let rec_store = host.store();
+        let _ = read_next_host_msg_matching(&mut rx_fast, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 2
+                }
+            )
+        })
+        .await;
+        let _ = read_next_host_msg_matching(&mut rx_slow, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 2
+                }
+            )
+        })
+        .await;
+
+        // cam-fast finishes all 2 frames + TrackEnded before Stop; cam-slow only sends frame 0.
+        send_backfill_frame_raw(&conn_fast, 2, 0, true).await;
+        send_backfill_frame_raw(&conn_fast, 2, 1, false).await;
+        write_ctrl_msg(
+            &mut tx_fast,
+            &ClientMsg::TrackEnded {
+                epoch: 2,
+                total_frames: 2,
+                stop_reason: TrackStopReason::Normal,
+            },
+        )
+        .await
+        .expect("cam-fast TrackEnded");
+        send_backfill_frame_raw(&conn_slow, 2, 0, true).await;
+
+        let wait_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < wait_dl {
+            let pf = rec_store.drain_progress("cam-fast");
+            let ps = rec_store.drain_progress("cam-slow");
+            if is_track_drain_complete(pf) && ps.contiguous_frames == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(is_track_drain_complete(rec_store.drain_progress("cam-fast")));
+        assert_eq!(rec_store.drain_progress("cam-slow").contiguous_frames, 1);
+        while ev_rx.try_recv().is_ok() {}
+
+        // Stop recording: MODE_RECORD -> MODE_LIVE (epoch 3).
+        host.advance_epoch("live-3", 3, MODE_LIVE);
+
+        // cam-fast must immediately receive MODE_LIVE; cam-slow must stay in MODE_STANDBY.
+        let fast_cmd = read_next_host_msg_matching(&mut rx_fast, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 3, .. })
+        })
+        .await;
+        assert!(matches!(
+            fast_cmd,
+            HostMsg::SetCaptureState {
+                hw_mode: MODE_LIVE,
+                epoch: 3
+            }
+        ));
+        let slow_cmd = read_next_host_msg_matching(&mut rx_slow, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 3, .. })
+        })
+        .await;
+        assert!(matches!(
+            slow_cmd,
+            HostMsg::SetCaptureState {
+                hw_mode: MODE_STANDBY,
+                epoch: 3
+            }
+        ));
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-fast"), None);
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-slow").is_some());
+
+        let mut saw_slow_active = false;
+        let mut saw_fast_active = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let NetHostEvent::ExclusiveDrainUpdated {
+                device_id,
+                epoch: 2,
+                active: true,
+                deadline_mono_ms: Some(_),
+            } = ev
+            {
+                if device_id == "cam-slow" {
+                    saw_slow_active = true;
+                } else if device_id == "cam-fast" {
+                    saw_fast_active = true;
+                }
+            }
+        }
+        assert!(saw_slow_active);
+        assert!(!saw_fast_active);
+
+        // Consumer toggle on cam-slow during exclusive drain MUST keep MODE_STANDBY.
+        host.set_device_consumer_flags("cam-slow", true, true);
+        let slow_still_standby =
+            read_next_host_msg_matching(&mut rx_slow, Duration::from_secs(3), |m| {
+                matches!(m, HostMsg::SetCaptureState { epoch: 3, .. })
+            })
+            .await;
+        assert!(matches!(
+            slow_still_standby,
+            HostMsg::SetCaptureState {
+                hw_mode: MODE_STANDBY,
+                epoch: 3
+            }
+        ));
+
+        // cam-slow sends TrackEnded(total=2) first (still missing frame 1 -> still exclusive),
+        // then backfills frame 1 -> must immediately release to MODE_LIVE.
+        write_ctrl_msg(
+            &mut tx_slow,
+            &ClientMsg::TrackEnded {
+                epoch: 2,
+                total_frames: 2,
+                stop_reason: TrackStopReason::Normal,
+            },
+        )
+        .await
+        .expect("cam-slow TrackEnded");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-slow").is_some());
+
+        send_backfill_frame_raw(&conn_slow, 2, 1, false).await;
+        let slow_released =
+            read_next_host_msg_matching(&mut rx_slow, Duration::from_secs(3), |m| {
+                matches!(
+                    m,
+                    HostMsg::SetCaptureState {
+                        hw_mode: MODE_LIVE,
+                        epoch: 3
+                    }
+                )
+            })
+            .await;
+        assert!(matches!(
+            slow_released,
+            HostMsg::SetCaptureState {
+                hw_mode: MODE_LIVE,
+                epoch: 3
+            }
+        ));
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-slow"), None);
+
+        let mut saw_slow_released_ev = false;
+        let ev_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < ev_dl && !saw_slow_released_ev {
+            if let Ok(Ok(NetHostEvent::ExclusiveDrainUpdated {
+                device_id,
+                epoch: 2,
+                active: false,
+                deadline_mono_ms: None,
+            })) = tokio::time::timeout(Duration::from_millis(100), ev_rx.recv()).await
+                && device_id == "cam-slow"
+            {
+                saw_slow_released_ev = true;
+            }
+        }
+        assert!(saw_slow_released_ev);
+
+        conn_fast.close(0u32.into(), b"done");
+        conn_slow.close(0u32.into(), b"done");
+        ep_fast.close().await;
+        ep_slow.close().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exclusive_drain_timeout_abandonment_marks_store_sends_drained_and_restores_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("paired.json");
+        let sk_a = SecretKey::from_bytes(&[0x33u8; 32]);
+        seed_paired_db(&db_path, &[("cam-a", &sk_a)]);
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(db_path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        let mut ev_rx = host.subscribe_events();
+
+        let (ep_a, conn_a, _tx_a, mut rx_a) =
+            connect_raw_paired_peer(&host, sk_a, "cam-a", Vec::new()).await;
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 1, .. })
+        })
+        .await;
+
+        host.advance_epoch("rec-2", 2, MODE_RECORD);
+        let rec_store = host.store();
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 2
+                }
+            )
+        })
+        .await;
+
+        // Send only frame 0 (never finishes) so cam-a enters exclusive drain on Stop.
+        send_backfill_frame_raw(&conn_a, 2, 0, true).await;
+        let wait_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < wait_dl
+            && rec_store.drain_progress("cam-a").contiguous_frames < 1
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(rec_store.drain_progress("cam-a").contiguous_frames, 1);
+
+        host.advance_epoch("live-3", 3, MODE_LIVE);
+        let standby = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 3, .. })
+        })
+        .await;
+        assert!(matches!(
+            standby,
+            HostMsg::SetCaptureState {
+                hw_mode: MODE_STANDBY,
+                epoch: 3
+            }
+        ));
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-a").is_some());
+        while ev_rx.try_recv().is_ok() {}
+
+        // Before 60s deadline: zero abandonments.
+        assert_eq!(
+            host.expire_overdue_exclusive_drains_at(Instant::now() + Duration::from_secs(30)),
+            0
+        );
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-a").is_some());
+
+        // Past 60s deadline: abandons cam-a, marks store complete, sends ArchiveDrained + MODE_LIVE.
+        assert_eq!(
+            host.expire_overdue_exclusive_drains_at(Instant::now() + Duration::from_secs(61)),
+            1
+        );
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-a"), None);
+
+        let dp = rec_store.drain_progress("cam-a");
+        assert_eq!(dp.contiguous_frames, 1);
+        assert_eq!(dp.expected_total_frames, Some(1));
+        assert!(dp.track_finished);
+
+        let drained = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::ArchiveDrained { epoch: 2 })
+        })
+        .await;
+        assert!(matches!(drained, HostMsg::ArchiveDrained { epoch: 2 }));
+        let restored_live =
+            read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+                matches!(
+                    m,
+                    HostMsg::SetCaptureState {
+                        hw_mode: MODE_LIVE,
+                        epoch: 3
+                    }
+                )
+            })
+            .await;
+        assert!(matches!(
+            restored_live,
+            HostMsg::SetCaptureState {
+                hw_mode: MODE_LIVE,
+                epoch: 3
+            }
+        ));
+
+        let mut saw_write_adv = false;
+        let mut saw_drain_off = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                NetHostEvent::SessionWriteAdvanced {
+                    epoch: 2,
+                    device_id,
+                    progress,
+                    ..
+                } if device_id == "cam-a" && is_track_drain_complete(progress) => {
+                    saw_write_adv = true;
+                }
+                NetHostEvent::ExclusiveDrainUpdated {
+                    device_id,
+                    epoch: 2,
+                    active: false,
+                    deadline_mono_ms: None,
+                } if device_id == "cam-a" => {
+                    saw_drain_off = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_write_adv);
+        assert!(saw_drain_off);
+
+        // Also verify the live event-driven Tokio deadline watcher fires automatically at 1s.
+        host.set_post_record_drain_timeout(1);
+        host.advance_epoch("rec-4", 4, MODE_RECORD);
+        let rec_store_4 = host.store();
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 4
+                }
+            )
+        })
+        .await;
+        host.advance_epoch("live-5", 5, MODE_LIVE);
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_STANDBY,
+                    epoch: 5
+                }
+            )
+        })
+        .await;
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-a").is_some());
+
+        // Watcher must automatically fire around ~1s without calling expire_overdue_exclusive_drains_at.
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(4), |m| {
+            matches!(m, HostMsg::ArchiveDrained { epoch: 4 })
+        })
+        .await;
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(4), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_LIVE,
+                    epoch: 5
+                }
+            )
+        })
+        .await;
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-a"), None);
+        assert!(is_track_drain_complete(rec_store_4.drain_progress("cam-a")));
+
+        conn_a.close(0u32.into(), b"done");
+        ep_a.close().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exclusive_drain_timeout_zero_immediately_abandons_and_switches_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("paired.json");
+        let sk_a = SecretKey::from_bytes(&[0x34u8; 32]);
+        let sk_b = SecretKey::from_bytes(&[0x35u8; 32]);
+        seed_paired_db(&db_path, &[("cam-a", &sk_a), ("cam-b", &sk_b)]);
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(db_path),
+                post_record_drain_timeout_secs: 0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+
+        let (ep_a, conn_a, _tx_a, mut rx_a) =
+            connect_raw_paired_peer(&host, sk_a, "cam-a", Vec::new()).await;
+        let (ep_b, conn_b, _tx_b, mut rx_b) =
+            connect_raw_paired_peer(&host, sk_b, "cam-b", Vec::new()).await;
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 1, .. })
+        })
+        .await;
+        let _ = read_next_host_msg_matching(&mut rx_b, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 1, .. })
+        })
+        .await;
+
+        // Part 1: timeout=0 on stop abandons all candidates immediately and emits MODE_LIVE.
+        host.advance_epoch("rec-2", 2, MODE_RECORD);
+        let rec_store = host.store();
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 2
+                }
+            )
+        })
+        .await;
+        let _ = read_next_host_msg_matching(&mut rx_b, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 2
+                }
+            )
+        })
+        .await;
+
+        send_backfill_frame_raw(&conn_a, 2, 0, true).await;
+        let wait_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < wait_dl
+            && rec_store.drain_progress("cam-a").contiguous_frames < 1
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        host.advance_epoch("live-3", 3, MODE_LIVE);
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-a"), None);
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-b"), None);
+
+        let dp_a = rec_store.drain_progress("cam-a");
+        assert_eq!(dp_a.contiguous_frames, 1);
+        assert_eq!(dp_a.expected_total_frames, Some(1));
+        assert!(dp_a.track_finished);
+        let dp_b = rec_store.drain_progress("cam-b");
+        assert_eq!(dp_b.contiguous_frames, 0);
+        assert_eq!(dp_b.expected_total_frames, Some(0));
+        assert!(dp_b.track_finished);
+
+        for rx in [&mut rx_a, &mut rx_b] {
+            let _ = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(m, HostMsg::ArchiveDrained { epoch: 2 })
+            })
+            .await;
+            let live = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(m, HostMsg::SetCaptureState { epoch: 3, .. })
+            })
+            .await;
+            assert!(matches!(
+                live,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_LIVE,
+                    epoch: 3
+                }
+            ));
+        }
+
+        // Part 2: clamping > 300 -> 300, and dynamic set_post_record_drain_timeout(0) mid-drain
+        // immediately abandons all active exclusive devices.
+        host.set_post_record_drain_timeout(999);
+        assert_eq!(
+            host.shared
+                .post_record_drain_timeout_secs
+                .load(Ordering::Acquire),
+            300
+        );
+        host.advance_epoch("rec-4", 4, MODE_RECORD);
+        let rec_store_4 = host.store();
+        for rx in [&mut rx_a, &mut rx_b] {
+            let _ = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(
+                    m,
+                    HostMsg::SetCaptureState {
+                        hw_mode: MODE_RECORD,
+                        epoch: 4
+                    }
+                )
+            })
+            .await;
+        }
+        host.advance_epoch("live-5", 5, MODE_LIVE);
+        for rx in [&mut rx_a, &mut rx_b] {
+            let _ = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(
+                    m,
+                    HostMsg::SetCaptureState {
+                        hw_mode: MODE_STANDBY,
+                        epoch: 5
+                    }
+                )
+            })
+            .await;
+        }
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-a").is_some());
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-b").is_some());
+
+        host.set_post_record_drain_timeout(0);
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-a"), None);
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-b"), None);
+        assert!(is_track_drain_complete(rec_store_4.drain_progress("cam-a")));
+        assert!(is_track_drain_complete(rec_store_4.drain_progress("cam-b")));
+        for rx in [&mut rx_a, &mut rx_b] {
+            let _ = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(m, HostMsg::ArchiveDrained { epoch: 4 })
+            })
+            .await;
+            let _ = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(
+                    m,
+                    HostMsg::SetCaptureState {
+                        hw_mode: MODE_LIVE,
+                        epoch: 5
+                    }
+                )
+            })
+            .await;
+        }
+
+        conn_a.close(0u32.into(), b"done");
+        conn_b.close(0u32.into(), b"done");
+        ep_a.close().await;
+        ep_b.close().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandon_exclusive_drain_device_releases_single_device_manually() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("paired.json");
+        let sk_a = SecretKey::from_bytes(&[0x36u8; 32]);
+        let sk_b = SecretKey::from_bytes(&[0x37u8; 32]);
+        seed_paired_db(&db_path, &[("cam-a", &sk_a), ("cam-b", &sk_b)]);
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(db_path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        let mut ev_rx = host.subscribe_events();
+
+        let (ep_a, conn_a, _tx_a, mut rx_a) =
+            connect_raw_paired_peer(&host, sk_a, "cam-a", Vec::new()).await;
+        let (ep_b, conn_b, _tx_b, mut rx_b) =
+            connect_raw_paired_peer(&host, sk_b, "cam-b", Vec::new()).await;
+        for rx in [&mut rx_a, &mut rx_b] {
+            let _ = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(m, HostMsg::SetCaptureState { epoch: 1, .. })
+            })
+            .await;
+        }
+
+        host.advance_epoch("rec-2", 2, MODE_RECORD);
+        let rec_store = host.store();
+        for rx in [&mut rx_a, &mut rx_b] {
+            let _ = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(
+                    m,
+                    HostMsg::SetCaptureState {
+                        hw_mode: MODE_RECORD,
+                        epoch: 2
+                    }
+                )
+            })
+            .await;
+        }
+
+        host.advance_epoch("live-3", 3, MODE_LIVE);
+        for rx in [&mut rx_a, &mut rx_b] {
+            let _ = read_next_host_msg_matching(rx, Duration::from_secs(3), |m| {
+                matches!(
+                    m,
+                    HostMsg::SetCaptureState {
+                        hw_mode: MODE_STANDBY,
+                        epoch: 3
+                    }
+                )
+            })
+            .await;
+        }
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-a").is_some());
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-b").is_some());
+        while ev_rx.try_recv().is_ok() {}
+
+        // Manually abandon ONLY cam-a.
+        assert!(host.abandon_exclusive_drain_device("cam-a"));
+        assert!(!host.abandon_exclusive_drain_device("cam-a"));
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-a"), None);
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-b").is_some());
+        assert!(is_track_drain_complete(rec_store.drain_progress("cam-a")));
+        assert!(!is_track_drain_complete(rec_store.drain_progress("cam-b")));
+
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::ArchiveDrained { epoch: 2 })
+        })
+        .await;
+        let _ = read_next_host_msg_matching(&mut rx_a, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_LIVE,
+                    epoch: 3
+                }
+            )
+        })
+        .await;
+
+        let mut saw_a_released = false;
+        let mut saw_b_released = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let NetHostEvent::ExclusiveDrainUpdated {
+                device_id,
+                epoch: 2,
+                active: false,
+                deadline_mono_ms: None,
+            } = ev
+            {
+                if device_id == "cam-a" {
+                    saw_a_released = true;
+                } else if device_id == "cam-b" {
+                    saw_b_released = true;
+                }
+            }
+        }
+        assert!(saw_a_released);
+        assert!(!saw_b_released);
+
+        // notify_archive_drained(2) clears draining_state and releases remaining cam-b to MODE_LIVE.
+        host.notify_archive_drained(2);
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-b"), None);
+        let _ = read_next_host_msg_matching(&mut rx_b, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::ArchiveDrained { epoch: 2 })
+        })
+        .await;
+        let _ = read_next_host_msg_matching(&mut rx_b, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_LIVE,
+                    epoch: 3
+                }
+            )
+        })
+        .await;
+
+        conn_a.close(0u32.into(), b"done");
+        conn_b.close(0u32.into(), b"done");
+        ep_a.close().await;
+        ep_b.close().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_reconnect_mid_drain_inherits_standby_and_new_record_clears_drain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("paired.json");
+        let sk_off = SecretKey::from_bytes(&[0x38u8; 32]);
+        seed_paired_db(&db_path, &[("cam-off", &sk_off)]);
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(db_path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        let mut ev_rx = host.subscribe_events();
+
+        // Start & stop recording while cam-off is offline (0 frames in store, not in peers).
+        host.advance_epoch("rec-2", 2, MODE_RECORD);
+        host.advance_epoch("live-3", 3, MODE_LIVE);
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-off"), None);
+        while ev_rx.try_recv().is_ok() {}
+
+        // cam-off reconnects mid-drain window advertising unfinished spool for epoch 2.
+        let (ep_off, conn_off, _tx_off, mut rx_off) = connect_raw_paired_peer(
+            &host,
+            sk_off,
+            "cam-off",
+            vec![EpochSpoolSummary {
+                epoch: 2,
+                total_frames: Some(2),
+            }],
+        )
+        .await;
+
+        // First SetCaptureState after HelloAck MUST be MODE_STANDBY (never MODE_LIVE!).
+        let first_ctrl = read_next_host_msg_matching(&mut rx_off, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { .. })
+        })
+        .await;
+        assert!(matches!(
+            first_ctrl,
+            HostMsg::SetCaptureState {
+                hw_mode: MODE_STANDBY,
+                epoch: 3
+            }
+        ));
+        let wm = read_next_host_msg_matching(&mut rx_off, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::ArchiveWatermark { epoch: 2, .. })
+        })
+        .await;
+        assert!(matches!(
+            wm,
+            HostMsg::ArchiveWatermark {
+                epoch: 2,
+                contiguous_frames: 0,
+                complete: false
+            }
+        ));
+        assert!(host.exclusive_drain_deadline_mono_ms("cam-off").is_some());
+
+        let mut saw_connected = false;
+        let mut saw_write_adv_after_connected = false;
+        let mut saw_active_ev_after_connected = false;
+        let ev_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < ev_dl
+            && (!saw_write_adv_after_connected || !saw_active_ev_after_connected)
+        {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(100), ev_rx.recv()).await
+            {
+                match ev {
+                    NetHostEvent::DeviceConnected { device_id, .. } if device_id == "cam-off" => {
+                        saw_connected = true;
+                    }
+                    NetHostEvent::SessionWriteAdvanced {
+                        epoch: 2,
+                        device_id,
+                        ..
+                    } if device_id == "cam-off" => {
+                        assert!(
+                            saw_connected,
+                            "DeviceConnected must be emitted BEFORE SessionWriteAdvanced on reconnect"
+                        );
+                        saw_write_adv_after_connected = true;
+                    }
+                    NetHostEvent::ExclusiveDrainUpdated {
+                        device_id,
+                        epoch: 2,
+                        active: true,
+                        deadline_mono_ms: Some(_),
+                    } if device_id == "cam-off" => {
+                        assert!(
+                            saw_connected,
+                            "DeviceConnected must be emitted BEFORE ExclusiveDrainUpdated on reconnect"
+                        );
+                        saw_active_ev_after_connected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_connected);
+        assert!(saw_write_adv_after_connected);
+        assert!(saw_active_ev_after_connected);
+
+        // Starting a new MODE_RECORD while exclusive drain is still active clears draining_state,
+        // emits ExclusiveDrainUpdated(active=false), sends ArchiveDrained(2) and MODE_RECORD(4).
+        host.advance_epoch("rec-4", 4, MODE_RECORD);
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-off"), None);
+        let _ = read_next_host_msg_matching(&mut rx_off, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::ArchiveDrained { epoch: 2 })
+        })
+        .await;
+        let _ = read_next_host_msg_matching(&mut rx_off, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 4
+                }
+            )
+        })
+        .await;
+
+        let mut saw_cleared_ev = false;
+        let ev_dl2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < ev_dl2 && !saw_cleared_ev {
+            if let Ok(Ok(NetHostEvent::ExclusiveDrainUpdated {
+                device_id,
+                epoch: 2,
+                active: false,
+                deadline_mono_ms: None,
+            })) = tokio::time::timeout(Duration::from_millis(100), ev_rx.recv()).await
+                && device_id == "cam-off"
+            {
+                saw_cleared_ev = true;
+            }
+        }
+        assert!(saw_cleared_ev);
+
+        conn_off.close(0u32.into(), b"done");
+        ep_off.close().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_with_minimized_consumer_flags_uses_recording_epoch_candidates_and_shortens_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("paired.json");
+        let sk_live = SecretKey::from_bytes(&[0x39u8; 32]);
+        seed_paired_db(&db_path, &[("cam-live-only", &sk_live)]);
+
+        let host = LumaHost::bind(
+            LumaHostConfig {
+                iroh_relay_mode: IrohRelayMode::Disabled,
+                udp_relay_addr: "disabled".to_string(),
+                enable_mdns: false,
+                loopback_only: true,
+                paired_db_path: Some(db_path),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("bind host");
+        let mut ev_rx = host.subscribe_events();
+
+        // Live-only camera (`live_on = true, detect_on = false`) records while Window 1 is open.
+        let (ep_live, conn_live, _tx_live, mut rx_live) =
+            connect_raw_paired_peer(&host, sk_live, "cam-live-only", Vec::new()).await;
+        let _ = read_next_host_msg_matching(&mut rx_live, Duration::from_secs(3), |m| {
+            matches!(m, HostMsg::SetCaptureState { epoch: 1, .. })
+        })
+        .await;
+
+        host.advance_epoch_with_flags(
+            "rec-2",
+            2,
+            MODE_RECORD,
+            Some(&[("cam-live-only".to_string(), true, false)]),
+        );
+        let rec_store = host.store();
+        let _ = read_next_host_msg_matching(&mut rx_live, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 2
+                }
+            )
+        })
+        .await;
+
+        // 0 frames have reached `rec_store` yet (e.g. phone buffered under stall), and Window 1 is
+        // minimized on Stop so post-stop consumer_flags sets `(live_on=false, detect_on=false)`.
+        while ev_rx.try_recv().is_ok() {}
+        host.advance_epoch_with_flags(
+            "live-3",
+            3,
+            MODE_LIVE,
+            Some(&[("cam-live-only".to_string(), false, false)]),
+        );
+        let orig_deadline = host
+            .exclusive_drain_deadline_mono_ms("cam-live-only")
+            .expect("recording-epoch live-only camera must enter exclusive drain even if post-stop flags are (false, false)");
+
+        // Lowering timeout mid-drain (60s -> 1s) must shorten active deadline, emit updated
+        // ExclusiveDrainUpdated, and wake watcher so it abandons cleanly around ~1s.
+        host.set_post_record_drain_timeout(1);
+        let shortened_deadline = host
+            .exclusive_drain_deadline_mono_ms("cam-live-only")
+            .expect("still active until shortened 1s deadline fires");
+        assert!(
+            shortened_deadline < orig_deadline,
+            "lowering timeout mid-drain must shorten deadline ({orig_deadline} -> {shortened_deadline})"
+        );
+        let mut saw_shortened_ev = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let NetHostEvent::ExclusiveDrainUpdated {
+                device_id,
+                epoch: 2,
+                active: true,
+                deadline_mono_ms: Some(dl),
+            } = ev
+                && device_id == "cam-live-only"
+                && dl == shortened_deadline
+            {
+                saw_shortened_ev = true;
+            }
+        }
+        assert!(saw_shortened_ev);
+
+        let _ = read_next_host_msg_matching(&mut rx_live, Duration::from_secs(4), |m| {
+            matches!(m, HostMsg::ArchiveDrained { epoch: 2 })
+        })
+        .await;
+        assert_eq!(host.exclusive_drain_deadline_mono_ms("cam-live-only"), None);
+        assert!(is_track_drain_complete(
+            rec_store.drain_progress("cam-live-only")
+        ));
+
+        // Now verify `set_post_record_drain_timeout(0)` mid-drain clears `draining_state` to `None`.
+        host.set_post_record_drain_timeout(60);
+        host.advance_epoch_with_flags(
+            "rec-4",
+            4,
+            MODE_RECORD,
+            Some(&[("cam-live-only".to_string(), true, false)]),
+        );
+        let _ = read_next_host_msg_matching(&mut rx_live, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                HostMsg::SetCaptureState {
+                    hw_mode: MODE_RECORD,
+                    epoch: 4
+                }
+            )
+        })
+        .await;
+        host.advance_epoch_with_flags(
+            "live-5",
+            5,
+            MODE_LIVE,
+            Some(&[("cam-live-only".to_string(), true, false)]),
+        );
+        assert!(host.shared.draining_state.read().unwrap().is_some());
+        host.set_post_record_drain_timeout(0);
+        assert!(
+            host.shared.draining_state.read().unwrap().is_none(),
+            "setting timeout to 0 mid-drain must clear draining_state cleanly"
+        );
+
+        conn_live.close(0u32.into(), b"done");
+        ep_live.close().await;
+        host.shutdown().await;
     }
 }
